@@ -26,7 +26,7 @@ stores no git credentials. That same release leaves a root copy in
 | `04-build.sh`        | `make build client` (rootless build of `localhost/orcaster-worker:local`). |
 | `05-smoke-test.sh`   | Checks rootless setup, image, config and connectivity; prints the final steps. |
 | `06-autostart.sh`    | Enables autostart at boot through a `systemd --user` unit; run it after `make up client`. Not part of `run-all`. Under `EGRESS_ISOLATION=1` it also persists the unit of the `orcaster-proxy$(SUFFIX)` sidecar and orders the worker after it (`--after`/`--wants`). |
-| `user-bus.sh`        | Access to the worker user's `systemd --user` manager: derives `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` when missing, checks that the manager responds and stops the unit before the container is recreated. Used by `make up client`, `make up proxy` and `06-autostart.sh`; it is not a provisioning step and not part of `run-all`. |
+| `user-bus.sh`        | Access to the worker user's `systemd --user` manager: derives `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` when missing, checks that the manager responds and stops the unit before the container is recreated. Used by `make up client`, `make up-proxy` and `06-autostart.sh`; it is not a provisioning step and not part of `run-all`. |
 | `run-all-worker.sh`  | Runs 00..05 in order. `--from NN` to resume. |
 | `fleet-disk-check.sh`| Day-2 ops: measures over SSH the disk of each fleet worker against the same criterion as the gate. Read-only; not part of provisioning. |
 
@@ -787,20 +787,20 @@ because no such inventory is declared in the repo.
   with `sudo -iu orcaster` and run `make up client` from there, or the explicit form
   `sudo -u orcaster env XDG_RUNTIME_DIR=/run/user/$(id -u orcaster) make ...`, the
   same one used by the commands above.
-- **`make up proxy` is not run standalone under autostart:** `up-proxy` stops its
+- **`make up-proxy` is not run standalone under autostart:** `up-proxy` stops its
   unit before recreating the sidecar (avoids the race with `Restart`; same
   at-rest state rules as the worker), with
   the same requirement on the `systemd --user` manager as `make up client` (if it does not
   respond, or the stop fails, it aborts with an error before touching the sidecar), but
   does **not** regenerate that unit; the proxy's re-sync is coupled to
   `make up client` (`AUTOSTART_SYNC` hook, which regenerates worker + proxy together via
-  `06-autostart.sh`). Recreating only the sidecar with `make up proxy` on a host with
+  `06-autostart.sh`). Recreating only the sidecar with `make up-proxy` on a host with
   autostart enabled would leave its `systemd --user` unit stopped and pointing at the
   `PIDFile` of the old container → it would fail on the next boot. To recreate the
   sidecar under egress isolation use `make up client EGRESS_ISOLATION=1` (which goes
   through `up-proxy` as a dependency and re-syncs both units at the end), or
   re-sync by hand with `sudo bash 06-autostart.sh` (from
-  `/root/orcaster/setup-scripts/debian13-worker`) after `make up proxy`.
+  `/root/orcaster/setup-scripts/debian13-worker`) after `make up-proxy`.
 - **Egress isolation is the authoritative default:** `make up client` (and `run-fleet.sh`)
   bring the worker up with the egress topology enabled by default
   (`EGRESS_ISOLATION=1`). The opt-out `EGRESS_ISOLATION=0` disables it entirely

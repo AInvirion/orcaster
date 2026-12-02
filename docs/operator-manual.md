@@ -170,7 +170,7 @@ JSON flags (`--payload`, `--eligibility`, `--auto-retry`) accept a literal,
 
 | Flag | API field | Default | Meaning |
 |------|-----------|---------|---------|
-| `--target` | `target` | `"1"` | `N`: N successful runs on any eligible workers. `all-available`: one run on every online eligible worker at creation time. `worker:<uuid>`: one run on that worker only. `workers:<u1>,<u2>`: one run per listed worker, restricted to that set. |
+| `--target` | `target` | `"1"` | `N`: N successful runs on any eligible workers. `all-available`: one run on every online eligible worker at creation time. `worker:<uuid>`: one run on that worker only. `workers:<u1>,<u2>`: one run per listed worker, restricted to that set. `all:<u1>,<u2>`: `all-available` restricted to the listed workers. |
 | `--priority` | `priority` | `0` | -32768..32767; higher runs first. |
 | `--eligibility` | `eligibility` | `{}` | `{"capabilities": ["gpu", "ram_gb>=32"]}`: only workers that declare every capability. Operators `>=`, `<=`, `==`, `>`, `<`. See [Declaring the worker's capabilities](user-manual.md#declaring-the-workers-capabilities). |
 | `--exec-timeout` | `execution_timeout_seconds` | none | Total time budget for the run; when reached, the run is cancelled with reason `outer_timeout`. |
@@ -357,7 +357,7 @@ A **task** is one request; each attempt to run it on a worker is an
 |-------------|---------|
 | `queued` | Waiting for a worker. |
 | `dispatching` | At least one execution is claimed or running (count mode), or the per-worker runs of an `all-available` task are in progress. |
-| `paused` | Paused from the dashboard; no new runs are handed out. |
+| `paused` | Paused via `POST /admin/tasks/{id}/pause` (session-authenticated admin API); no new runs are handed out. |
 | `completed` | The target number of runs completed (`all-available`: every run completed). |
 | `failed` | The attempt budget is used up, or a run failed in `all-available`. |
 | `cancelled` | Cancelled by an operator, by the execution timeout, or by a worker shutdown. |
@@ -453,6 +453,10 @@ orcaster task list --status failed --limit 200 --json \
 ---
 
 ## 5. Workers, from the operator's side
+
+Worker control actions (pause, resume, clear cache, delete, send command) are
+**owner-only** on the dashboard and the admin API. Members can see worker
+status but cannot trigger any of them.
 
 Workers are managed from the dashboard; the CLI and `/api/v1` have no worker
 commands. What matters when you enqueue:

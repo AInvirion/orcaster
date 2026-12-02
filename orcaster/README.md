@@ -87,8 +87,10 @@ orcaster secret delete API_TOKEN                   # asks for confirmation (--ye
 pass show gh/worker-a | orcaster secret set GITHUB_TOKENS --worker worker-a  # only that worker
 ```
 
-Every command accepts `--json` to emit the raw API body (useful for
-scripting / `jq`). Errors go to `stderr` and the exit code is `1` on failure.
+Most commands accept `--json` to emit the raw API body (useful for scripting /
+`jq`); exceptions: `auth login|status|logout`, `config use|list`, `version`,
+`task output`, `secret set` and `secret delete`. Errors go to `stderr` and the
+exit code is `1` on failure.
 
 ### `task delete` flags
 

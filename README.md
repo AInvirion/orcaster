@@ -56,7 +56,7 @@ The name Orcaster blends “orchestra”, “orchestrator” and “orc caster�
 
 ## Features
 
-- One infrastructure dependency: PostgreSQL 16 or newer. No Redis, RabbitMQ or
+- One infrastructure dependency: PostgreSQL 17. No Redis, RabbitMQ or
   Celery. Workers claim tasks with `SELECT ... FOR UPDATE SKIP LOCKED`.
 - Every task is signed with Ed25519 by the server and verified by the worker
   before it runs.
@@ -100,7 +100,7 @@ step says otherwise.
 | [Podman](https://podman.io/) (rootless) | 4.4 or newer | Runs the development database and the worker. Orcaster is Podman-only. |
 | `aardvark-dns` | 1.11.0 or newer | Worker host, needed when egress isolation is on (the default for production; this quick start turns it off). On Debian: `apt-get install aardvark-dns`. |
 | `netavark`, `nftables`, `passt` | recent | Worker host, needed when egress isolation is on: they provide its internal network. |
-| PostgreSQL | 16 or newer | `make db-up` starts one in Podman for development. |
+| PostgreSQL | 17 | `make db-up` starts one in Podman for development. |
 | OpenSSL | 1.1.1 or newer | Generates the server Ed25519 signing key. The LibreSSL that macOS ships in `/usr/bin/openssl` cannot: run `brew install openssl` and put it first on `PATH`. |
 | GNU make | any | Use `gmake` on FreeBSD. |
 | Go | the version in `orcaster/go.mod` | Only to build the `orcaster` CLI from source. |
@@ -155,13 +155,13 @@ written to:
 `make run server` alone does not generate the key; without it the server stops at
 start-up with `ED25519_PRIVATE_KEY_PATH not configured`.
 
-At start-up a development server logs three expected warnings: no plugin is
-loaded (see [Plugins](#plugins)), task secrets are disabled
-(`TASK_SECRETS_KEYS_PATH`, see [Usage](#usage)), and, where the default
-artifacts directory under `/var/lib` cannot be created (macOS, or a user without
-write access there), artifact uploads are not stored. To keep task artifacts in
-development, set `ARTIFACTS_ROOT` in `server/.env` to a directory you can write,
-outside the checkout, and restart the server.
+At start-up a development server logs two expected warnings: no plugin is
+loaded (see [Plugins](#plugins)) and task secrets are disabled
+(`TASK_SECRETS_KEYS_PATH`, see [Usage](#usage)). Artifact storage is not a
+warning: the server refuses to start if `ARTIFACTS_ROOT` (default
+`/var/lib/orcaster-artifacts`) cannot be created or written. To keep task
+artifacts in development, set `ARTIFACTS_ROOT` in `server/.env` to a directory
+you can write, outside the checkout, and restart the server.
 
 Leave the server running and open a second terminal. Check that it answers:
 
@@ -210,7 +210,7 @@ The two values that matter:
 
 | Variable | Value |
 |---|---|
-| `ORCH_BASE_URL` | The server URL as the container sees it. For a development server on the same host use `http://host.containers.internal:8000`, never `localhost`, and start the worker with `EGRESS_ISOLATION=0` (step 6). With egress isolation on, the proxy only tunnels HTTPS, so `ORCH_BASE_URL` must be an `https://` URL. |
+| `ORCH_BASE_URL` | The server URL as the container sees it. For a development server on the same host use `http://host.containers.internal:8000`, never `localhost`, and start the worker with `EGRESS_ISOLATION=0` (step 6). With egress isolation on, the proxy only tunnels CONNECT to ports 80 and 443, so `ORCH_BASE_URL` must be an `https://` URL. |
 | `ORCH_ENROLLMENT_TOKEN` | The token from the dashboard. It is used only on the first start; the worker then stores its own identity in its data volume. |
 
 On the server host, step 3 already wrote the public key to

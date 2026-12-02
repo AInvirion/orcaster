@@ -411,8 +411,8 @@ To install the server on a clean VPS with Debian 13 (Trixie):
   | `API_DOCS_PUBLIC` | `false` | `true` opens `/openapi.json`, `/docs` and `/redoc` without auth; local development only. |
   | `MIGRATE_ON_STARTUP` | `true` | Applies Alembic migrations at startup. Disable it if you prefer an explicit `alembic upgrade head`. |
   | `WORKER_HEARTBEAT_TIMEOUT_SECONDS` | `120` | Time without a heartbeat before a worker is marked offline. |
+  | `WORKER_CLAIM_MIN_FREE_FRACTION` | `0.20` | Free disk fraction below which the server stops delivering work to a worker (open claims and directed pushes). Clear-cache deliveries are exempt. `0` disables the gate. |
   | `DEFAULT_CLAIM_TIMEOUT_SECONDS` | `3600` | Default claim timeout when the task does not specify one. |
-  | `COMMANDS_RETENTION_DAYS` | `7` | Days that command records are retained. |
 
 - WebAuthn requires HTTPS with a real domain. Without TLS, passkey login does
   not work. `WEBAUTHN_RP_ID` must match the browser's domain exactly.
@@ -1388,8 +1388,8 @@ alias `ENFORCE_ISOLATION`); the installer stamps `true` on new workers
 
 ## Checking Fleet Status
 
-The dashboard is the main screen. It has two zones that refresh on their own
-every 3 seconds, with no need to reload:
+The dashboard is the main screen. Its two zones refresh on their own, with
+no need to reload:
 
 - **Workers** (left panel): the fleet of connected machines.
 - **Tasks** (right panel): the queued tasks and their progress.
@@ -1561,10 +1561,12 @@ rows-per-page selector (**25 per page**, **50 per page**, **100 per page**).
 <details>
 <summary>Technical Information</summary>
 
-- The dashboard is served at `GET /admin/`. The panels refresh with HTMX
-  every 3 s: `GET /admin/workers` and `GET /admin/tasks`. With SSE enabled,
-  the dashboard receives real-time updates via `GET /admin/events` and
-  falls back to polling if SSE is disabled.
+- The dashboard is served at `GET /admin/`. The workers panel refreshes with
+  HTMX every 3 s (`GET /admin/workers`); the tasks panel refreshes every 5 s,
+  and only while it is idle (`GET /admin/tasks`). Real-time SSE
+  (`GET /admin/events`) is used only by the execution-output page; the rest of
+  the dashboard always polls. The artifact indicator and the storage gauge
+  poll every 30 s.
 - The state of each worker (`online`/`paused`/`offline`) and its telemetry
   (RAM, disk) arrive with every worker heartbeat (idle 30 s / busy 5 s).
 - Search does a partial match on `command` and `payload`; if the text is
@@ -1781,7 +1783,8 @@ from 0. Neither message repeats what you typed.
 <details>
 <summary>Technical Information</summary>
 
-- The form submits to `POST /api/v1/tasks` (via the dashboard). The `target`
+- The form submits to `POST /admin/tasks` (the dashboard's own endpoint; the
+  JSON `POST /api/v1/tasks` is the API surface for external clients). The `target`
   field is built according to the mode: `"N"`, `"all-available"`,
   `"worker:<id>"`, `"workers:<ids>"` or `"all:<ids>"`.
 - The worker creates an ephemeral venv with `payload.requirements` (list of
@@ -1851,11 +1854,12 @@ output** page shows:
 - The full output log, with stdout and stderr **interleaved** in the
   order in which they were produced.
 
-**Live view.** While the task is running, the page refreshes
-automatically every 2 seconds and shows the **● live** indicator. There is no
-need to reload the page: the output appears as the worker produces it.
-As soon as the task finishes (with success, error or cancellation), the
-automatic refresh stops.
+**Live view.** While the task is running, the page updates on its own and
+shows the **● live** indicator; there is no need to reload the page, the
+output appears as the worker produces it. With SSE enabled
+(`SSE_ENABLED=true`) the update is event-driven (`sse:output-*`); otherwise
+the page polls every 2 seconds. As soon as the task finishes (with success,
+error or cancellation), the live updates stop.
 
 **Downloading the log.** The **Download log** and **JSONL** links download
 the full output: **Download log** as plain text; **JSONL** with one event
@@ -2441,12 +2445,12 @@ make restart client
 > only for code changes; for configuration changes, use
 > `make up client`.
 
-### Automatic updates (`self_update`)
+### Automatic updates
 
-The worker can receive a reserved self-update command, but
-**it does not run it on its own**: it only confirms (ACK) that it received it.
-The actual update of the code and the image is run by you, on the host, with
-the steps above.
+There is **no self-update**: the worker never updates itself, and there is no
+`self_update` command it would act on. Updating a worker means rebuilding and
+recreating its container on the host with the steps above (`make up client`,
+or `setup-scripts/debian13-worker/run-fleet.sh` for a fleet).
 
 ### Updating a fleet
 
@@ -3095,7 +3099,7 @@ not from `orcaster`, which normally has no `sudo`.
 `sudo -iu` does not open a logind session and so the shell does not bring
 `XDG_RUNTIME_DIR` or `DBUS_SESSION_BUS_ADDRESS`
 ([pam_systemd(8)](https://www.freedesktop.org/software/systemd/man/latest/pam_systemd.html)).
-`make up client` and `make up proxy` derive them when they are missing, but
+`make up client` and `make up-proxy` derive them when they are missing, but
 only if `/run/user/<uid>` exists, and that directory is created by the user
 manager, which without an open session only runs with linger
 ([loginctl(1)](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)).
@@ -3249,36 +3253,46 @@ which they act:
 3. **Clear cache on demand**: a manual action from the dashboard. See
    [Clearing the worker cache (Clear cache)](#clearing-the-worker-cache-clear-cache).
 
-If the disk still stays under 20 % free, the worker **stops asking for new
-tasks** until space is recovered. It does this so as not to start downloads
-doomed to die with "No space left on device", which waste one attempt of each
-task without producing anything.
+If the disk still stays under 20 % free, work delivery stops in two places:
+
+- **The server decides** (`WORKER_CLAIM_MIN_FREE_FRACTION`, default `0.20`, on
+  the **server**): a worker whose reported free disk fraction is below the
+  floor receives no new work at all: neither open claims, nor pushes of
+  tasks directed at it. Only the `clear_cache` signal is still delivered, so
+  the dashboard's **Clear cache** button keeps working on a gated worker. Set
+  it to `0` on the server to disable the server gate entirely.
+- **The worker brakes itself** (`ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION`,
+  below, on the **worker**): it throttles its own poll cadence, logs the
+  condition and triggers an immediate GC pass instead of waiting for the
+  scheduled one. After 30 minutes braking continuously (adjustable with
+  `ORCH_ORCASTER_CACHE_CLAIM_GATE_MAX_SECONDS`), the worker fails open: it
+  stops reporting its free fraction, so the server gate reopens and tasks are
+  delivered again and fail visibly with "No space left on device" rather than
+  the fleet sitting silently idle.
 
 What you see while that happens:
 
-- **The dashboard does not give it away.** The worker keeps appearing
-  connected (**online**) and with no task in progress, just like a healthy one
-  waiting for work. What you will see is that it stops taking tasks while the
-  other machines keep advancing, and that its **Disk** usage is at the top (the
-  ring on the card in the dashboard, the bar in the worker detail).
+- **The dashboard does not give it away at a glance.** The worker keeps
+  appearing connected (**online**) and with no task in progress, just like a
+  healthy one waiting for work. What you will see is that it stops taking
+  tasks while the other machines keep advancing, and that its **Disk** usage
+  is at the top (the ring on the card in the dashboard, the bar in the worker
+  detail).
 - The explicit signal is in the **worker log**: a warning that names the free
   space measured, the floor and the volume path.
-- **Clear cache** does not reach it while it is in that state: the system only
-  delivers that signal to an idle worker. To unblock it, free space on the
-  machine over SSH, or disable the brake with
-  `ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION=0` in its `.env`.
-- When braking, the worker triggers **an immediate cache cleanup** instead of
-  waiting for the next scheduled pass, to shorten the time it is stopped.
-- If the space does not come back, the worker **gives up after half an hour**
-  and takes tasks again anyway. From then on they fail again because of a full
-  disk, which is visible in the dashboard, instead of staying silent and idle
-  forever. That half hour counts only the time it is **braked**: if in the
-  meantime it runs a directed task, the clock stops while it lasts and resumes
-  afterwards, so a long task does not consume the allowance. The allowance
-  also does not survive a worker restart: when the container is recreated it
-  starts again from zero. It is adjusted with
-  `ORCH_ORCASTER_CACHE_CLAIM_GATE_MAX_SECONDS` (`0` disables it and leaves the
-  worker braked until someone intervenes).
+- **Clear cache** keeps working on a gated worker, exactly so the operator can
+  free space remotely; the server withholds tasks but not the flush lane. If
+  that is not enough, free space on the machine over SSH, or lower the server-side floor
+  (or set it to `0`) as described below.
+- If the space does not come back, the worker **fails open after half an
+  hour**: it stops reporting its free fraction and the server gate reopens.
+  From then on tasks fail again because of a full disk, which is visible in
+  the dashboard, instead of staying silent and idle forever. That half hour
+  counts only the time it is **braked**: the clock pauses while a task is in
+  flight and resumes afterwards. The allowance does not survive a worker
+  restart: when the container is recreated it starts again from zero. It is
+  adjusted with `ORCH_ORCASTER_CACHE_CLAIM_GATE_MAX_SECONDS` (`0` disables the
+  fail-open and leaves the server gate closed until someone intervenes).
 
 **To set these values across the whole fleet (not just on one worker over
 SSH):** declare them in the deploy suite's `setup.env`
@@ -3301,26 +3315,31 @@ last occurrence in the file. The suite warns on the console when it detects the
 same key in both channels, so you can clean up the leftover in `EXTRA_ENV` and
 not have two different values living together unnoticed.
 
-When to touch each one?
+Two different levers exist, one per side:
 
-- **Lower the floor** (`ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION` below
-  the 20 % inherited from the GC): when that 20 % is too conservative for the
-  size of the worker's disk — on a large volume, 20 % free is a lot of idle GB
-  — and you prefer to keep accepting tasks with less margin.
-- **Disable the gate** (`=0`): when the volume has permanent content outside
-  the task cache (a worker-wide `uv` cache, large downloaded blobs) that the GC
-  cannot free, so the gate would stay closed with no way out; or when you
-  prefer tasks to fail visibly with "no space" rather than leave the worker
-  braked silently.
+- **Server side (`WORKER_CLAIM_MIN_FREE_FRACTION`, in `server/.env`)**: which
+  free fraction, reported by the worker, below which the server stops
+  delivering work to it at all — including tasks **directed** at that specific
+  worker. This is the gate that actually withholds work. `0` disables it.
+  Lower it (or set `0`) only if the fleet must keep working with thin margins;
+  the fail-open above is usually the right escape, not a permanent zero.
+- **Worker side (`ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION`, in the
+  worker's environment)**: the worker's own brake and log threshold, and the
+  driver of the 30-minute fail-open. Lower it below the 20 % inherited from
+  the GC when 20 % is too conservative for the size of the worker's disk (on a
+  large volume, 20 % free is a lot of idle GB). It does **not** on its own let
+  new tasks through while the server gate is closed; it only governs the
+  worker's self-throttle and the fail-open timer.
 - **Lower or disable the fail-open allowance**
-  (`ORCH_ORCASTER_CACHE_CLAIM_GATE_MAX_SECONDS`): if the gate brakes many
-  workers at once and they must be unblocked right now, while the real cause
-  of the full disk is investigated.
+  (`ORCH_ORCASTER_CACHE_CLAIM_GATE_MAX_SECONDS`): if the fleet fails open too
+  eagerly and tasks pile up as failed-instead-of-silent, or you want a braking
+  worker to stay braked until a human intervenes.
 
-A task **directed** to that particular worker does reach it and does run: the
-brake decides whether the worker *asks for* work, not whether it runs what it
-has already received. The task in progress is never aborted for lack of disk
-either.
+A task already running on the worker is never aborted for lack of disk. A
+**directed** task does **not** reach a gated worker: the server withholds it
+with the rest (the worker reports `idle` while gated, but the server treats
+the reported fraction, not the status, as the gate). Once a worker fails open
+(after the allowance above) or the server floor is lowered, delivery resumes.
 
 **Measure the whole fleet before raising the floor or upgrading workers.** The
 dashboard's **Disk** indicator does not reproduce this criterion near the
@@ -4029,7 +4048,9 @@ link (or an invalid token) shows a generic not-found page.
   (`STATUS_SNAPSHOT_CACHE_TTL_S`, 10 s by default): a real change in the data
   can take up to ~20 s to show on the page. The link resolution is outside that
   cache, so revoking a link still cuts access immediately.
-- The token is opaque; only its hash lives in the database. The aggregation is
+- The token is opaque. The server stores its hash; when `TASK_SECRETS_KEYS_PATH`
+  is configured it also stores the URL encrypted (reversible with those keys),
+  only so the dashboard can show it again. The aggregation is
   anonymous: it exposes no payloads or per-task data beyond the count per
   state.
 
@@ -5006,8 +5027,6 @@ tasks.
 
 Other mechanisms that free space or limit its growth:
 
-- **Command retention**: the records of the commands table are purged after
-  `COMMANDS_RETENTION_DAYS` days (7 by default).
 - **Clear cache of a worker**: frees space on the disk of that machine, not
   on the server (see [Clearing the worker cache (Clear
   cache)](#clearing-the-worker-cache-clear-cache)).
@@ -5303,7 +5322,9 @@ without detailing which check failed. If the worker was deleted
 
 ### Worker endpoints
 
-Workers interact with the server through three endpoints of the `/v1` API.
+Workers interact with the server through these `/v1` endpoints: `register`,
+`poll`, `complete`, `goodbye`, `output` (batches of lines), and
+`artifacts` (uploads).
 
 #### `POST /v1/workers/register` — Registration
 
@@ -5378,11 +5399,14 @@ combines:
 | `current_execution_progress` | int 0-100 | No | Progress reported to the dashboard. |
 | `lease_seconds` | int 1-3600 | No | Requested lease TTL. Default: `120`. |
 | `name` | string | No | Updates the worker's visible name. |
-| `ram_mb` | int | No | Total RAM (in MB). |
-| `ram_used_mb` | int | No | RAM currently used (in MB). |
-| `disk_mb` | int | No | Total disk of the container rootfs (in MB). |
-| `disk_used_mb` | int | No | Disk currently used (in MB). |
-| `cpu_pct` | float | No | Percentage of CPU used by the container (cgroup), not by the host. |
+| `ram_mb` | int | No | Total RAM visible to the worker (cgroup `memory.max` if capped, otherwise host RAM), in MB. |
+| `ram_used_mb` | int | No | RAM currently used (in MB), same source. |
+| `disk_mb` | int | No | Total size of the filesystem holding the task cache (in MB). |
+| `disk_used_mb` | int | No | Disk currently used on that filesystem (in MB). |
+| `cpu_pct` | int 0-100 | No | Percentage of CPU used by the container (cgroup), not by the host. |
+| `free_disk_fraction` | float 0-1 | No | Free fraction (`free/total`, bytes) of the filesystem holding the worker's cache. Drives the server-side disk gate: below `WORKER_CLAIM_MIN_FREE_FRACTION` the server withholds work from this worker (clear-cache excluded). Absent or out of range means "unknown" and never gates. |
+| `version` | string | No | Worker version (display only). Truncates to 64 chars; an empty string is stored as absent. |
+| `capabilities` | object | No | Flat map `name -> bool|number`, same contract as `register`. An empty/invalid value is ignored, never a 422. |
 | `cache_flush_completed` | bool | No | Confirms to the server that a **Clear cache** requested from the dashboard finished. |
 
 **Response `200 OK`:**
@@ -5401,12 +5425,17 @@ combines:
     "lease_token": "<uuid>",
     "lease_expires_at": "2026-06-01T10:01:00Z",
     "execution_timeout_seconds": null,
-    "secrets": { "API_TOKEN": "<value>" }
+    "idempotency_key": "<uuid|null>",
+    "secrets": { "API_TOKEN": "<value>" },
+    "worker_scoped_secrets": []
   },
   "cancel_signals": [
     { "task_id": 39, "lease_token": "<uuid>" }
   ],
-  "next_poll_after_seconds": 1
+  "next_poll_after_seconds": 1,
+  "clear_cache": false,
+  "storage_paused": null,
+  "disk_gated": false
 }
 ```
 
@@ -5420,6 +5449,17 @@ that support task secrets.
 carry several entries; each one identifies a run that the worker must
 terminate. `next_poll_after_seconds` is the cadence suggested by the server:
 1 s with a task, 5 s when busy, 30 s when idle.
+
+`idempotency_key` echoes the task's idempotency key (or `null`). The
+`secrets` object carries the workspace secrets named by `payload.task_env`;
+`worker_scoped_secrets` lists the names among them whose value came from a
+worker-scoped secret rather than a workspace-wide one. `clear_cache` asks the
+worker to flush its disk cache (it is delivered even to a gated worker).
+`storage_paused` is `"quota"` or `"disk"` while delivery is paused workspace-
+wide (storage pressure), `null` otherwise; it takes precedence over the disk
+gate. `disk_gated` is `true` when the server withheld work from this worker
+because its reported `free_disk_fraction` is below
+`WORKER_CLAIM_MIN_FREE_FRACTION` (the clear-cache lane stays open).
 
 The signature in `signature` is Ed25519 over a canonical message of 6 fields
 in lexicographic order (`command`, `created_at`, `idempotency_key`,

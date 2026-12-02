@@ -417,18 +417,19 @@ enrollment token (see [Worker enrollment tokens](#worker-enrollment-tokens)).
 
 The dashboard has no button to send a command to a worker. The server accepts
 signed push commands on an endpoint of the dashboard
-(`POST /admin/workers/<id>/command`), which only works with a signed-in
-dashboard session and only when the server has a signing key; it is meant for
-tooling, not for daily operation.
+(`POST /admin/workers/<id>/command`). Only an **owner** can call it (a member
+gets `403`), only with a signed-in dashboard session, and only when the server
+has a signing key (otherwise `503` with `Retry-After`). It is meant for tooling,
+not for daily operation.
 
 ### Who can use these controls
 
-Today **any workspace member** signed in to the dashboard can pause, resume,
-clear the cache of and delete workers; the role (`owner` or `member`) is not
-checked. A personal access token cannot: the CLI and `/api/v1` have no worker
-controls. Every action is recorded in the [Audit log](#audit-log).
-
-> **Planned:** these worker controls will be restricted to workspace owners.
+Only a workspace **owner** can pause, resume, clear the cache of, delete and
+send commands to workers. A **member** sees the worker cards and detail page
+read-only; the action buttons are hidden, and calling the endpoints directly
+returns `403`. A personal access token cannot reach these controls either: the
+CLI and `/api/v1` have no worker controls. Every action is recorded in the
+[Audit log](#audit-log).
 
 ---
 
@@ -585,7 +586,7 @@ Under **Rename workspace**, type the new name and click **Rename**.
 
 | Role | Can |
 |------|-----|
-| `member` | Everything in sections 2–4 and 6, read the secrets table, create enrollment tokens. |
+| `member` | Everything in sections 2–4 and 6 except the worker controls (pause, resume, clear cache, delete, send command), which are owner-only; read the secrets table; create enrollment tokens. |
 | `owner` | Also rename the workspace, invite members, set and delete secrets, manage share links, and see every member's tokens. |
 
 Removing a member or changing a role is not available in the dashboard; ask
@@ -680,10 +681,10 @@ If the worker is retired for good, **Delete worker**.
 
 - The dashboard never shows a bare 401: when your session is missing, expired
   or revoked, you are sent to **Sign in** and back to your page afterwards.
-- The same redirect happens when you open a page your role does not allow
-  (for example **Share links** as a `member`) or when your account has no
-  workspace. If signing in returns you to the same place, ask a workspace
-  owner for the right role or an invitation.
+- A **403** is not a redirect: the page you tried to open shows an
+  **Access denied** page (for example **Share links** as a `member`, or the
+  worker controls). If your account has no workspace, or your role does not
+  allow the page, ask a workspace owner for the right role or an invitation.
 - A `403 cross-origin request refused` comes from a form submitted from
   another site or an old tab opened on a different address of the server;
   reload the dashboard from its usual address.

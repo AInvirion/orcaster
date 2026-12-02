@@ -29,7 +29,7 @@ By participating in this project, you agree to maintain a respectful and inclusi
 
 | Component | Directory | Requirement |
 |---|---|---|
-| Server | `server/` | Python 3.13+ and [uv](https://docs.astral.sh/uv/); Podman (or `TEST_DATABASE_URL` pointing at a PostgreSQL 16+ database) for the integration tests |
+| Server | `server/` | Python 3.13+ and [uv](https://docs.astral.sh/uv/); Podman (or `TEST_DATABASE_URL` pointing at a PostgreSQL 17 database) for the integration tests |
 | Worker | `client/` | Python 3.13+ and uv; Podman 4.4+ in rootless mode to build and run the worker container |
 | CLI | `orcaster/` | Go 1.26.3 or later (the version declared in `orcaster/go.mod`) |
 | Local database | | Podman (the `make db-up` target runs PostgreSQL in a container) |

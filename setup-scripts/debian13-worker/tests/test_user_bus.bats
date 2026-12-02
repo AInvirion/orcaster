@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# systemd user bus in `make up client` / `make up proxy`.
+# systemd user bus in `make up client` / `make up-proxy`.
 #
 # The defect: from a `sudo -iu orcaster` shell there is no XDG_RUNTIME_DIR or
 # DBUS_SESSION_BUS_ADDRESS, every `systemctl --user` fails to connect to the
