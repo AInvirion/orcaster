@@ -7,6 +7,22 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Changed
+
+- The worker image runs on `python:3.15-slim-bookworm` (was 3.13). The
+  minimum supported Python stays 3.13. CI adds the job
+  `client (lint + tests, python 3.15)`. `cffi` moves to 2.1.1 in
+  `client/uv.lock`, because 2.0.0 has no Python 3.15 wheel for Linux and the
+  image build failed without it.
+
+### Dependencies
+
+- client: `httpx` 0.28.1 to 0.29.0, `pydantic` 2.14.3 to 2.14.4,
+  `python-dotenv` 1.2.2 to 1.2.4 (#14).
+- client image: `astral-sh/uv` 0.13.9 to 0.13.12 (#12).
+- server: `fastapi` 0.163.1 to 0.165.0, `starlette` 1.3.1 to 1.10.0,
+  `pydantic` 2.14.3 to 2.14.4 (#16).
+
 ## [2.0.1] - 2026-11-26
 
 ### Added

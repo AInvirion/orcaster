@@ -181,9 +181,10 @@ jobs:
           version: "0.13.8"
           enable-cache: true
           cache-dependency-glob: client/uv.lock
-          # Fixed, like production (3.13.5): without this uv takes the newest
-          # interpreter it finds, and a wheel that does not exist yet for it
-          # breaks `uv sync`. Moving to 3.14 is a separate decision.
+          # Fixed: without this uv takes the newest interpreter it finds, and
+          # a wheel that does not exist yet for it breaks `uv sync`. 3.13 is
+          # the minimum supported version; the worker image runs 3.15 and the
+          # `client-python-3-15` job covers it.
           python-version: "3.13"
 
       # A bare `uv sync` re-resolves silently, so a green CI would not prove
@@ -195,6 +196,39 @@ jobs:
       # desynchronized lock.
       - name: Verify lockfile is in sync
         run: uv lock --check
+
+      - name: Sync dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Lint (ruff)
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Tests (pytest)
+        run: uv run pytest
+
+  # The worker image runs Python 3.15 (client/Dockerfile), while
+  # `requires-python` and the `client` job stay on 3.13, the minimum supported
+  # version. This job runs the same lint and tests on the image interpreter.
+  # Its name is a required check of the `main` ruleset.
+  client-python-3-15:
+    name: client (lint + tests, python 3.15)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: client/uv.lock
+          python-version: "3.15"
 
       - name: Sync dependencies
         run: uv sync --frozen --extra dev

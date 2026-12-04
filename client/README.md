@@ -8,7 +8,7 @@ plain `podman run` (no compose) through the shortcuts in the root Makefile.
 
 **Local build.** After cloning the repository, `make up client` builds the
 worker image locally from `Dockerfile` and starts it with `podman run`. The
-only registry dependency is the public base image `python:3.13-slim-bookworm`
+only registry dependency is the public base image `python:3.15-slim-bookworm`
 from Docker Hub; no prebuilt worker image is published. The full operations manual is in
 [`docs/user-manual.md`](../docs/user-manual.md).
 
@@ -511,7 +511,7 @@ worker's identity.
 
 ## Task examples
 
-The worker image ships with `python3.13`, `curl`, `coreutils` (includes
+The worker image ships with `python3.15`, `curl`, `coreutils` (includes
 `sha256sum`), `git` and `uv` preinstalled. For portable tasks that do not
 assume additional binaries, using the Python stdlib (`urllib`, `hashlib`) also
 works.
@@ -865,11 +865,11 @@ uv run orcaster-worker --help
 ### Mode B — Development inside the container (no Python on the host)
 
 Useful when the worker must be tested against the production runtime (Python
-3.13 on Debian slim, not your host's Python). The `make up client` target
+3.15 on Debian slim, not your host's Python). The `make up client` target
 mounts `client/src/orcaster_worker/` as a `:ro` volume at `/app/src/` and
 prepends `PYTHONPATH=/app/src` to the container's `sys.path`, so edits are
 visible without a rebuild. The mechanism is independent of the base image's
-Python version: if you bump the base from 3.13 to 3.14, the bind mount keeps
+Python version: if you bump the base to a newer version, the bind mount keeps
 working unchanged.
 
 ```bash
