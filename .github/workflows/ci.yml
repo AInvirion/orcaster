@@ -211,7 +211,7 @@ jobs:
   # The worker image runs Python 3.15 (client/Dockerfile), while
   # `requires-python` and the `client` job stay on 3.13, the minimum supported
   # version. This job runs the same lint and tests on the image interpreter.
-  # Its name is not in the required checks of the `main` ruleset.
+  # Its name is a required check of the `main` ruleset.
   client-python-3-15:
     name: client (lint + tests, python 3.15)
     runs-on: ubuntu-latest
