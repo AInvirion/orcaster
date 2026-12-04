@@ -869,7 +869,7 @@ Useful when the worker must be tested against the production runtime (Python
 mounts `client/src/orcaster_worker/` as a `:ro` volume at `/app/src/` and
 prepends `PYTHONPATH=/app/src` to the container's `sys.path`, so edits are
 visible without a rebuild. The mechanism is independent of the base image's
-Python version: if you bump the base from 3.15 to a newer version, the bind mount keeps
+Python version: if you bump the base to a newer version, the bind mount keeps
 working unchanged.
 
 ```bash
