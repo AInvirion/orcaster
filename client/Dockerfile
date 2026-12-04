@@ -16,7 +16,7 @@ FROM ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e0
 # ---------------------------------------------------------------------------
 # Builder
 # ---------------------------------------------------------------------------
-FROM docker.io/library/python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3 AS builder
+FROM docker.io/library/python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c AS builder
 
 # Install uv (version pinned in the `uv` stage).
 COPY --from=uv /uv /usr/local/bin/uv
@@ -34,7 +34,7 @@ RUN uv sync --frozen --no-dev --no-editable
 # ---------------------------------------------------------------------------
 # Runtime
 # ---------------------------------------------------------------------------
-FROM docker.io/library/python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+FROM docker.io/library/python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c
 
 # `uv` to create ephemeral per-task venvs. The builder stage already has it,
 # but `COPY --from=builder` only copies `/build/.venv`; fetching it again here
@@ -52,7 +52,7 @@ ENV PATH="/app/.venv/bin:${PATH}"
 #   - g++: a task dependency that only publishes an sdist (no wheel for the
 #     worker's platform) and carries a C/C++ extension needs a compiler to
 #     install. The Python headers already ship in the official image
-#     (`/usr/local/include/python3.13`), so the compiler is enough. `g++`
+#     (`/usr/local/include/python3.15`), so the compiler is enough. `g++`
 #     pulls in `gcc`, so it also covers pure C extensions. This avoids
 #     depending on prebuilt wheels hosted outside a public index, which break
 #     when the Python version or the worker architecture changes.

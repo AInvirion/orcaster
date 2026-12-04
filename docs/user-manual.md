@@ -483,7 +483,7 @@ The full flow requires:
 The worker container hardening is always active, even with egress isolation
 disabled: `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--read-only`,
 `--pids-limit 1024` and a 256 MiB `tmpfs` mounted at `/home/orcaster`. The
-base image is `python:3.13-slim-bookworm`; the process runs as the `orcaster`
+base image is `python:3.15-slim-bookworm`; the process runs as the `orcaster`
 user (uid/gid `1000`).
 
 </details>
