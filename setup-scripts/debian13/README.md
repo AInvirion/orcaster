@@ -376,6 +376,38 @@ sudo bash run-all.sh --from 04           # resumes from script 04
 > the URL of `PUT` and `DELETE`, and a token pasted there by mistake would end
 > up in that log.
 
+### Real client address behind a CDN, WAF or proxy
+
+When Caddy faces the internet directly, nothing is needed: Caddy ignores
+forwarded headers from peers it does not trust. When a CDN, WAF or another proxy
+sits in front of Caddy, Caddy sees the edge address as the client, and so does
+the app. Every visitor behind the same edge address then shares one rate-limit
+bucket of the anonymous passkey routes, and session records show the edge
+address. Set, in `setup.env`:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `TRUSTED_PROXY_RANGES` | Space-separated IPs or CIDR ranges of the edge | unset (feature off) |
+| `CLIENT_IP_HEADER` | Header the edge uses to carry the client address | `X-Forwarded-For` |
+
+With `TRUSTED_PROXY_RANGES` set, 06 adds to the Caddyfile a global `servers`
+block (`trusted_proxies static`, `client_ip_headers`, `trusted_proxies_strict`)
+and `header_up X-Forwarded-For {client_ip}` in each `reverse_proxy`, so uvicorn
+receives one value: the client address Caddy resolved. uvicorn still trusts only
+the loopback address, so Caddy is its only trusted peer and the edge is trusted
+only by Caddy. With the variable unset the Caddyfile is the same as before.
+
+- Needs Caddy 2.8 or later. The installer keeps an already installed Caddy; 06
+  stops with an error on an older one and leaves the current Caddyfile intact.
+- An invalid range stops 06 before the Caddyfile is replaced.
+- Keep the ranges current: you maintain them, the installer does not fetch them.
+- With a `CLIENT_IP_HEADER` other than `X-Forwarded-For`, the edge must set that
+  header itself and never pass a client-supplied value through.
+- After enabling it, rate-limit keys and session addresses change from the edge
+  address to the client address, provided the edge adds the client address to
+  the header and its ranges are current. A client that reaches Caddy directly
+  from outside the ranges keeps its own address as the key.
+
 ## Bootstrapping the first owner
 
 There is no public registration route. The first owner is created by issuing an

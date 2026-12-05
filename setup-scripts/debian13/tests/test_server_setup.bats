@@ -1100,7 +1100,7 @@ STUB
 #!/usr/bin/env bash
 echo "caddy $*" >> "$STUB_DIR/caddy.calls"
 case "${1:-}" in
-    version) echo "v2.stub" ;;
+    version) echo "${CADDY_STUB_VERSION:-v2.8.4 h1:stub}" ;;
     validate)
         while [ $# -gt 0 ]; do
             [ "$1" = "--config" ] && cp "$2" "$STUB_DIR/validated.caddyfile"
@@ -1576,4 +1576,95 @@ TASK_SECRETS_KEYS_PATH=/opt/keys # c'
     run server_env_value MAX_REQUEST_BODY_BYTES
     [ "$status" -eq 0 ] && [ "$output" = "8388608" ]
     grep -Fq "as_app cat -- $SERVER_ENV" "$BATS_TEST_TMPDIR/as_app.log"
+}
+
+# --- 06-caddy.sh: real client address behind a CDN or proxy (#82) ------------
+
+@test "06-caddy: TRUSTED_PROXY_RANGES unset keeps the Caddyfile byte-identical to the pre-feature output" {
+    run_06 ''
+    [ "$rc" -eq 0 ]
+    cmp "$BATS_TEST_DIRNAME/fixtures/caddyfile-default.golden" "$CADDYFILE_OVERRIDE"
+    # A declared but empty value is the same as unset.
+    rm -rf "$BATS_TEST_TMPDIR/stubs" "$BATS_TEST_TMPDIR/etc" "$BATS_TEST_TMPDIR/home"
+    run_06 'TRUSTED_PROXY_RANGES=""'
+    [ "$rc" -eq 0 ]
+    cmp "$BATS_TEST_DIRNAME/fixtures/caddyfile-default.golden" "$CADDYFILE_OVERRIDE"
+}
+
+@test "06-caddy: TRUSTED_PROXY_RANGES renders the trust chain and header_up in all three blocks" {
+    run_06 'TRUSTED_PROXY_RANGES="203.0.113.0/24 2001:db8::/32 198.51.100.7"'
+    [ "$rc" -eq 0 ] || { cat "$STUB_DIR/err"; return 1; }
+    grep -Fq 'trusted_proxies static 203.0.113.0/24 2001:db8::/32 198.51.100.7' "$CADDYFILE_OVERRIDE"
+    grep -Fq 'client_ip_headers X-Forwarded-For' "$CADDYFILE_OVERRIDE"
+    grep -Fq 'trusted_proxies_strict' "$CADDYFILE_OVERRIDE"
+    [ "$(grep -c 'header_up X-Forwarded-For {client_ip}' "$CADDYFILE_OVERRIDE")" = "3" ]
+    [ "$(grep -c 'reverse_proxy 127.0.0.1:8000 {' "$CADDYFILE_OVERRIDE")" = "3" ]
+    # The servers block lives in the global options block, before the site.
+    [ "$(grep -n 'servers {' "$CADDYFILE_OVERRIDE" | cut -d: -f1)" -lt "$(grep -n 'test.example.org {' "$CADDYFILE_OVERRIDE" | cut -d: -f1)" ]
+    # The validated file is the installed one.
+    cmp "$STUB_DIR/validated.caddyfile" "$CADDYFILE_OVERRIDE"
+}
+
+@test "06-caddy: CLIENT_IP_HEADER sets the header Caddy reads, header_up stays X-Forwarded-For" {
+    run_06 'TRUSTED_PROXY_RANGES="203.0.113.0/24"
+CLIENT_IP_HEADER="CF-Connecting-IP"'
+    [ "$rc" -eq 0 ]
+    grep -Fq 'client_ip_headers CF-Connecting-IP' "$CADDYFILE_OVERRIDE"
+    [ "$(grep -c 'header_up X-Forwarded-For {client_ip}' "$CADDYFILE_OVERRIDE")" = "3" ]
+}
+
+@test "06-caddy: an invalid CLIENT_IP_HEADER aborts without touching the current Caddyfile" {
+    mkdir -p "$BATS_TEST_TMPDIR/etc"
+    echo "CURRENT CADDYFILE" > "$BATS_TEST_TMPDIR/etc/Caddyfile"
+    run_06 'TRUSTED_PROXY_RANGES="203.0.113.0/24"
+CLIENT_IP_HEADER="X Bad{"'
+    [ "$rc" -ne 0 ]
+    grep -Fq 'CLIENT_IP_HEADER' "$STUB_DIR/err"
+    [ "$(cat "$CADDYFILE_OVERRIDE")" = "CURRENT CADDYFILE" ]
+    [ "$(count_entries "$WORK/etc")" -eq 1 ]
+}
+
+@test "06-caddy: an invalid range aborts before the Caddyfile is replaced" {
+    local bad
+    for bad in "203.0.113.0/33" "300.1.1.1" "10.0.0.0/8 evil}" "not-an-ip" "10.0.0.0/"; do
+        rm -rf "$BATS_TEST_TMPDIR/stubs" "$BATS_TEST_TMPDIR/etc" "$BATS_TEST_TMPDIR/home"
+        mkdir -p "$BATS_TEST_TMPDIR/etc"
+        echo "CURRENT CADDYFILE" > "$BATS_TEST_TMPDIR/etc/Caddyfile"
+        run_06 "TRUSTED_PROXY_RANGES=\"$bad\""
+        [ "$rc" -ne 0 ]
+        grep -Fq 'invalid address or CIDR range' "$STUB_DIR/err"
+        [ "$(cat "$CADDYFILE_OVERRIDE")" = "CURRENT CADDYFILE" ]
+        [ "$(count_entries "$WORK/etc")" -eq 1 ]
+        [ ! -e "$STUB_DIR/validated.caddyfile" ]
+    done
+}
+
+@test "06-caddy: TRUSTED_PROXY_RANGES with Caddy older than 2.8 stops and keeps the current Caddyfile" {
+    mkdir -p "$BATS_TEST_TMPDIR/etc"
+    echo "CURRENT CADDYFILE" > "$BATS_TEST_TMPDIR/etc/Caddyfile"
+    export CADDY_STUB_VERSION="v2.7.6 h1:stub"
+    run_06 'TRUSTED_PROXY_RANGES="203.0.113.0/24"'
+    [ "$rc" -ne 0 ]
+    grep -Fq 'Caddy 2.8 or later' "$STUB_DIR/err"
+    [ "$(cat "$CADDYFILE_OVERRIDE")" = "CURRENT CADDYFILE" ]
+    [ "$(count_entries "$WORK/etc")" -eq 1 ]
+    [ ! -e "$STUB_DIR/validated.caddyfile" ]
+}
+
+@test "06-caddy: an old Caddy is fine while TRUSTED_PROXY_RANGES is unset" {
+    export CADDY_STUB_VERSION="v2.6.4 h1:stub"
+    run_06 ''
+    [ "$rc" -eq 0 ]
+    cmp "$BATS_TEST_DIRNAME/fixtures/caddyfile-default.golden" "$CADDYFILE_OVERRIDE"
+}
+
+@test "caddy_version_at_least: compares major and minor numerically" {
+    make_caddy_stubs "$BATS_TEST_TMPDIR/bin"
+    export STUB_DIR="$BATS_TEST_TMPDIR"
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+    CADDY_STUB_VERSION="v2.10.0 h1:x" caddy_version_at_least 2 8
+    CADDY_STUB_VERSION="v2.8.0 h1:x" caddy_version_at_least 2 8
+    CADDY_STUB_VERSION="v3.0.0 h1:x" caddy_version_at_least 2 8
+    run env CADDY_STUB_VERSION="v2.7.9 h1:x" PATH="$PATH" bash -c 'source "$0"; caddy_version_at_least 2 8' "$BATS_TEST_DIRNAME/../lib.sh"
+    [ "$status" -ne 0 ]
 }
