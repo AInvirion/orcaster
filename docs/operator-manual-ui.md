@@ -568,8 +568,8 @@ link shows **Status page unavailable**.
 ## 8. Workspace administration (owners)
 
 Open **Workspaces**. Every member sees the workspace name, their role and the
-**Members** list (**Name**, **Role**, **Joined**). Owners also get the
-controls below.
+**Members** list (**Name**, **Role**, **Status**, **Joined**, **Actions**).
+Owners also get the controls below.
 
 ![The Workspaces page](images/operator-ui/workspace.png)
 
@@ -587,10 +587,39 @@ Under **Rename workspace**, type the new name and click **Rename**.
 | Role | Can |
 |------|-----|
 | `member` | Everything in sections 2–4 and 6 except the worker controls (pause, resume, clear cache, delete, send command), which are owner-only; read the secrets table; create enrollment tokens. |
-| `owner` | Also rename the workspace, invite members, set and delete secrets, manage share links, and see every member's tokens. |
+| `owner` | Also rename the workspace, invite and manage members, set and delete secrets, manage share links, and see every member's tokens. |
 
-Removing a member or changing a role is not available in the dashboard; ask
-the server administrator.
+### Manage members
+
+In the **Members** list, the **Actions** column of each row offers:
+
+| Control | Who sees it | What it does |
+|---------|-------------|--------------|
+| **Change role** (`member` / `owner`) | Owners, on every row | Changes the role. Your own row too, if another enabled owner remains. |
+| **Disable** | Owners, on other rows | The member loses access to this workspace only. Their tokens for it are revoked. The row and role stay; **Status** shows `disabled`. |
+| **Enable** | Owners, on disabled rows | Gives access back. Revoked tokens stay revoked: the member mints new ones. |
+| **Remove** | Owners, on other rows | Deletes the membership and revokes the member's tokens for this workspace. To return they need a new invitation. |
+| **Leave workspace** | Everyone, on their own row | You leave the workspace and your tokens for it are revoked. The dashboard opens your next workspace, or **Access denied** if you have none. |
+
+Disable, Remove and Leave ask for confirmation first.
+
+A workspace always keeps at least one enabled owner. The last enabled owner
+sees **Last enabled owner** on their own row instead of **Leave workspace**
+and cannot demote themselves; promote or enable another owner first. A
+disabled owner does not count. You cannot disable or remove yourself: use
+**Leave workspace**.
+
+A disabled member who belongs to other workspaces lands in one of them and
+does not see this workspace in the selector. If you invite a disabled member
+again, the invitation is used up but the member stays disabled: use
+**Enable**.
+
+Every action is written to the audit log (**Actions** page): `remove_member`,
+`leave_workspace`, `disable_member`, `enable_member` and `change_member_role`.
+
+Locking an account in every workspace is not a dashboard action: the server
+administrator runs `orcaster-user disable` on the host (see the [operator
+manual](operator-manual.md#account-lock-server-host)).
 
 ### Worker enrollment tokens
 

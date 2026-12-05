@@ -212,8 +212,9 @@ does not consume the invitation.
   .../join` and `.../register/complete`), a nonexistent, revoked, expired or
   already used token answers `410`; the same if the invitation's workspace is
   disabled (nothing is consumed or created).
-- The dashboard requires an active session and membership in a workspace
-  (`require_workspace`); without them, access to `/admin/` is rejected.
+- The dashboard requires an active session and an enabled membership in a
+  workspace (`require_workspace`); without them, access to `/admin/` is
+  rejected. A membership that an owner disabled counts as no membership.
 
 </details>
 
@@ -3465,7 +3466,7 @@ choose another; the active one is marked with **✓**.
 ### Roles
 
 Your role in the workspace appears as a badge: **owner** or **member**.
-Some actions (renaming the workspace, inviting members, managing [share
+Some actions (renaming the workspace, inviting and managing members, managing [share
 links](#sharing-status-with-third-parties-share-links) and setting or deleting
 [task secrets](#task-secrets), and controlling workers: pause, resume, clear
 cache, delete and worker commands) are exclusive to **owners**. Members see
@@ -3500,8 +3501,47 @@ creating another one (see [Joining another workspace with your current
 account](#joining-another-workspace-with-your-current-account)).
 
 The **Members** section also lists the current members with their **Name**,
-**Role** and the date they joined (**Joined**, in your local zone; see [Dates
-and times](#dates-and-times)).
+**Role**, **Status** (`active` or `disabled`) and the date they joined
+(**Joined**, in your local zone; see [Dates and times](#dates-and-times)).
+
+### Managing members (owner only)
+
+In the **Members** section, the **Actions** column of each row offers:
+
+- **Change role**: choose `member` or `owner` and click **Change role**. You
+  can demote yourself only while another enabled owner remains.
+- **Disable**: the member loses access to this workspace, and only this one.
+  Their personal access tokens for this workspace are revoked. The membership
+  and role are kept and **Status** shows `disabled`.
+- **Enable**: gives a disabled member access again. Tokens revoked by
+  **Disable** stay revoked; the member mints new ones.
+- **Remove**: deletes the membership and revokes the member's personal access
+  tokens for this workspace. To come back they need a new invitation.
+
+**Disable** and **Remove** ask for confirmation. You cannot disable or remove
+yourself (use **Leave workspace**), and the workspace always keeps at least
+one enabled owner: the system refuses any action that would take away the last
+one (a disabled owner does not count). Inviting a disabled member again does
+not enable them; use **Enable**.
+
+Every action is written to the [audit log](#auditing-what-happened).
+
+### Leaving a workspace
+
+Any member, owner or not, sees **Leave workspace** on their own row of the
+**Members** list. After confirming, you lose access to the workspace and your
+personal access tokens for it are revoked; the dashboard opens your next
+workspace, or **Access denied** if you have none left. The last enabled owner
+sees **Last enabled owner** instead and cannot leave until another owner is
+enabled.
+
+### Account lock (server administrator)
+
+An account can also be locked in every workspace at once, but only from the
+server host, with `cd server && uv run orcaster-user disable <email|id>` (and
+`enable` to undo it). A locked user cannot sign in, and their sessions and
+personal access tokens are refused everywhere until the account is enabled.
+There is no dashboard control for this.
 
 ### Worker enrollment tokens
 

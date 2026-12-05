@@ -111,6 +111,42 @@ orcaster --profile team-a task list     # one-off override
 Roles are `owner` and `member`. Both can create, cancel, retry, fork and
 delete tasks and list secrets; only an `owner` can set or delete secrets.
 
+### When your access changes
+
+An owner manages the members of a workspace from the dashboard (see
+[Workspace administration](operator-manual-ui.md#8-workspace-administration-owners)).
+Each change acts on your tokens of that workspace only:
+
+| Change | Your tokens of that workspace | Requests with them |
+|--------|-------------------------------|--------------------|
+| You leave, or an owner removes you | Revoked | `401` |
+| An owner disables you in the workspace | Revoked | `401` |
+| An owner enables you again | Stay revoked | `401`: mint a new token |
+| An owner changes your role | Unchanged | The new role applies on the next request |
+
+A revoked token never works again, also after a new invitation. A token of a
+workspace where your membership is disabled, but that was not revoked (for
+example, a membership disabled directly in the database), answers `403`
+(`not a workspace member`). Tokens of your other workspaces are not affected.
+
+### Account lock (server host)
+
+The server administrator can lock an account in every workspace at once from
+the server host. There is no dashboard control for it:
+
+```sh
+cd server
+uv run orcaster-user disable ada@example.com   # or the user id
+uv run orcaster-user enable ada@example.com
+```
+
+While the account is disabled, its sessions, its passkey sign-in and all its
+tokens are refused (`401`) in every workspace. `enable` restores them; nothing
+is revoked by the lock itself. The email lookup is case-insensitive; if two
+accounts share an email, use the user id. Each change writes a `disable_user`
+or `enable_user` row in the audit log (**Actions**, actor `host-cli`) of every
+workspace the user belongs to. A user without workspaces is only logged.
+
 ---
 
 ## 3. Enqueue tasks

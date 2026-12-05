@@ -7,6 +7,32 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Added
+
+- Workspace owners manage members from the **Members** section of
+  `/admin/workspaces`: change role (`owner`/`member`), disable and enable a
+  member in that workspace only, and remove a member. Any member can leave a
+  workspace. A workspace always keeps one enabled owner (disabled owners do not
+  count); an owner cannot disable or remove themselves. Remove, leave and
+  disable revoke the user's PATs of that workspace, and they stay revoked after
+  a re-enable or a new invitation. A disabled member is a non-member of that
+  workspace: session routes answer `403` or fall back to another enabled
+  workspace, its PATs for that workspace are refused, and the workspace leaves
+  the selector. A
+  re-invite does not re-enable a disabled member. Every action is audited
+  (#97).
+- Host command `orcaster-user disable|enable <email|id>` locks or unlocks an
+  account in every workspace (`users.disabled_at`): sessions, passkey sign-in
+  and PATs are refused while it is disabled. Each change writes an audit row in
+  every workspace of the user (#97).
+
+### Changed
+
+- Migration `0062_workspace_member_disable` adds
+  `workspace_members.disabled_at` and the audit actions `remove_member`,
+  `leave_workspace`, `disable_member`, `enable_member`, `change_member_role`,
+  `disable_user` and `enable_user` (target kinds `member` and `user`).
+
 ## [2.0.2] - 2026-12-05
 
 ### Fixed
