@@ -22,9 +22,7 @@ from urllib.parse import urlsplit
 
 # Names that resolve to the container host itself: the traffic stays on the
 # host's own network stack.
-HOST_GATEWAY_NAMES: frozenset[str] = frozenset(
-    {"host.containers.internal", "host.docker.internal"}
-)
+HOST_GATEWAY_NAMES: frozenset[str] = frozenset({"host.containers.internal", "host.docker.internal"})
 
 
 def _is_local_host(host: str) -> bool:

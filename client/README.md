@@ -258,6 +258,7 @@ environment).
 | `ORCH_API_KEY` | -- | **Not configured through env** (the runtime ignores it). The `api_key` is obtained through self-registration (with an enrollment token) and persisted in `state.json` (volume `orcaster-data`). See the startup callout in [Quick install](#quick-install). |
 | `ORCH_ENROLLMENT_TOKEN` | -- | Enrollment token required on the **first start** when `ORCH_API_KEY` is empty (the worker does `POST /v1/workers/register`). It can be single-use or multi-use (`max_uses`) — one multi-use token serves several workers of a fleet. Once the identity is persisted in `state.json`, it can be left empty. See the startup callout above. |
 | `ORCH_WORKER_NAME` | -- | Optional name to tell workers apart on the same host. |
+| `ORCH_ALLOW_INSECURE_SECRETS` | `false` | Task secrets travel inside the poll response. With an `http://` `ORCH_BASE_URL` to a host that is not loopback or the container host (`host.containers.internal`, `host.docker.internal`) they travel in cleartext: the worker logs a WARNING at startup and for each task with secrets, never the values, and still runs the task. **A later release will fail those tasks** unless this is `true`. Today `true` only replaces the warnings with one startup INFO line. Prefer `https://`. |
 | `ORCH_CAPABILITIES` | -- | Flat JSON name → boolean\|number that tasks request in `eligibility.capabilities`, e.g. `{"gpu":true,"gpu_memory_mb":8192}`. It is sent on `register` and on every `poll`, so changing it does not re-enroll. No quotes around it. Empty: declares nothing; `{}`: clears the stored ones. Invalid: the worker does not start. |
 | `ORCH_HOSTNAME` | -- | Explicit override of the hostname reported on `register`. If empty, the worker uses `HOST_HOSTNAME` → `/etc/host_hostname` → `socket.gethostname()`. |
 | `HOST_HOSTNAME` | -- | Hostname of the host where the container runs. Useful inside Podman/Docker: without this value, `socket.gethostname()` returns the container hash (e.g. `7f3a2b1c9e0d`). Pass `-e HOST_HOSTNAME=$(hostname)` or mount `/etc/hostname:/etc/host_hostname:ro`. |
@@ -946,6 +947,7 @@ environment or `.env` always carries the `ORCH_` prefix:
 | `ORCH_BASE_URL` | `http://localhost:8000` | Base URL of the orchestrator. |
 | `ORCH_STATE_DIR` | `~/.orcaster-worker` | Local state (`state.json`). |
 | `ORCH_ENROLLMENT_TOKEN` | -- | Enrollment token (first start without an `api_key`). |
+| `ORCH_ALLOW_INSECURE_SECRETS` | `false` | Accept task secrets over a cleartext `http://` `ORCH_BASE_URL` to a non-loopback host (see above). |
 | `ORCH_POLL_MIN_SECONDS` | `1.0` | Minimum cadence between polls (lower clamp). |
 | `ORCH_POLL_MAX_SECONDS` | `30.0` | Maximum cadence between polls (upper clamp + backoff). |
 | `ORCH_LEASE_SECONDS` | `120` | Lease TTL. |

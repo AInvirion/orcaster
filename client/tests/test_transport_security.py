@@ -90,7 +90,11 @@ def test_startup_warns_for_remote_http(tmp_path: Path, caplog: pytest.LogCapture
 
 @pytest.mark.parametrize(
     "url",
-    ["https://orcaster.example.com", "http://localhost:8000", "http://host.containers.internal:8000"],
+    [
+        "https://orcaster.example.com",
+        "http://localhost:8000",
+        "http://host.containers.internal:8000",
+    ],
 )
 def test_startup_silent_for_https_and_local(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, url: str
