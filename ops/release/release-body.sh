@@ -5,11 +5,17 @@
 # Worker, CLI, with the asset names and the install and upgrade commands) with
 # @VERSION@ replaced by X.Y.Z, followed by the `## [X.Y.Z]` section of
 # CHANGELOG.md (ops/release/release-notes.sh). Fails when that section is
-# missing or empty, so a release never goes out without its changes.
+# missing or empty, so a release never goes out without its changes. Fails too
+# when the notes are too long for GitHub: GoReleaser v2.20.3 truncates the body
+# at 125000 bytes after appending a final LF, so the notes plus that LF must not
+# exceed 125000 bytes. The workflow and dry-run.sh run this script before
+# anything is published, so they get the check too.
 #
 # Usage:
 #   ops/release/release-body.sh vX.Y.Z [CHANGELOG.md]
 set -euo pipefail
+
+MAX_BYTES=125000
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERSION="${1:?usage: release-body.sh vX.Y.Z [CHANGELOG.md]}"
@@ -26,6 +32,19 @@ fi
 # Read the changes first: a missing section fails before anything is printed.
 changes="$("$HERE/release-notes.sh" "$VERSION" "$CHANGELOG")"
 
-# The version holds only [0-9A-Za-z.-]: safe in the sed replacement.
-sed "s/@VERSION@/$VERSION/g" "$TEMPLATE"
-printf '\n%s\n' "$changes"
+# Build the notes in a file first: the size is checked before anything is
+# printed. The version holds only [0-9A-Za-z.-]: safe in the sed replacement.
+out="$(mktemp)"
+trap 'rm -f "$out"' EXIT
+{
+    sed "s/@VERSION@/$VERSION/g" "$TEMPLATE"
+    printf '\n%s\n' "$changes"
+} >"$out"
+
+# +1: GoReleaser appends a final LF to the notes.
+size=$(($(wc -c <"$out") + 1))
+if [ "$size" -gt "$MAX_BYTES" ]; then
+    echo "ERROR: the notes of $VERSION take $size bytes; GitHub shortens a body over $MAX_BYTES. Shorten the CHANGELOG.md section." >&2
+    exit 1
+fi
+cat "$out"

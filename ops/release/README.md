@@ -44,7 +44,9 @@ repository with the same tags the job is skipped. The full procedure is in
   `OUT_DIR` is not empty. Needs `uv` and git >= 2.37.
 - `release-body.sh vX.Y.Z [CHANGELOG.md]`: prints the release notes:
   `release-body.md` (Server, Worker and CLI sections, with `@VERSION@`
-  replaced) followed by the `## [X.Y.Z]` section of `CHANGELOG.md`.
+  replaced) followed by the `## [X.Y.Z]` section of `CHANGELOG.md`. Fails if
+  the notes plus the final LF that GoReleaser adds pass 125000 bytes (GitHub
+  shortens longer bodies).
 - `release-notes.sh X.Y.Z [CHANGELOG.md]`: prints the `## [X.Y.Z]` section of
   `CHANGELOG.md`; fails if it is missing or empty. `release-body.sh` uses it.
 - `check-archives.sh DIST VERSION COMPONENTS`: opens the CLI archives in `DIST`
@@ -53,9 +55,29 @@ repository with the same tags the job is skipped. The full procedure is in
   lacks one of the three component files or holds any other file, or if
   `orcaster-<version>-checksums.txt` does not list every one of them with its
   SHA-256.
+- `check-goreleaser-config.sh [GORELEASER_YAML]`: fails if the file has a
+  top-level `changelog` key (`changelog:`, `"changelog":`, `'changelog':` or
+  `changelog: {...}`). Any such section can disable the changelog and publish an
+  empty body. A bats test runs it on `orcaster/.goreleaser.yaml`.
+- `check-release-body.sh vX.Y.Z NOTES_FILE OWNER/REPO`: reads the published
+  body with `gh release view` and fails unless it equals `NOTES_FILE`
+  (trailing newlines are ignored; an empty body fails). Fails if the release is
+  a draft. The release workflow runs it last. Needs `GH_TOKEN`.
 - `dry-run.sh [vX.Y.Z] [--out DIR]`: runs `build-components.sh`,
   `release-body.sh`, `goreleaser release --snapshot` and `check-archives.sh`
   locally, without a tag and without publishing. Also `make release-dry-run`.
+
+If the release body check fails: the release is already published and users can
+download it. A rerun of the workflow does not fix the body (GoReleaser keeps a
+body that is not empty). Fix it by hand:
+
+```sh
+ops/release/release-body.sh vX.Y.Z CHANGELOG.md > notes.md
+gh release edit vX.Y.Z -R AInvirion/orcaster --notes-file notes.md
+ops/release/check-release-body.sh vX.Y.Z notes.md AInvirion/orcaster
+```
+
+If the check says the release is a draft, publish or delete the draft.
 
 Procedure: set the version in `server/pyproject.toml` and
 `client/pyproject.toml`, make sure the `## [X.Y.Z]` section of `CHANGELOG.md`

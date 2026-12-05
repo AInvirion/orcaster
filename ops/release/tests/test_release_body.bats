@@ -84,3 +84,42 @@ teardown() {
     [ "$status" -ne 0 ]
     [[ "$stderr" == *"usage: release-body.sh"* ]]
 }
+
+@test "release-body: fails when the notes are over 125000 bytes" {
+    {
+        printf '# Changelog\n\n## [1.2.4] - 2026-12-02\n\n### Fixed\n'
+        line="- $(printf 'x%.0s' $(seq 1 99))"
+        for _ in $(seq 1 1300); do printf '%s\n' "$line"; done
+    } >"$T/big.md"
+    run --separate-stderr bash "$SCRIPT" 1.2.4 "$T/big.md"
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"125000"* ]]
+    [ -z "$output" ]
+}
+
+@test "release-body: the limit counts the final LF that GoReleaser appends" {
+    # Pad the 1.2.3 section so the output is exactly 124999 bytes (passes) and
+    # then 125000 bytes (fails: 125000 + the final LF is over the limit).
+    pad() {
+        { sed '/^- Three\.$/q' "$T/CHANGELOG.md"; printf -- '- %s\n' "$(printf 'y%.0s' $(seq 1 "$1"))"; } >"$T/pad.md"
+    }
+    pad 1
+    with1="$(bash "$SCRIPT" 1.2.3 "$T/pad.md" | wc -c)"
+    n=$((124999 - with1 + 1))
+    pad "$n"
+    run --separate-stderr bash "$SCRIPT" 1.2.3 "$T/pad.md"
+    [ "$status" -eq 0 ]
+    [ "${#output}" -gt 0 ]
+    [ "$(bash "$SCRIPT" 1.2.3 "$T/pad.md" | wc -c)" -eq 124999 ]
+    pad $((n + 1))
+    run --separate-stderr bash "$SCRIPT" 1.2.3 "$T/pad.md"
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"125000"* ]]
+}
+
+@test "release-body: the real v2.0.1 section is under the limit" {
+    ROOT="$(cd "${BATS_TEST_DIRNAME}/../../.." && pwd)"
+    run --separate-stderr bash "$SCRIPT" v2.0.1 "$ROOT/CHANGELOG.md"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"## Server"* ]]
+}
