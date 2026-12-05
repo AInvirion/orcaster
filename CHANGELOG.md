@@ -59,6 +59,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ### Changed
 
+- **API contract change:** `payload.egress_allowlist` accepts at most 256
+  entries of up to 255 characters each. Task creation, fork, worker command,
+  and control-op requests that exceed either limit return HTTP 422. Workers
+  still receive tasks already stored with oversized allowlists (#84).
 - Migration `0062_workspace_member_disable` adds
   `workspace_members.disabled_at` and the audit actions `remove_member`,
   `leave_workspace`, `disable_member`, `enable_member`, `change_member_role`,

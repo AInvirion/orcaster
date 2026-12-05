@@ -21,6 +21,8 @@ SECRET_NAME_MAX_LEN = 128
 # They apply only at write time; rows already stored are still served.
 TASK_ENV_MAX_ENTRIES = 256
 TASK_ENV_NAME_MAX_LEN = SECRET_NAME_MAX_LEN
+EGRESS_ALLOWLIST_MAX_ENTRIES = 256
+EGRESS_ALLOWLIST_ENTRY_MAX_LEN = 255  # A 253-character DNS name plus "*.".
 # Names that a secret cannot take. The denylist only prevents the owner of a
 # workspace (who controls the stored secrets) from overriding, through the
 # server's delivery, a variable that the task declares in `task_env` with a
@@ -226,26 +228,27 @@ def validate_payload_task_env(payload: dict) -> None:
 
 
 def validate_payload_egress_allowlist(payload: dict) -> None:
-    """Validate the SHAPE of `payload.egress_allowlist` if present; `ValueError`.
+    """Raise `ValueError` for an invalid allowlist shape, count, or entry length.
 
-    It is the single rule of the same three routes as `validate_payload_task_env`:
-    creating and forking a task (`AdminCreateTaskRequest`), `POST
-    /admin/workers/{id}/command` and `POST /admin/workers/{id}/control-op`.
-    Without it, a bare `"example.com"` without the brackets would be stored and
-    signed by the other two, and the worker turns a value that is not a list of
-    strings into `None`: no egress restriction.
-
-    Absent (or `None`) is not validated: it is the legacy mode. If present (even
-    `[]`) it must be a list of strings; `[]` is strict mode, not absence. Shape
-    only: the semantics of each entry (exact host or subdomain wildcard) is
-    applied by the worker. Only at write time: rows already stored are still
-    served and run.
+    Task creation, fork, worker command, and control-op validate on write.
+    Workers still receive existing rows and interpret host and wildcard entries.
+    An absent field or `None` keeps legacy mode. An empty list sets strict mode.
     """
     egress = payload.get("egress_allowlist")
     if egress is None:
         return
     if not isinstance(egress, list) or not all(isinstance(x, str) for x in egress):
         raise ValueError("payload.egress_allowlist must be a list of strings")
+    if len(egress) > EGRESS_ALLOWLIST_MAX_ENTRIES:
+        raise ValueError(
+            f"payload.egress_allowlist may have at most {EGRESS_ALLOWLIST_MAX_ENTRIES} entries"
+        )
+    for index, entry in enumerate(egress):
+        if len(entry) > EGRESS_ALLOWLIST_ENTRY_MAX_LEN:
+            raise ValueError(
+                f"payload.egress_allowlist[{index}] is longer than "
+                f"{EGRESS_ALLOWLIST_ENTRY_MAX_LEN} characters"
+            )
 
 
 def looks_like_token(text: str) -> bool:

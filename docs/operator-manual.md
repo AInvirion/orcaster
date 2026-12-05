@@ -187,7 +187,7 @@ A worker reads these payload keys:
 | `commands` | yes | Non-empty list of shell commands. Each runs with `/bin/sh -c`, in order, in a fresh temporary directory; the batch stops at the first non-zero exit. The task's exit code is the one of the last command that ran. |
 | `timeout_seconds` | no | Time limit **per command**. When it is absent, the worker's own default applies (60 seconds unless the worker host changed it). A command that hits it is killed, the batch continues with the next command, and the run ends `failed`. |
 | `task_env` | no | Names of environment variables the task receives (see [Secrets and environment](#secrets-and-environment)). |
-| `egress_allowlist` | no | Hosts the task may reach (see [Network egress](#network-egress)). |
+| `egress_allowlist` | no | Hosts the task may reach. At most 256 entries, each at most 255 characters (see [Network egress](#network-egress)). |
 | `artifacts` | no | `{"include": [...], "exclude": [...], "required": bool}`: collect the files the task writes (see [Artifacts](#artifacts)). |
 | `outcomes` | no | Names for exit codes, read by the server; see [Outcomes](user-manual.md#analyzing-completions-and-failures-outcomes). |
 
@@ -303,6 +303,11 @@ the listed hosts, on ports 80 and 443:
 - `api.example.com` matches that host exactly;
 - `*.example.com` or `.example.com` matches the domain and its subdomains;
 - `[]` allows nothing beyond the proxy's base list.
+
+The server returns HTTP 422 if the allowlist exceeds either limit on task
+creation, fork, worker command, or control-op. Workers still receive stored
+tasks with oversized allowlists. To fork one of those tasks, supply a
+replacement allowlist within both limits.
 
 Traffic goes through the worker's egress proxy. Under a strict `task_env`,
 include `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in `task_env`, or the task

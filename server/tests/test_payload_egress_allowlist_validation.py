@@ -1,17 +1,4 @@
-"""Shape of `payload.egress_allowlist` on the three routes that store a payload.
-
-Creating a task already validated the shape; `POST
-/admin/workers/{id}/command` and `POST /admin/workers/{id}/control-op` did not
-check it, so an `"egress_allowlist": "example.com"` (without the brackets) was
-stored and signed, and the worker turned a value that is not a list of strings
-into `None` — that is, no egress restriction. Now all three go through
-`validate_payload_egress_allowlist`, the same helper and the same message.
-
-Validation happens only on write: a row stored earlier is still
-delivered in the poll unchanged. `test_worker_command_task_env_validation.py`
-covers that for `task_env`; here it is covered for
-`egress_allowlist` on the `command` route.
-"""
+"""Write-time validation and legacy delivery of `payload.egress_allowlist`."""
 
 from __future__ import annotations
 
@@ -32,9 +19,9 @@ from orcaster_server import signing
 from orcaster_server.config import settings
 from orcaster_server.env_names import validate_payload_egress_allowlist
 from orcaster_server.schemas.tasks import AdminCreateTaskRequest
-from tests.conftest import mint_token_via_app
+from tests.conftest import mint_pat_via_app, mint_token_via_app
 
-# The only message: the one that creating a task already used.
+# The existing shape error.
 MESSAGE = "payload.egress_allowlist must be a list of strings"
 
 # Distinctive marker: it must not appear in any byte of the 422 response. A
@@ -75,6 +62,8 @@ REGISTER = {
 }
 
 _ABSENT = object()
+MAX_ENTRIES = 256
+MAX_ENTRY_LENGTH = 255
 
 
 # --- The shared helper ------------------------------------------------------
@@ -223,16 +212,64 @@ async def test_push_route_accepts_an_absent_key(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_signing")
-async def test_row_stored_before_the_guard_is_still_delivered(
-    authed_admin_client: AsyncClient,
+@pytest.mark.parametrize("route", ["create", "fork", *ROUTES])
+async def test_allowlist_limits_on_write_routes(
+    authed_admin_client: AsyncClient, route: str
 ) -> None:
-    """Only on write: a row with a mistyped `egress_allowlist` is still
-    delivered in the poll as stored (validation happens only on write)."""
+    client = authed_admin_client
+    if route in ROUTES:
+        wid, _ = await _register(client)
+    else:
+        token, _ = await mint_pat_via_app()
+        headers = {"Authorization": f"Bearer {token}"}
+        path = "/api/v1/tasks"
+        if route == "fork":
+            parent = await client.post(path, headers=headers, json={"payload": {}})
+            assert parent.status_code == 201, parent.text
+            path = f"{path}/{parent.json()['task_id']}/fork"
+
+    async def write(allowlist: list[str]) -> Response:
+        payload = {"egress_allowlist": allowlist}
+        if route in ROUTES:
+            return await _push(client, route, wid, payload)
+        return await client.post(path, headers=headers, json={"payload": payload})
+
+    at_limits = ["a" * MAX_ENTRY_LENGTH] + [f"host{i}.example" for i in range(MAX_ENTRIES - 1)]
+    accepted = await write(at_limits)
+    assert accepted.status_code == (200 if route in ROUTES else 201), accepted.text
+
+    before = await _task_count()
+    too_long = MARK.ljust(MAX_ENTRY_LENGTH + 1, "a")
+    for allowlist, message in (
+        ([*at_limits, MARK], f"payload.egress_allowlist may have at most {MAX_ENTRIES} entries"),
+        (
+            ["example.com", too_long],
+            f"payload.egress_allowlist[1] is longer than {MAX_ENTRY_LENGTH} characters",
+        ),
+    ):
+        rejected = await write(allowlist)
+        assert rejected.status_code == 422, rejected.text
+        assert message in rejected.json()["detail"][0]["msg"]
+        assert MARK not in rejected.text
+    assert await _task_count() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_signing")
+@pytest.mark.parametrize(
+    "allowlist",
+    ["example.com", [f"host{i}.example" for i in range(MAX_ENTRIES + 1)]],
+    ids=["invalid-shape", "too-many-entries"],
+)
+async def test_row_stored_before_the_guard_is_still_delivered(
+    authed_admin_client: AsyncClient, allowlist: str | list[str]
+) -> None:
+    """A stored allowlist reaches the worker unchanged."""
     wid, key = await _register(authed_admin_client)
     resp = await _push(authed_admin_client, "command", wid, {"egress_allowlist": ["example.com"]})
     assert resp.status_code == 200, resp.text
     task_id = int(resp.json()["task_id"])
-    legacy = {"egress_allowlist": "example.com"}
+    legacy = {"egress_allowlist": allowlist}
     engine = create_async_engine(settings.database_url)
     try:
         async with engine.begin() as conn:
@@ -242,6 +279,15 @@ async def test_row_stored_before_the_guard_is_still_delivered(
             )
     finally:
         await engine.dispose()
+
+    token, _ = await mint_pat_via_app()
+    fork = await authed_admin_client.post(
+        f"/api/v1/tasks/{task_id}/fork",
+        headers={"Authorization": f"Bearer {token}"},
+        json={},
+    )
+    assert fork.status_code == 422, fork.text
+    assert "payload.egress_allowlist" in fork.json()["detail"][0]["msg"]
 
     poll = await authed_admin_client.post(
         f"/v1/workers/{wid}/poll", headers={"X-API-Key": key}, json={"status": "idle"}
