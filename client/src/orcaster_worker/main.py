@@ -101,6 +101,7 @@ from orcaster_worker.task_cache import (
     trash_root,
 )
 from orcaster_worker.task_env import describe_env_sources, render_names
+from orcaster_worker.transport_security import secrets_sent_in_cleartext
 from orcaster_worker.venv_manager import (
     VenvAbandonedError,
     VenvCreationError,
@@ -705,6 +706,53 @@ def _warn_if_memory_cap_missing() -> None:
         )
 
 
+_INSECURE_SECRETS_RISK = (
+    "ORCH_BASE_URL uses http to a host that is not loopback: task secrets delivered by "
+    "the server travel in cleartext and anyone on the network path can read them"
+)
+_INSECURE_SECRETS_FIX = (
+    "Use an https:// ORCH_BASE_URL. A later release will fail tasks that carry secrets "
+    "over such a URL unless ORCH_ALLOW_INSECURE_SECRETS=true"
+)
+
+
+def _warn_if_secrets_in_cleartext(settings: Settings) -> None:
+    """Startup notice when `ORCH_BASE_URL` would carry task secrets in cleartext.
+
+    `http` to loopback or to the container host (`host.containers.internal`)
+    logs nothing. With `ORCH_ALLOW_INSECURE_SECRETS=true` the operator already
+    accepted the risk: one INFO line instead of the WARNING. It never aborts in
+    this release; it names the risk and the host, never a secret.
+    """
+    if not secrets_sent_in_cleartext(str(settings.server_url)):
+        return
+    if settings.allow_insecure_secrets:
+        log.info(
+            "startup: %s; accepted with ORCH_ALLOW_INSECURE_SECRETS=true", _INSECURE_SECRETS_RISK
+        )
+        return
+    log.warning("startup: %s. %s.", _INSECURE_SECRETS_RISK, _INSECURE_SECRETS_FIX)
+
+
+def _warn_if_task_secrets_in_cleartext(settings: Settings, task: PollTaskPayload) -> None:
+    """Per-task WARNING when this task's secrets arrived over a cleartext URL.
+
+    Logs how many secrets, never their values. Silent without secrets,
+    over https or loopback, and with `ORCH_ALLOW_INSECURE_SECRETS=true`.
+    """
+    if not task.secrets or settings.allow_insecure_secrets:
+        return
+    if not secrets_sent_in_cleartext(str(settings.server_url)):
+        return
+    log.warning(
+        "task_id=%s received %d secret(s) in cleartext: %s. %s.",
+        task.task_id,
+        len(task.secrets),
+        _INSECURE_SECRETS_RISK,
+        _INSECURE_SECRETS_FIX,
+    )
+
+
 # Worker variables that a task in legacy mode inherits and that the startup
 # warning names: the enrollment token and the worker credential.
 # Names only; the warning never prints values.
@@ -1060,6 +1108,10 @@ async def _dispatch_poll_task(
         await _emit_synthetic_output(api, settings, task, stderr=task.secrets_error)
         await _safe_complete_poll(api, task, status="failed", exit_code=2)
         return
+
+    # The secrets already crossed the network: only warn (#70). A later release
+    # fails the task here unless ORCH_ALLOW_INSECURE_SECRETS=true.
+    _warn_if_task_secrets_in_cleartext(settings, task)
 
     # 4. Reserved (in-process control op).
     effective_command = task.command if task.command is not None else "run_batch"
@@ -2511,6 +2563,7 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     # gives it away until a task runs away. It goes early, right after configuring
     # the logging, so it lands on the first screen of the log.
     _warn_if_memory_cap_missing()
+    _warn_if_secrets_in_cleartext(settings)
 
     # Per-task allowlist orphaned by a hard kill during the egress window. It goes
     # before the fail-fasts (isolation and pubkey): even if the worker aborts, the
