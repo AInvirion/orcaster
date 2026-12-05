@@ -56,7 +56,7 @@ def _clean_display_name(raw: str) -> str | None:
     return name
 
 
-def _safe_next(raw: str | None) -> str | None:
+def safe_admin_path(raw: str | None) -> str | None:
     """Validates that `raw` is a local path under /admin that is safe to redirect to.
 
     Prevents open redirect: only accepts paths that start with /admin
@@ -118,6 +118,13 @@ def build_router(
             db, inv
         )
 
+    async def _issuer_invalid(db: AsyncSession, inv: Invitation) -> bool:
+        """True if the host says the issuer no longer vouches for the invitation."""
+        return (
+            config.is_invitation_issuer_invalid is not None
+            and await config.is_invitation_issuer_invalid(db, inv)
+        )
+
     def _set_session_cookie(resp: Response, token: str) -> None:
         resp.set_cookie(
             config.cookie_name,
@@ -132,7 +139,7 @@ def build_router(
     @router.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request):
         raw = request.query_params.get("next")
-        safe_next = _safe_next(raw)
+        safe_next = safe_admin_path(raw)
         return _TEMPLATES.TemplateResponse(
             request, "login.html", {"rp_id": config.rp_id, "next": safe_next}
         )
@@ -206,7 +213,14 @@ def build_router(
         user: Annotated[User | None, Depends(require_session_optional)],
     ):
         inv = await inv_service.peek_invitation(db, token)
-        if inv is None or inv.revoked_at is not None or inv.accepted_at is not None:
+        # An issuer that is no longer an enabled owner gets the same generic page
+        # as a revoked invitation: it names no workspace and no role.
+        if (
+            inv is None
+            or inv.revoked_at is not None
+            or inv.accepted_at is not None
+            or await _issuer_invalid(db, inv)
+        ):
             return _TEMPLATES.TemplateResponse(
                 request,
                 "accept_invite.html",

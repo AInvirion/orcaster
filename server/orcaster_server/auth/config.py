@@ -82,6 +82,12 @@ class AuthConfig:
     # accept (join and register); True gives the same 410 as an expired,
     # revoked or used invitation. `auth` does not import `workspaces`.
     is_invitation_refused: Callable[[AsyncSession, Invitation], Awaitable[bool]] | None = None
+    # Host hook: True if the invitation's issuer may no longer vouch for it. It
+    # is a subset of `is_invitation_refused` that the public accept page also
+    # applies, to answer the same generic 410 instead of describing the invite.
+    is_invitation_issuer_invalid: Callable[[AsyncSession, Invitation], Awaitable[bool]] | None = (
+        None
+    )
 
     def __post_init__(self) -> None:
         # Without this, 0 or a negative value silently degraded to "one pending per

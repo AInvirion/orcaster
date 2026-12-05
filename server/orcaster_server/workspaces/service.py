@@ -2,14 +2,19 @@
 resolution of a user's active workspace.
 
 `resolve_active_workspace` implements the fallback policy: it honors the active
-workspace stored in `user_active_workspace` only if the user is still a member;
-otherwise, it falls back to the first membership by `created_at`.
+workspace stored in `user_active_workspace` only if the user is still an enabled
+member; otherwise, it falls back to the first enabled membership by `created_at`.
+
+A membership with `disabled_at` set (migration 0062) is a non-membership for
+every query here except `list_members` (the owner still sees and manages it) and
+`add_member` (a re-invite does not re-enable it).
 """
 
 from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import func, insert, select, update
@@ -20,6 +25,18 @@ from orcaster_server.auth.models import User
 from orcaster_server.workspaces.models import UserActiveWorkspace, Workspace, WorkspaceMember
 
 logger = logging.getLogger(__name__)
+
+# Enabled membership: a disabled one is treated as a non-membership.
+_ENABLED = WorkspaceMember.disabled_at.is_(None)
+
+
+@dataclass(frozen=True)
+class MemberRow:
+    user_id: str
+    display_name: str
+    role: str
+    created_at: datetime
+    disabled_at: datetime | None
 
 
 async def create_workspace(
@@ -54,8 +71,9 @@ async def add_member(
     the existing one does NOT update the membership (`on_conflict_do_nothing`
     preserves the original role). To make that silent case visible, a `warning` is
     emitted when the requested role differs from the one already recorded.
-    Explicit promotion, if needed, should be a dedicated endpoint, not a side
-    effect of re-inviting.
+    Explicit promotion is `workspaces.members.change_member_role`, not a side
+    effect of re-inviting. For the same reason a re-invite does not re-enable a
+    disabled membership: the row is left as is and this returns `False`.
     """
     existing = await db.execute(
         select(WorkspaceMember.role).where(
@@ -84,11 +102,11 @@ async def add_member(
 
 
 async def list_memberships(db: AsyncSession, user_id: str) -> list[WorkspaceMember]:
-    """Memberships of the user, ordered by `created_at` (stable order used as the
-    fallback in `resolve_active_workspace`)."""
+    """Enabled memberships of the user, ordered by `created_at` (stable order used
+    as the fallback in `resolve_active_workspace`)."""
     res = await db.execute(
         select(WorkspaceMember)
-        .where(WorkspaceMember.user_id == user_id)
+        .where(WorkspaceMember.user_id == user_id, _ENABLED)
         .order_by(WorkspaceMember.created_at, WorkspaceMember.workspace_id)
     )
     return list(res.scalars().all())
@@ -97,7 +115,7 @@ async def list_memberships(db: AsyncSession, user_id: str) -> list[WorkspaceMemb
 async def list_membership_workspaces(db: AsyncSession, user_id: str) -> list[tuple[str, str, str]]:
     """Workspaces the user belongs to, with their name, for the switcher.
 
-    Returns `(workspace_id, name, role)` for each membership, ordered by
+    Returns `(workspace_id, name, role)` for each enabled membership, ordered by
     `workspace_members.created_at` (same stable order as `list_memberships`, used
     as the fallback in `resolve_active_workspace`). It JOINs `workspaces` to fetch
     the readable name that the UI shows in the dropdown.
@@ -105,7 +123,7 @@ async def list_membership_workspaces(db: AsyncSession, user_id: str) -> list[tup
     res = await db.execute(
         select(WorkspaceMember.workspace_id, Workspace.name, WorkspaceMember.role)
         .join(Workspace, Workspace.id == WorkspaceMember.workspace_id)
-        .where(WorkspaceMember.user_id == user_id)
+        .where(WorkspaceMember.user_id == user_id, _ENABLED)
         .order_by(WorkspaceMember.created_at, WorkspaceMember.workspace_id)
     )
     return [(str(r[0]), str(r[1]), str(r[2])) for r in res.all()]
@@ -148,6 +166,32 @@ async def is_workspace_disabled(db: AsyncSession, workspace_id: str) -> bool:
     return res.scalar_one_or_none() is not None
 
 
+async def is_enabled_owner(db: AsyncSession, *, workspace_id: str, user_id: str) -> bool:
+    """True if the user is an enabled owner of the workspace with an enabled account.
+
+    Enabled owner: `role = 'owner'`, membership not disabled, and
+    `users.disabled_at` NULL (the instance-wide lock). Like
+    `is_workspace_disabled`, it accepts UUID aliases of the workspace id; an id
+    that is not a UUID is False.
+    """
+    try:
+        parsed = uuid.UUID(workspace_id)
+    except ValueError:
+        return False
+    res = await db.execute(
+        select(WorkspaceMember.user_id)
+        .join(User, User.id == WorkspaceMember.user_id)
+        .where(
+            WorkspaceMember.workspace_id == str(parsed),
+            WorkspaceMember.user_id == user_id,
+            WorkspaceMember.role == "owner",
+            WorkspaceMember.disabled_at.is_(None),
+            User.disabled_at.is_(None),
+        )
+    )
+    return res.scalar_one_or_none() is not None
+
+
 async def rename_workspace(db: AsyncSession, *, workspace_id: str, name: str) -> None:
     """Renames a workspace. It does not commit (the caller decides).
 
@@ -158,26 +202,40 @@ async def rename_workspace(db: AsyncSession, *, workspace_id: str, name: str) ->
     await db.execute(update(Workspace).where(Workspace.id == workspace_id).values(name=name))
 
 
-async def list_members(db: AsyncSession, workspace_id: str) -> list[tuple[str, str, datetime]]:
-    """Members of the workspace with their readable name, role and join date.
+async def list_members(db: AsyncSession, workspace_id: str) -> list[MemberRow]:
+    """Members of the workspace, disabled ones included, for the members section.
 
     JOINs `workspace_members` -> `users` to fetch the `display_name`. Ordered by
-    role (owner first) and then by `created_at` for a stable listing. Returns
-    `(display_name, role, created_at)` per member.
+    role (owner first) and then by `created_at` for a stable listing.
     """
     res = await db.execute(
-        select(User.display_name, WorkspaceMember.role, WorkspaceMember.created_at)
+        select(
+            WorkspaceMember.user_id,
+            User.display_name,
+            WorkspaceMember.role,
+            WorkspaceMember.created_at,
+            WorkspaceMember.disabled_at,
+        )
         .join(User, User.id == WorkspaceMember.user_id)
         .where(WorkspaceMember.workspace_id == workspace_id)
         .order_by(WorkspaceMember.role, WorkspaceMember.created_at)
     )
-    return [(str(r[0]), str(r[1]), r[2]) for r in res.all()]
+    return [
+        MemberRow(
+            user_id=str(r.user_id),
+            display_name=str(r.display_name),
+            role=str(r.role),
+            created_at=r.created_at,
+            disabled_at=r.disabled_at,
+        )
+        for r in res.all()
+    ]
 
 
 async def set_active_workspace(db: AsyncSession, *, user_id: str, workspace_id: str) -> bool:
     """Sets the user's active workspace via UPSERT into `user_active_workspace`.
 
-    It first validates that the user is a member of `workspace_id`; if not, it
+    It first validates that the user is an enabled member of `workspace_id`; if not, it
     returns `False` WITHOUT writing (the caller responds 404 so as not to disclose
     the existence of the workspace). If the user is a member, it UPSERTs on the PK
     `user_id` (`ON CONFLICT DO UPDATE`) and returns `True`. It does not commit:
@@ -187,6 +245,7 @@ async def set_active_workspace(db: AsyncSession, *, user_id: str, workspace_id: 
         select(WorkspaceMember.role).where(
             WorkspaceMember.user_id == user_id,
             WorkspaceMember.workspace_id == workspace_id,
+            _ENABLED,
         )
     )
     if member.scalar_one_or_none() is None:
@@ -206,10 +265,11 @@ async def set_active_workspace(db: AsyncSession, *, user_id: str, workspace_id: 
 async def resolve_active_workspace(db: AsyncSession, user_id: str) -> tuple[str, str] | None:
     """Resolves `(workspace_id, role)` for the user.
 
-    1. If there is a row in `user_active_workspace` and the user is still a member
-       of that workspace, it returns `(workspace_id, role)` with the membership's role.
-    2. Otherwise, it falls back to the first membership by `created_at`.
-    3. With no memberships, it returns `None`.
+    1. If there is a row in `user_active_workspace` and the user is still an
+       enabled member of that workspace, it returns `(workspace_id, role)` with
+       the membership's role.
+    2. Otherwise, it falls back to the first enabled membership by `created_at`.
+    3. With no enabled memberships, it returns `None`.
     """
     active = await db.execute(
         select(UserActiveWorkspace.workspace_id).where(UserActiveWorkspace.user_id == user_id)
@@ -221,6 +281,7 @@ async def resolve_active_workspace(db: AsyncSession, user_id: str) -> tuple[str,
             select(WorkspaceMember.role).where(
                 WorkspaceMember.user_id == user_id,
                 WorkspaceMember.workspace_id == active_ws_id,
+                _ENABLED,
             )
         )
         role = res.scalar_one_or_none()

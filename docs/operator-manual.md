@@ -111,6 +111,58 @@ orcaster --profile team-a task list     # one-off override
 Roles are `owner` and `member`. Both can create, cancel, retry, fork and
 delete tasks and list secrets; only an `owner` can set or delete secrets.
 
+### When your access changes
+
+An owner manages the members of a workspace from the dashboard (see
+[Workspace administration](operator-manual-ui.md#8-workspace-administration-owners)).
+Each change acts on your tokens of that workspace only:
+
+| Change | Your tokens of that workspace | Requests with them |
+|--------|-------------------------------|--------------------|
+| You leave, or an owner removes you | Revoked | `401` |
+| An owner disables you in the workspace | Revoked | `401` |
+| An owner enables you again | Stay revoked | `401`: mint a new token |
+| An owner changes your role | Unchanged | The new role applies on the next request |
+
+A revoked token never works again, also after a new invitation. A token of a
+workspace where your membership is disabled, but that was not revoked (for
+example, a membership disabled directly in the database), answers `403`
+(`not a workspace member`). Tokens of your other workspaces are not affected.
+
+### Account lock (server host)
+
+The server administrator can lock an account in every workspace at once from
+the server host. There is no dashboard control for it:
+
+```sh
+cd server
+uv run orcaster-user disable ada@example.com   # or the user id
+uv run orcaster-user disable --force ada@example.com
+uv run orcaster-user enable ada@example.com
+```
+
+While the account is disabled, its sessions, its passkey sign-in and all its
+tokens are refused (`401`) in every workspace. `disable` also revokes, in every
+workspace, the worker enrollment tokens the user created that can still be used
+and the invitation links they issued that are still pending; the command prints
+how many. `enable` restores sessions, passkey sign-in and tokens; the revoked
+enrollment tokens and invitations stay revoked. The email lookup is case-insensitive; if two
+accounts share an email, use the user id. Each change writes a `disable_user`
+or `enable_user` row in the audit log (**Actions**, actor `host-cli`) of every
+workspace the user belongs to; a `disable_user` row also records how many
+enrollment tokens and invitations of that workspace were revoked, and whether
+`--force` was used (`force`). A user without workspaces is only logged.
+
+`disable` keeps every workspace usable: if the account is the last enabled
+owner of a workspace (no other owner with both an enabled membership and an
+enabled account), the command changes nothing, exits with a non-zero status
+and lists the id and name of each such workspace. Promote or enable another
+owner there first, or add `--force` to lock the account anyway; the command
+then prints a warning for each workspace left without an enabled owner, and
+those workspaces have no usable owner until you run `enable` again.
+
+Invitations minted from the server host (`bootstrap`, `dev_invite`) have no issuer and stay valid, because the host is trusted; only invitations issued by a workspace owner are refused once that owner is no longer an enabled owner.
+
 ---
 
 ## 3. Enqueue tasks

@@ -219,21 +219,29 @@
       </span>
     </span>
     {% if worker.status == "offline" %}
-    <button class="btn-detail-action btn-detail-action-danger"
-            aria-describedby="worker-delete-tip-bubble"
-            hx-delete="/admin/workers/{{ worker.id }}"
-            hx-confirm="Delete worker {{ worker.hostname }}? It is offline; this cannot be undone."
-            data-after-request="dashboard">
-      Delete worker
-    </button>
+    {# Baseline: a plain form POST (works without JS); htmx upgrades the button. #}
+    <form method="post" action="/admin/workers/{{ worker.id }}/retire" class="detail-action-form">
+      <input type="hidden" name="next" value="/admin/workers">
+      <button type="submit" class="btn-detail-action btn-detail-action-danger"
+              aria-describedby="worker-delete-tip-bubble"
+              hx-delete="/admin/workers/{{ worker.id }}"
+              hx-confirm="Delete worker {{ worker.hostname }}? It is offline; this cannot be undone."
+              data-after-request="dashboard">
+        Delete worker
+      </button>
+    </form>
     {% else %}
-    <button class="btn-detail-action btn-detail-action-danger"
-            aria-describedby="worker-delete-tip-bubble"
-            hx-delete="/admin/workers/{{ worker.id }}?force=true"
-            hx-confirm="WARNING: worker {{ worker.hostname }} is {{ worker.status }}. Deleting with force=true will cancel its active executions ({{ throughput.active_count or 0 }}) and remove it. Confirm?"
-            data-after-request="dashboard">
-      Delete (force)
-    </button>
+    <form method="post" action="/admin/workers/{{ worker.id }}/retire" class="detail-action-form">
+      <input type="hidden" name="next" value="/admin/workers">
+      <input type="hidden" name="force" value="true">
+      <button type="submit" class="btn-detail-action btn-detail-action-danger"
+              aria-describedby="worker-delete-tip-bubble"
+              hx-delete="/admin/workers/{{ worker.id }}?force=true"
+              hx-confirm="WARNING: worker {{ worker.hostname }} is {{ worker.status }}. Deleting with force=true will cancel its active executions ({{ throughput.active_count or 0 }}) and remove it. Confirm?"
+              data-after-request="dashboard">
+        Delete (force)
+      </button>
+    </form>
     {% endif %}
     {% endif %}
     <span id="worker-cache-block" class="worker-cache-block">

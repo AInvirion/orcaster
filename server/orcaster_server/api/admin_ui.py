@@ -97,6 +97,18 @@ from orcaster_server.workspaces.enrollment import (
     mint_enrollment_token_returning_id,
     revoke_enrollment_token_by_id,
 )
+from orcaster_server.workspaces.members import (
+    EnrolledWorker,
+    MemberActionError,
+    MemberError,
+    change_member_role,
+    disable_member,
+    enable_member,
+    leave_workspace,
+    list_enrolled_workers,
+    lock_issuer,
+    remove_member,
+)
 from orcaster_server.workspaces.service import (
     get_workspace_name,
     list_members,
@@ -789,7 +801,7 @@ _SQL_LIST_ADMIN_ACTIONS = text(
 )
 
 # Universe of valid values for the audit log filters. They must match
-# the CHECK constraints of `admin_actions` (current state as of migration 0056; we do not
+# the CHECK constraints of `admin_actions` (current state as of migration 0062; we do not
 # use a native enum to ease evolution). Without this, existing actions
 # missing from the list render in the table but cannot be filtered.
 # `tests/test_migration_0048.py` compares this tuple against the real DB CHECK,
@@ -820,8 +832,25 @@ _ACTION_VALUES = (
     "set_task_secret",
     "delete_task_secret",
     "deliver_task_secrets",
+    # Migration 0062: workspace member access control.
+    "remove_member",
+    "leave_workspace",
+    "disable_member",
+    "enable_member",
+    "change_member_role",
+    "disable_user",
+    "enable_user",
 )
-_TARGET_KIND_VALUES = ("worker", "task", "pat", "enrollment_token", "share_token", "task_secret")
+_TARGET_KIND_VALUES = (
+    "worker",
+    "task",
+    "pat",
+    "enrollment_token",
+    "share_token",
+    "task_secret",
+    "member",
+    "user",
+)
 
 
 _SQL_GET_TASK = text(
@@ -1353,13 +1382,29 @@ async def _workspaces_context(
         }
         for t in token_rows
     ]
+    # Owner only: the live workers each user enrolled here, for the review when a
+    # member leaves (issue #97). Members' rows get theirs; the workers of users
+    # who are no longer members go to their own section. Nothing is retired
+    # automatically: each entry offers the existing soft-delete.
+    enrolled_workers: dict[str, list[EnrolledWorker]] = {}
+    former_member_workers: dict[str, list[EnrolledWorker]] = {}
+    if ctx.role == "owner":
+        member_ids = {m.user_id for m in members}
+        for w in await list_enrolled_workers(session, ctx.workspace_id):
+            target = enrolled_workers if w.user_id in member_ids else former_member_workers
+            target.setdefault(w.user_id, []).append(w)
     return {
         **header,
         "is_owner": ctx.role == "owner",
-        "members": [
-            {"display_name": name, "role": role, "created_at": created_at}
-            for (name, role, created_at) in members
-        ],
+        "current_user_id": ctx.user.id,
+        "members": members,
+        "enrolled_workers": enrolled_workers,
+        "former_member_workers": former_member_workers,
+        # The UI hides the controls that would take away the last enabled owner;
+        # the service layer enforces the same rule (`workspaces/members.py`).
+        "enabled_owner_count": sum(
+            1 for m in members if m.role == "owner" and m.disabled_at is None
+        ),
         "tokens": tokens,
         "invite_url": invite_url,
         "enrollment_token": enrollment_token,
@@ -1438,6 +1483,28 @@ async def admin_workspace_rename(
     return RedirectResponse(url="/admin/workspaces", status_code=303)
 
 
+async def _lock_issuer_or_403(
+    session: AsyncSession, ctx: WorkspaceContext, *, owner_required: bool = False
+) -> None:
+    """Serializes a credential mint against offboarding (issue #97).
+
+    `require_workspace` resolved the role before any lock; a concurrent remove,
+    disable, demote or account lock may have committed since. Under the lock the
+    issuer is re-checked, and a lost membership or role is 403 before anything is
+    issued. The lock is held until the handler commits the new credential.
+    """
+    try:
+        await lock_issuer(
+            session,
+            workspace_id=ctx.workspace_id,
+            user_id=ctx.user.id,
+            owner_required=owner_required,
+        )
+    except MemberActionError as exc:
+        detail = "owner role required" if exc.code is MemberError.ACTOR_NOT_OWNER else "forbidden"
+        raise HTTPException(status_code=403, detail=detail) from exc
+
+
 # auth: owner-only (members get 403).
 @router.post("/workspaces/invite")
 async def admin_workspace_invite(
@@ -1450,6 +1517,7 @@ async def admin_workspace_invite(
         raise HTTPException(status_code=400, detail="role must be 'owner' or 'member'")
     # The label is human-readable text (workspace name); the acceptance
     # page still derives workspace and role from the payload.
+    await _lock_issuer_or_403(session, ctx, owner_required=True)
     ws_name = await get_workspace_name(session, ctx.workspace_id)
     token = await create_invitation(
         session,
@@ -1495,6 +1563,7 @@ async def admin_workspace_mint_token(
         # Same pattern as rename: re-render with error and 400 (no-JS fallback).
         ctx_data = await _workspaces_context(session, ctx, error="Invalid token settings.")
         return templates.TemplateResponse(request, "workspaces.html", ctx_data, status_code=400)
+    await _lock_issuer_or_403(session, ctx)
     token, token_id = await mint_enrollment_token_returning_id(
         session,
         workspace_id=ctx.workspace_id,
@@ -1614,6 +1683,264 @@ async def admin_workspace_delete_token(
     if request.query_params.get("show") == "all":
         redirect_url += "?show=all"
     return RedirectResponse(url=redirect_url, status_code=303)
+
+
+# --- Member access control ---------------------------------------------------
+#
+# Owner-only actions on a membership of the active workspace, plus "Leave
+# workspace" for any member. The service layer (`workspaces/members.py`) holds
+# the rules: per-workspace lock, last enabled owner guard, no self remove or
+# self disable, PAT revocation. A target that is not a member of the active
+# workspace is 404 (no cross-tenant disclosure). Every success is audited before
+# the commit. A refusal re-renders the page with the message (no-JS fallback).
+
+_MEMBER_ERROR_MESSAGES = {
+    MemberError.LAST_OWNER: (
+        "This would leave the workspace without an enabled owner. "
+        "Promote or enable another owner first: a workspace needs its last enabled owner."
+    ),
+    MemberError.SELF_ACTION: (
+        "You cannot remove or disable yourself. Use Leave workspace to leave it."
+    ),
+    MemberError.INVALID_ROLE: "Role must be 'owner' or 'member'.",
+}
+
+
+def _member_user_id(user_id: str) -> str:
+    """Canonical UUID of the target user, or 404 (not a 500 from a pg parse error)."""
+    try:
+        return str(UUID(user_id))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=404, detail="member not found") from exc
+
+
+async def _member_refused(
+    request: Request, session: AsyncSession, ctx: WorkspaceContext, exc: MemberActionError
+) -> Response:
+    """Maps a refused member action to its HTTP answer.
+
+    Nothing was written: the service raises before any change. The only effect
+    is the workspace row lock, released when the request's session closes. No
+    rollback here: it would expire `ctx.user`, which the re-render still reads.
+    """
+    if exc.code is MemberError.NOT_FOUND:
+        raise HTTPException(status_code=404, detail="member not found") from exc
+    if exc.code is MemberError.ACTOR_NOT_OWNER:
+        # The actor lost the owner role (or the membership) while this request
+        # waited for the workspace lock.
+        raise HTTPException(status_code=403, detail="owner role required") from exc
+    if exc.code is MemberError.ACTOR_NOT_MEMBER:
+        # Leave lost the race to a disable: the membership is disabled now.
+        raise HTTPException(status_code=403, detail="membership disabled") from exc
+    status_code = 400 if exc.code is MemberError.INVALID_ROLE else 409
+    ctx_data = await _workspaces_context(session, ctx, error=_MEMBER_ERROR_MESSAGES[exc.code])
+    return templates.TemplateResponse(request, "workspaces.html", ctx_data, status_code=status_code)
+
+
+_STALE_WORKSPACE_MESSAGE = (
+    "This form was opened for a different workspace than your active one, likely "
+    "before you switched workspaces in another tab. Nothing was changed; review "
+    "the members below and try again."
+)
+
+
+async def _stale_workspace_form(
+    request: Request, session: AsyncSession, ctx: WorkspaceContext, workspace_id: str
+) -> Response | None:
+    """409 re-render when the form's `workspace_id` is not the active workspace.
+
+    The member routes act on the active workspace (`ctx.workspace_id`), which
+    another tab may have switched since this page was rendered. Each form posts
+    the workspace it was rendered for; a missing, malformed or different value is
+    refused before anything is written, so a stale form never changes a
+    different workspace.
+    """
+    try:
+        posted = str(UUID(workspace_id))
+    except (ValueError, TypeError):
+        posted = None
+    if posted == ctx.workspace_id:
+        return None
+    ctx_data = await _workspaces_context(session, ctx, error=_STALE_WORKSPACE_MESSAGE)
+    return templates.TemplateResponse(request, "workspaces.html", ctx_data, status_code=409)
+
+
+async def _audit_member(
+    session: AsyncSession,
+    ctx: WorkspaceContext,
+    *,
+    action: str,
+    user_id: str,
+    payload: dict[str, Any] | None = None,
+) -> None:
+    await record_admin_action(
+        session,
+        workspace_id=ctx.workspace_id,
+        action=action,
+        target_kind="member",
+        target_id=user_id,
+        actor=ctx.user.id,
+        payload=payload,
+    )
+
+
+# auth: owner-only (members get 403). Self is refused (use leave).
+@router.post("/workspaces/members/{user_id}/remove")
+async def admin_workspace_member_remove(
+    request: Request,
+    session: SessionDep,
+    ctx: WorkspaceDep,
+    user_id: str,
+    workspace_id: Annotated[str, Form()] = "",
+) -> Response:
+    _require_owner(ctx)
+    if (stale := await _stale_workspace_form(request, session, ctx, workspace_id)) is not None:
+        return stale
+    user_id = _member_user_id(user_id)
+    try:
+        change = await remove_member(
+            session, workspace_id=ctx.workspace_id, user_id=user_id, actor_user_id=ctx.user.id
+        )
+    except MemberActionError as exc:
+        return await _member_refused(request, session, ctx, exc)
+    await _audit_member(
+        session,
+        ctx,
+        action="remove_member",
+        user_id=user_id,
+        payload={"role": change.previous_role, **change.audit_counts()},
+    )
+    await session.commit()
+    return RedirectResponse(url="/admin/workspaces", status_code=303)
+
+
+# auth: owner-only (members get 403). Self is refused.
+@router.post("/workspaces/members/{user_id}/disable")
+async def admin_workspace_member_disable(
+    request: Request,
+    session: SessionDep,
+    ctx: WorkspaceDep,
+    user_id: str,
+    workspace_id: Annotated[str, Form()] = "",
+) -> Response:
+    _require_owner(ctx)
+    if (stale := await _stale_workspace_form(request, session, ctx, workspace_id)) is not None:
+        return stale
+    user_id = _member_user_id(user_id)
+    try:
+        change = await disable_member(
+            session, workspace_id=ctx.workspace_id, user_id=user_id, actor_user_id=ctx.user.id
+        )
+    except MemberActionError as exc:
+        return await _member_refused(request, session, ctx, exc)
+    if change.changed:
+        await _audit_member(
+            session,
+            ctx,
+            action="disable_member",
+            user_id=user_id,
+            payload={"role": change.previous_role, **change.audit_counts()},
+        )
+        await session.commit()
+    return RedirectResponse(url="/admin/workspaces", status_code=303)
+
+
+# auth: owner-only (members get 403).
+@router.post("/workspaces/members/{user_id}/enable")
+async def admin_workspace_member_enable(
+    request: Request,
+    session: SessionDep,
+    ctx: WorkspaceDep,
+    user_id: str,
+    workspace_id: Annotated[str, Form()] = "",
+) -> Response:
+    _require_owner(ctx)
+    if (stale := await _stale_workspace_form(request, session, ctx, workspace_id)) is not None:
+        return stale
+    user_id = _member_user_id(user_id)
+    try:
+        change = await enable_member(
+            session, workspace_id=ctx.workspace_id, user_id=user_id, actor_user_id=ctx.user.id
+        )
+    except MemberActionError as exc:
+        return await _member_refused(request, session, ctx, exc)
+    if change.changed:
+        await _audit_member(
+            session,
+            ctx,
+            action="enable_member",
+            user_id=user_id,
+            payload={"role": change.previous_role},
+        )
+        await session.commit()
+    return RedirectResponse(url="/admin/workspaces", status_code=303)
+
+
+# auth: owner-only (members get 403). Self-demote allowed while another enabled
+# owner remains.
+@router.post("/workspaces/members/{user_id}/role")
+async def admin_workspace_member_role(
+    request: Request,
+    session: SessionDep,
+    ctx: WorkspaceDep,
+    user_id: str,
+    role: Annotated[str, Form()] = "",
+    workspace_id: Annotated[str, Form()] = "",
+) -> Response:
+    _require_owner(ctx)
+    if (stale := await _stale_workspace_form(request, session, ctx, workspace_id)) is not None:
+        return stale
+    user_id = _member_user_id(user_id)
+    try:
+        change = await change_member_role(
+            session,
+            workspace_id=ctx.workspace_id,
+            user_id=user_id,
+            role=role,
+            actor_user_id=ctx.user.id,
+        )
+    except MemberActionError as exc:
+        return await _member_refused(request, session, ctx, exc)
+    if change.changed:
+        await _audit_member(
+            session,
+            ctx,
+            action="change_member_role",
+            user_id=user_id,
+            payload=(
+                {"from": change.previous_role, "to": role}
+                | ({"revoked_invitations": change.revoked_invitations} if role == "member" else {})
+            ),
+        )
+        await session.commit()
+    return RedirectResponse(url="/admin/workspaces", status_code=303)
+
+
+# auth: gated by require_workspace; any member (owner or member) leaves the
+# active workspace. The last enabled owner cannot leave.
+@router.post("/workspaces/leave")
+async def admin_workspace_leave(
+    request: Request,
+    session: SessionDep,
+    ctx: WorkspaceDep,
+    workspace_id: Annotated[str, Form()] = "",
+) -> Response:
+    if (stale := await _stale_workspace_form(request, session, ctx, workspace_id)) is not None:
+        return stale
+    try:
+        change = await leave_workspace(session, workspace_id=ctx.workspace_id, user_id=ctx.user.id)
+    except MemberActionError as exc:
+        return await _member_refused(request, session, ctx, exc)
+    await _audit_member(
+        session,
+        ctx,
+        action="leave_workspace",
+        user_id=ctx.user.id,
+        payload={"role": change.previous_role, **change.audit_counts()},
+    )
+    await session.commit()
+    # `/admin/` resolves the next enabled membership, or 403 without any.
+    return RedirectResponse(url="/admin/", status_code=303)
 
 
 # auth: gated by require_workspace; owner sees the uses of any token of the
@@ -1769,6 +2096,7 @@ async def admin_pat_mint(
         if days not in _PAT_EXPIRY_DAYS:
             raise HTTPException(status_code=400, detail="invalid expiration")
         expires_at = datetime.now(UTC) + timedelta(days=int(days))
+    await _lock_issuer_or_403(session, ctx)
     token, pat_id = await mint_pat_returning_id(
         session,
         user_id=ctx.user.id,

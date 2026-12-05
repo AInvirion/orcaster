@@ -7,6 +7,63 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Added
+
+- Workspace owners manage members from the **Members** section of
+  `/admin/workspaces`: change role (`owner`/`member`), disable and enable a
+  member in that workspace only, and remove a member. Any member can leave a
+  workspace. A workspace always keeps one enabled owner (disabled owners do not
+  count); an owner cannot disable or remove themselves. Remove, leave and
+  disable revoke the user's PATs of that workspace, and they stay revoked after
+  a re-enable or a new invitation. A disabled member is a non-member of that
+  workspace: session routes answer `403` or fall back to another enabled
+  workspace, its PATs for that workspace are refused, and the workspace leaves
+  the selector. A
+  re-invite does not re-enable a disabled member. Every action is audited
+  (#97).
+- Host command `orcaster-user disable|enable <email|id>` locks or unlocks an
+  account in every workspace (`users.disabled_at`): sessions, passkey sign-in
+  and PATs are refused while it is disabled. Each change writes an audit row in
+  every workspace of the user (#97).
+- Remove, leave and disable also revoke the user's worker enrollment tokens
+  that can still be used and their pending invitations for that workspace;
+  demoting an owner revokes their pending invitations; `orcaster-user disable`
+  revokes both in every workspace. The audit rows record the revoked counts
+  (#97).
+- Owners see, on the members page, the live workers each member enrolled in
+  the workspace and a section for workers enrolled by former members, each
+  with a **Retire** button that uses the existing worker soft-delete. The remove
+  and disable confirmations name those workers (#97).
+- `orcaster-user disable` refuses, with a non-zero exit and nothing changed,
+  when it would leave a workspace without an enabled owner (enabled membership
+  and enabled account), and prints the id and name of each such workspace. The
+  new `--force` flag disables the account anyway; the audit rows record
+  whether it was used (#97).
+
+### Security
+
+- Consuming an invitation (signed-in join or new account registration) answers
+  `410` when its issuer is no longer an enabled owner of the workspace or their
+  account is locked (#97).
+- Minting a PAT, an enrollment token or an invitation takes the same
+  per-workspace lock as member offboarding and re-checks the issuer under it,
+  so a mint that races a removal, disable, demote or account lock is refused
+  or revoked by that action (#97).
+- The last-enabled-owner rule counts only owners whose account is also
+  enabled: an owner locked with `orcaster-user disable` no longer lets the
+  last usable owner demote themselves or leave (#97).
+- Member actions (role change, disable, enable, remove) and **Leave workspace**
+  post the workspace their form was rendered for. A form from another
+  workspace, for example a tab opened before switching workspace in a second
+  tab, is refused with `409` and changes nothing (#97).
+
+### Changed
+
+- Migration `0062_workspace_member_disable` adds
+  `workspace_members.disabled_at` and the audit actions `remove_member`,
+  `leave_workspace`, `disable_member`, `enable_member`, `change_member_role`,
+  `disable_user` and `enable_user` (target kinds `member` and `user`).
+
 ## [2.0.2] - 2026-12-05
 
 ### Fixed

@@ -20,6 +20,7 @@ EXPECTED_SCRIPTS = {
     "orcaster-task-secrets-keys": "orcaster_server.cli.task_secrets_keys:main",
     "orcaster-workspace-quota": "orcaster_server.cli.workspace_quota:main",
     "orcaster-dev-invite": "orcaster_server.cli.dev_invite:main",
+    "orcaster-user": "orcaster_server.cli.user:main",
 }
 
 

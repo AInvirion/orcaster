@@ -520,11 +520,14 @@ class AdminAction(Base):
             "'mint_enrollment_token','revoke_enrollment_token','delete_enrollment_token',"
             "'clear_worker_cache','bulk_retry_task','consume_enrollment_token',"
             "'pause_worker','resume_worker','mint_share_token','revoke_share_token',"
-            "'set_task_secret','delete_task_secret','deliver_task_secrets')",
+            "'set_task_secret','delete_task_secret','deliver_task_secrets',"
+            "'remove_member','leave_workspace','disable_member','enable_member',"
+            "'change_member_role','disable_user','enable_user')",
             name="admin_actions_action_check",
         ),
         CheckConstraint(
-            "target_kind IN ('worker','task','pat','enrollment_token','share_token','task_secret')",
+            "target_kind IN ('worker','task','pat','enrollment_token','share_token',"
+            "'task_secret','member','user')",
             name="admin_actions_target_kind_check",
         ),
         Index("admin_actions_target_idx", "target_kind", "target_id"),

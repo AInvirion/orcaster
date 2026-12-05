@@ -1629,6 +1629,7 @@ tbody td code {
 .badge-cancelled,
 .badge-expired,
 .badge-revoked,
+.badge-disabled,
 .badge-delete_worker,
 .badge-delete_task {
   background: var(--danger-bg);
@@ -2870,6 +2871,44 @@ ul.row-actions-portal > li > a.danger:focus-visible {
   background: var(--danger-bg);
   color: var(--danger-fg);
 }
+
+/* Retire/delete as a form POST (no-JS baseline): the button inside the menu
+ * looks like the other menu items. */
+details.row-actions > ul > li > form.row-action-form,
+ul.row-actions-portal > li > form.row-action-form { margin: 0; }
+details.row-actions > ul > li > form > button,
+ul.row-actions-portal > li > form > button {
+  display: block;
+  width: 100%;
+  padding: var(--sp-2) var(--sp-3);
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  text-align: left;
+  color: var(--text);
+  cursor: pointer;
+}
+details.row-actions > ul > li > form > button.danger,
+ul.row-actions-portal > li > form > button.danger { color: var(--text-muted); }
+details.row-actions > ul > li > form > button:hover,
+details.row-actions > ul > li > form > button:focus-visible,
+ul.row-actions-portal > li > form > button:hover,
+ul.row-actions-portal > li > form > button:focus-visible {
+  background: var(--surface-2);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+details.row-actions > ul > li > form > button.danger:hover,
+details.row-actions > ul > li > form > button.danger:focus-visible,
+ul.row-actions-portal > li > form > button.danger:hover,
+ul.row-actions-portal > li > form > button.danger:focus-visible {
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+}
+form.detail-action-form { display: contents; }
 
 @keyframes dropdown-in {
   from { opacity: 0; transform: translateY(-4px); }
@@ -6084,6 +6123,46 @@ body:has(.kbd-cheatsheet.is-open) .kbd-toggle {
   font-family: var(--font-mono);
 }
 .ws-inline-form { margin: 0; }
+
+/* Members table: per-row controls (role, enable/disable, remove, leave).
+   Wraps on narrow screens instead of widening the table. */
+.col-member-actions { text-align: right; }
+.member-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  justify-content: flex-end;
+  align-items: center;
+}
+/* Workers a member enrolled (issue #97): one line per worker with its status
+   and the Retire action; wraps on narrow screens. */
+.enrolled-workers {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--sp-1);
+}
+.enrolled-workers li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  align-items: center;
+}
+.member-role-form {
+  display: inline-flex;
+  gap: var(--sp-1);
+  align-items: center;
+}
+.member-role-form select {
+  padding: 0.2rem 0.5rem;
+  font-family: inherit;
+  font-size: var(--fs-xs);
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+}
 
 /* Enrollment tokens form: scoped label+control groups. It does not affect the
    other .ws-form (rename/invite/PATs) which use a flat row of inputs. */

@@ -12,13 +12,15 @@ import uuid as uuid_pkg
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orcaster_server.api._reason import reason_from_request
 from orcaster_server.audit import record_admin_action
+from orcaster_server.auth.router import safe_admin_path
 from orcaster_server.db import get_session
 from orcaster_server.deps import WorkspaceContext, require_workspace_owner
 from orcaster_server.env_names import validate_payload_egress_allowlist, validate_payload_task_env
@@ -28,6 +30,7 @@ from orcaster_server.signing import (
     sign_task,
     signature_to_b64,
 )
+from orcaster_server.workspaces.members import MemberActionError, lock_issuer
 
 router = APIRouter(prefix="/admin/workers", tags=["admin"])
 
@@ -310,29 +313,36 @@ async def admin_clear_worker_cache(
     return {"status": "requested"}
 
 
-# auth: owner-only (require_workspace_owner)
-@router.delete("/{worker_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def admin_delete_worker(
-    worker_id: str,
-    session: SessionDep,
-    ctx: OwnerDep,
-    force: bool = False,
-) -> Response:
-    """Soft-delete the worker.
+async def retire_worker(
+    session: AsyncSession, ctx: WorkspaceContext, worker_id: str, *, force: bool
+) -> None:
+    """Soft-delete the worker (shared by the DELETE route and the no-JS form POST).
 
     Deleting a worker does not remove the row (a hard delete would cascade
     through `ON DELETE CASCADE` and wipe `task_executions`, losing history).
     It sets `deleted_at = now()` and, in the same transaction:
 
-    - (`?force=true` only) soft-cancels the worker's active executions.
+    - (`force` only) soft-cancels the worker's active executions.
     - Soft-cancels the pending push tasks whose `target_worker_id` is this
       worker (with `cancelled_reason='target_worker_deleted'`), because
       without a target worker those tasks would be orphaned.
 
-    Idempotent: if the worker was already soft-deleted, we respond 204
-    silently without touching anything (the UPDATEs are not re-run and no
-    second admin_action is recorded). 404 only if the row never existed.
+    Idempotent: if the worker was already soft-deleted, it returns silently
+    without touching anything (the UPDATEs are not re-run and no second
+    admin_action is recorded). 404 only if the row never existed in the active
+    workspace, 409 if the worker is not offline and `force` is false.
+
+    The owner role that `require_workspace_owner` resolved may be stale by now
+    (a concurrent demote, disable, remove or account lock): `lock_issuer`
+    re-checks it under the workspace lock and the account's `FOR SHARE`, held
+    until the commit, and a lost role is 403 before anything changes.
     """
+    try:
+        await lock_issuer(
+            session, workspace_id=ctx.workspace_id, user_id=ctx.user.id, owner_required=True
+        )
+    except MemberActionError as exc:
+        raise HTTPException(status_code=403, detail="owner role required") from exc
     row = (
         await session.execute(
             _SQL_GET_WORKER_FOR_DELETE, {"id": worker_id, "workspace_id": ctx.workspace_id}
@@ -340,9 +350,9 @@ async def admin_delete_worker(
     ).first()
     if row is None:
         raise HTTPException(status_code=404, detail="worker not found")
-    # Idempotent: already soft-deleted -> 204 with no side effects.
+    # Idempotent: already soft-deleted -> no side effects.
     if row[1] is not None:
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
+        return
     if not force and row[0] != "offline":
         raise HTTPException(
             status_code=409,
@@ -368,7 +378,40 @@ async def admin_delete_worker(
         actor=ctx.user.id,
     )
     await session.commit()
+
+
+# auth: owner-only (require_workspace_owner)
+@router.delete("/{worker_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def admin_delete_worker(
+    worker_id: str,
+    session: SessionDep,
+    ctx: OwnerDep,
+    force: bool = False,
+) -> Response:
+    """Soft-delete the worker (see `retire_worker`). Needs JavaScript (HTTP DELETE)."""
+    await retire_worker(session, ctx, worker_id, force=force)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# auth: owner-only (require_workspace_owner); same-origin check in `require_session`
+@router.post("/{worker_id}/retire")
+async def admin_retire_worker_form(
+    worker_id: str,
+    session: SessionDep,
+    ctx: OwnerDep,
+    force: Annotated[bool, Form()] = False,
+    next: Annotated[str, Form()] = "",  # noqa: A002 - form field name
+) -> RedirectResponse:
+    """No-JS baseline of the DELETE route: a plain form POST, then 303 back.
+
+    `next` is honoured only if it is a local `/admin` path; anything else goes
+    to the workers page (no open redirect).
+    """
+    await retire_worker(session, ctx, worker_id, force=force)
+    return RedirectResponse(
+        url=safe_admin_path(next) or "/admin/workers",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
 
 
 # auth: owner-only (require_workspace_owner)
