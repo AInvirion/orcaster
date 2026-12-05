@@ -109,11 +109,12 @@ snapshot:
   # asset names of the release.
   version_template: "{{ .Version }}"
 
-changelog:
-  # The release notes come from the CHANGELOG.md section of the tag
-  # (ops/release/release-notes.sh, passed with --release-notes), not from
-  # commit history.
-  disable: true
+# No `changelog:` section on purpose. The release notes come from the
+# CHANGELOG.md section of the tag (ops/release/release-body.sh, passed with
+# --release-notes), not from commit history. `changelog.disable: true` must not
+# be set: it makes GoReleaser skip the step that reads --release-notes and the
+# release is published with an empty body. The release workflow checks the
+# published body (ops/release/check-release-body.sh).
 
 release:
   # Published to the public repository only; the release workflow runs there
