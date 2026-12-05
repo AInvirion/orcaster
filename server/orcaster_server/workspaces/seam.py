@@ -146,9 +146,17 @@ async def on_invitation_accepted(
                 user.id,
                 workspace_id,
             )
-        # The user lands in the workspace they joined. They are always a member
-        # here (just inserted or pre-existing), so it cannot return False.
-        await service.set_active_workspace(db, user_id=user.id, workspace_id=workspace_id)
+        # The user lands in the workspace they joined. A membership that an owner
+        # disabled stays disabled on re-invite: `set_active_workspace` refuses it
+        # and the active workspace does not change (re-enable is an owner action).
+        if not await service.set_active_workspace(db, user_id=user.id, workspace_id=workspace_id):
+            _log.info(
+                "invitation %s accepted by user %s whose membership of workspace %s is "
+                "disabled; it stays disabled and is not made active",
+                inv.id,
+                user.id,
+                workspace_id,
+            )
         return
 
     _log.warning(
