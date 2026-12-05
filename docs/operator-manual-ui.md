@@ -596,12 +596,28 @@ In the **Members** list, the **Actions** column of each row offers:
 | Control | Who sees it | What it does |
 |---------|-------------|--------------|
 | **Change role** (`member` / `owner`) | Owners, on every row | Changes the role. Your own row too, if another enabled owner remains. |
-| **Disable** | Owners, on other rows | The member loses access to this workspace only. Their tokens for it are revoked. The row and role stay; **Status** shows `disabled`. |
-| **Enable** | Owners, on disabled rows | Gives access back. Revoked tokens stay revoked: the member mints new ones. |
-| **Remove** | Owners, on other rows | Deletes the membership and revokes the member's tokens for this workspace. To return they need a new invitation. |
-| **Leave workspace** | Everyone, on their own row | You leave the workspace and your tokens for it are revoked. The dashboard opens your next workspace, or **Access denied** if you have none. |
+| **Disable** | Owners, on other rows | The member loses access to this workspace only. Their personal access tokens, worker enrollment tokens and pending invitation links for it are revoked. The row and role stay; **Status** shows `disabled`. |
+| **Enable** | Owners, on disabled rows | Gives access back. Revoked tokens and invitations stay revoked: the member mints new ones. |
+| **Remove** | Owners, on other rows | Deletes the membership and revokes the member's personal access tokens, worker enrollment tokens and pending invitation links for this workspace. To return they need a new invitation. |
+| **Leave workspace** | Everyone, on their own row | You leave the workspace and your personal access tokens, worker enrollment tokens and pending invitation links for it are revoked. The dashboard opens your next workspace, or **Access denied** if you have none. |
+
+Demoting an owner to `member` revokes the invitation links they issued for
+this workspace that are still pending. An invitation link is also refused when
+it is used if the owner who created it is no longer an enabled owner of the
+workspace, or their account is locked.
 
 Disable, Remove and Leave ask for confirmation first.
+
+**Workers a member enrolled.** Owners see an **Enrolled workers** column with
+the workers each member registered with their enrollment tokens, and still
+active. Removing or disabling a member does not stop those workers: their keys
+keep working until you retire them, and the confirmation names them. Click
+**Retire** next to a worker to delete it from the workspace (the same action
+as **Delete worker** on the Workers page; a worker that is not offline is
+force-deleted, which cancels its active executions). Workers enrolled by
+people who are no longer members are listed under **Workers enrolled by former
+members**, with the same button. If you keep the host, enroll it again with a
+new token.
 
 A workspace always keeps at least one enabled owner. The last enabled owner
 sees **Last enabled owner** on their own row instead of **Leave workspace**
@@ -616,6 +632,7 @@ again, the invitation is used up but the member stays disabled: use
 
 Every action is written to the audit log (**Actions** page): `remove_member`,
 `leave_workspace`, `disable_member`, `enable_member` and `change_member_role`.
+The entries record how many tokens and invitations each action revoked.
 
 Locking an account in every workspace is not a dashboard action: the server
 administrator runs `orcaster-user disable` on the host (see the [operator

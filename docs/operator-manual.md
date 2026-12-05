@@ -141,11 +141,16 @@ uv run orcaster-user enable ada@example.com
 ```
 
 While the account is disabled, its sessions, its passkey sign-in and all its
-tokens are refused (`401`) in every workspace. `enable` restores them; nothing
-is revoked by the lock itself. The email lookup is case-insensitive; if two
+tokens are refused (`401`) in every workspace. `disable` also revokes, in every
+workspace, the worker enrollment tokens the user created that can still be used
+and the invitation links they issued that are still pending; the command prints
+how many. `enable` restores sessions, passkey sign-in and tokens; the revoked
+enrollment tokens and invitations stay revoked. The email lookup is case-insensitive; if two
 accounts share an email, use the user id. Each change writes a `disable_user`
 or `enable_user` row in the audit log (**Actions**, actor `host-cli`) of every
-workspace the user belongs to. A user without workspaces is only logged.
+workspace the user belongs to; a `disable_user` row also records how many
+enrollment tokens and invitations of that workspace were revoked. A user
+without workspaces is only logged.
 
 ---
 

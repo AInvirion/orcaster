@@ -25,6 +25,25 @@ This project versions the system as a whole (server + client + CLI) under a sing
   account in every workspace (`users.disabled_at`): sessions, passkey sign-in
   and PATs are refused while it is disabled. Each change writes an audit row in
   every workspace of the user (#97).
+- Remove, leave and disable also revoke the user's worker enrollment tokens
+  that can still be used and their pending invitations for that workspace;
+  demoting an owner revokes their pending invitations; `orcaster-user disable`
+  revokes both in every workspace. The audit rows record the revoked counts
+  (#97).
+- Owners see, on the members page, the live workers each member enrolled in
+  the workspace and a section for workers enrolled by former members, each
+  with a **Retire** button that uses the existing worker soft-delete. The remove
+  and disable confirmations name those workers (#97).
+
+### Security
+
+- Consuming an invitation (signed-in join or new account registration) answers
+  `410` when its issuer is no longer an enabled owner of the workspace or their
+  account is locked (#97).
+- Minting a PAT, an enrollment token or an invitation takes the same
+  per-workspace lock as member offboarding and re-checks the issuer under it,
+  so a mint that races a removal, disable, demote or account lock is refused
+  or revoked by that action (#97).
 
 ### Changed
 

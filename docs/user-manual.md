@@ -3511,12 +3511,27 @@ In the **Members** section, the **Actions** column of each row offers:
 - **Change role**: choose `member` or `owner` and click **Change role**. You
   can demote yourself only while another enabled owner remains.
 - **Disable**: the member loses access to this workspace, and only this one.
-  Their personal access tokens for this workspace are revoked. The membership
-  and role are kept and **Status** shows `disabled`.
-- **Enable**: gives a disabled member access again. Tokens revoked by
-  **Disable** stay revoked; the member mints new ones.
+  Their personal access tokens, worker enrollment tokens and pending
+  invitation links for this workspace are revoked. The membership and role are
+  kept and **Status** shows `disabled`.
+- **Enable**: gives a disabled member access again. Tokens and invitations
+  revoked by **Disable** stay revoked; the member mints new ones.
 - **Remove**: deletes the membership and revokes the member's personal access
-  tokens for this workspace. To come back they need a new invitation.
+  tokens, worker enrollment tokens and pending invitation links for this
+  workspace. To come back they need a new invitation.
+
+Demoting an owner to `member` revokes the invitation links they issued for
+this workspace that are still pending. A link whose creator is no longer an
+enabled owner of the workspace, or whose account is locked, is refused when
+someone tries to use it.
+
+The workers a member registered keep working after **Disable** or **Remove**.
+Owners see them in the **Enrolled workers** column of that member's row, and
+the confirmation names them. Click **Retire** next to a worker to delete it
+from the workspace (a worker that is not offline is force-deleted, which
+cancels its active executions). Workers registered by people who are no longer
+members appear under **Workers enrolled by former members**. If you keep the
+machine, register it again with a new token.
 
 **Disable** and **Remove** ask for confirmation. You cannot disable or remove
 yourself (use **Leave workspace**), and the workspace always keeps at least
@@ -3530,7 +3545,8 @@ Every action is written to the [audit log](#auditing-what-happened).
 
 Any member, owner or not, sees **Leave workspace** on their own row of the
 **Members** list. After confirming, you lose access to the workspace and your
-personal access tokens for it are revoked; the dashboard opens your next
+personal access tokens, worker enrollment tokens and pending invitation links
+for it are revoked; the dashboard opens your next
 workspace, or **Access denied** if you have none left. The last enabled owner
 sees **Last enabled owner** instead and cannot leave until another owner is
 enabled.
@@ -3541,7 +3557,9 @@ An account can also be locked in every workspace at once, but only from the
 server host, with `cd server && uv run orcaster-user disable <email|id>` (and
 `enable` to undo it). A locked user cannot sign in, and their sessions and
 personal access tokens are refused everywhere until the account is enabled.
-There is no dashboard control for this.
+Locking also revokes the worker enrollment tokens and pending invitation links
+the user created in every workspace; enabling the account does not bring them
+back. There is no dashboard control for this.
 
 ### Worker enrollment tokens
 
