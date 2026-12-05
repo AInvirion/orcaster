@@ -205,7 +205,7 @@ A complete payload, saved as `task.json`:
     "python -c 'import json, os; json.dump({\"ok\": True}, open(os.environ[\"ORCASTER_ARTIFACTS_DIR\"] + \"/result.json\", \"w\"))'"
   ],
   "timeout_seconds": 600,
-  "task_env": ["API_TOKEN", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"],
+  "task_env": ["API_TOKEN"],
   "egress_allowlist": ["pypi.org", "files.pythonhosted.org", "api.example.com"],
   "artifacts": {"include": ["**/*.json"], "required": true}
 }
@@ -305,14 +305,14 @@ the listed hosts, on ports 80 and 443:
 - `[]` allows nothing beyond the proxy's base list.
 
 Traffic goes through the worker's egress proxy. Under a strict `task_env`,
-include `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in `task_env`, or the task
-(including the `requirements` install) cannot resolve any host. Package
-installs need their index hosts in the allowlist too (`pypi.org`,
+the worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
+forms by itself, for the task commands and for the `requirements` install; the
+task does not need to declare them. Package installs need their index hosts in
+the allowlist too (`pypi.org`,
 `files.pythonhosted.org`).
 
 ```sh
 orcaster task create --payload '{"requirements": ["requests"], "commands": ["python fetch.py"]}' \
-  --env HTTPS_PROXY --env HTTP_PROXY --env NO_PROXY \
   --egress-allow pypi.org --egress-allow files.pythonhosted.org --egress-allow api.example.com
 ```
 
