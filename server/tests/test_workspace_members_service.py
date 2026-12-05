@@ -401,6 +401,41 @@ async def test_disabled_owner_does_not_count_for_the_demote_guard(db_session, ws
     )
 
 
+async def test_globally_disabled_owner_does_not_count_for_the_demote_guard(db_session, ws):
+    owner = await _member(db_session, ws, "owner")
+    locked_owner = await _member(db_session, ws, "owner")
+    await db_session.execute(
+        text("UPDATE users SET disabled_at = now() WHERE id = :u"), {"u": locked_owner}
+    )
+    await db_session.commit()
+
+    assert await count_enabled_owners(db_session, ws) == 1
+    await _expect(
+        MemberError.LAST_OWNER,
+        change_member_role(
+            db_session, workspace_id=ws, user_id=owner, role="member", actor_user_id=owner
+        ),
+    )
+
+
+async def test_leave_of_a_disabled_membership_is_refused(db_session, ws):
+    owner = await _member(db_session, ws, "owner")
+    member = await _member(db_session, ws)
+    await db_session.commit()
+    await disable_member(db_session, workspace_id=ws, user_id=member, actor_user_id=owner)
+    await db_session.commit()
+
+    await _expect(
+        MemberError.ACTOR_NOT_MEMBER,
+        leave_workspace(db_session, workspace_id=ws, user_id=member),
+    )
+    await db_session.rollback()
+
+    row = await _row(db_session, ws, member)
+    assert row is not None
+    assert row.disabled_at is not None
+
+
 async def test_role_of_disabled_member_can_change(db_session, ws):
     owner = await _member(db_session, ws, "owner")
     member = await _member(db_session, ws)
@@ -504,6 +539,56 @@ async def test_actor_disabled_concurrently_loses_authority(db_session, ws):
         await second.rollback()
 
     assert (await _row(db_session, ws, owner_c)).role == "owner"
+
+
+async def test_actor_with_a_disabled_account_is_refused(db_session, ws):
+    """The host locked B's account: B's pending owner action is refused under the lock."""
+    await _member(db_session, ws, "owner", "A")
+    owner_b = await _member(db_session, ws, "owner", "B")
+    member = await _member(db_session, ws, "member", "C")
+    await db_session.execute(
+        text("UPDATE users SET disabled_at = now() WHERE id = :u"), {"u": owner_b}
+    )
+    await db_session.commit()
+
+    await _expect(
+        MemberError.ACTOR_NOT_OWNER,
+        change_member_role(
+            db_session, workspace_id=ws, user_id=member, role="owner", actor_user_id=owner_b
+        ),
+    )
+    await db_session.rollback()
+    assert (await _row(db_session, ws, member)).role == "member"
+
+
+async def test_actor_account_disabled_concurrently_loses_authority(db_session, ws):
+    """The host CLI locks B's account while B promotes C: B's action waits on B's
+    `users` row (`FOR SHARE` under the workspace lock) and is then refused."""
+    await _member(db_session, ws, "owner", "A")
+    owner_b = await _member(db_session, ws, "owner", "B")
+    member = await _member(db_session, ws, "member", "C")
+    await db_session.commit()
+
+    maker = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    async with maker() as first, maker() as second:
+        await first.execute(
+            text("UPDATE users SET disabled_at = now() WHERE id = :u"), {"u": owner_b}
+        )
+        blocked = asyncio.create_task(
+            change_member_role(
+                second, workspace_id=ws, user_id=member, role="owner", actor_user_id=owner_b
+            )
+        )
+        await asyncio.sleep(0.3)
+        assert not blocked.done(), "the owner action must wait for the account lock"
+
+        await first.commit()
+        with pytest.raises(MemberActionError) as exc:
+            await blocked
+        assert exc.value.code is MemberError.ACTOR_NOT_OWNER
+        await second.rollback()
+
+    assert (await _row(db_session, ws, member)).role == "member"
 
 
 # --- queries that skip disabled memberships ----------------------------------

@@ -34,6 +34,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
   the workspace and a section for workers enrolled by former members, each
   with a **Retire** button that uses the existing worker soft-delete. The remove
   and disable confirmations name those workers (#97).
+- `orcaster-user disable` refuses, with a non-zero exit and nothing changed,
+  when it would leave a workspace without an enabled owner (enabled membership
+  and enabled account), and prints the id and name of each such workspace. The
+  new `--force` flag disables the account anyway; the audit rows record
+  whether it was used (#97).
 
 ### Security
 
@@ -44,6 +49,13 @@ This project versions the system as a whole (server + client + CLI) under a sing
   per-workspace lock as member offboarding and re-checks the issuer under it,
   so a mint that races a removal, disable, demote or account lock is refused
   or revoked by that action (#97).
+- The last-enabled-owner rule counts only owners whose account is also
+  enabled: an owner locked with `orcaster-user disable` no longer lets the
+  last usable owner demote themselves or leave (#97).
+- Member actions (role change, disable, enable, remove) and **Leave workspace**
+  post the workspace their form was rendered for. A form from another
+  workspace, for example a tab opened before switching workspace in a second
+  tab, is refused with `409` and changes nothing (#97).
 
 ### Changed
 

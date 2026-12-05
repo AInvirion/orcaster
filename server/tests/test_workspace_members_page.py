@@ -20,6 +20,8 @@ from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
 from tests.conftest import browser_origin_hook, mint_pat_via_app
 
 WS = DEFAULT_WORKSPACE_ID
+# Every member action and Leave posts the workspace its form was rendered for.
+FORM = {"workspace_id": WS}
 PAGE = "/admin/workspaces"
 
 
@@ -145,7 +147,7 @@ async def test_disabled_member_shows_enable_control_and_badge(
 ) -> None:
     client, member_id = await _client_for(name="Bob")
     await client.aclose()
-    await authed_admin_client.post(f"/admin/workspaces/members/{member_id}/disable")
+    await authed_admin_client.post(f"/admin/workspaces/members/{member_id}/disable", data=FORM)
 
     body = (await authed_admin_client.get(PAGE)).text
 
@@ -176,10 +178,14 @@ async def test_owner_removes_member_and_access_is_gone(authed_admin_client: Asyn
     try:
         assert (await member.get(PAGE)).status_code == 200
 
-        resp = await authed_admin_client.post(f"/admin/workspaces/members/{member_id}/remove")
+        resp = await authed_admin_client.post(
+            f"/admin/workspaces/members/{member_id}/remove", data=FORM
+        )
         assert resp.status_code == 303
         assert resp.headers["location"] == PAGE
-        resp = await authed_admin_client.post(f"/admin/workspaces/members/{pat_user}/remove")
+        resp = await authed_admin_client.post(
+            f"/admin/workspaces/members/{pat_user}/remove", data=FORM
+        )
         assert resp.status_code == 303
 
         assert await _row(WS, member_id) is None
@@ -200,7 +206,7 @@ async def test_owner_removes_member_and_access_is_gone(authed_admin_client: Asyn
 async def test_owner_cannot_remove_self(authed_admin_client: AsyncClient) -> None:
     owner_id = await _owner_id()
 
-    resp = await authed_admin_client.post(f"/admin/workspaces/members/{owner_id}/remove")
+    resp = await authed_admin_client.post(f"/admin/workspaces/members/{owner_id}/remove", data=FORM)
 
     assert resp.status_code == 409
     assert "Leave workspace" in resp.text
@@ -212,7 +218,9 @@ async def test_owner_disables_another_owner_while_two_are_enabled(
 ) -> None:
     other, other_id = await _client_for(role="owner", name="Other owner")
     try:
-        resp = await authed_admin_client.post(f"/admin/workspaces/members/{other_id}/disable")
+        resp = await authed_admin_client.post(
+            f"/admin/workspaces/members/{other_id}/disable", data=FORM
+        )
         assert resp.status_code == 303
         assert (await other.get(PAGE)).status_code == 403
     finally:
@@ -220,7 +228,7 @@ async def test_owner_disables_another_owner_while_two_are_enabled(
     # The admin is now the only enabled owner: demoting themselves is refused.
     owner_id = await _owner_id()
     resp = await authed_admin_client.post(
-        f"/admin/workspaces/members/{owner_id}/role", data={"role": "member"}
+        f"/admin/workspaces/members/{owner_id}/role", data={"role": "member", **FORM}
     )
     assert resp.status_code == 409
     assert "last enabled owner" in resp.text
@@ -235,16 +243,20 @@ async def test_owner_disables_member_session_and_pat_get_403(
     member, member_id = await _client_for(name="Bob")
     pat, pat_user = await mint_pat_via_app(role="member", email=None)
     try:
-        resp = await authed_admin_client.post(f"/admin/workspaces/members/{member_id}/disable")
+        resp = await authed_admin_client.post(
+            f"/admin/workspaces/members/{member_id}/disable", data=FORM
+        )
         assert resp.status_code == 303
-        await authed_admin_client.post(f"/admin/workspaces/members/{pat_user}/disable")
+        await authed_admin_client.post(f"/admin/workspaces/members/{pat_user}/disable", data=FORM)
 
         assert (await member.get(PAGE)).status_code == 403
         assert (await _row(WS, member_id)).disabled_at is not None
         whoami = await authed_admin_client.get("/api/v1/auth/whoami", headers=_bearer(pat))
         assert whoami.status_code == 401, "the PAT was revoked on disable"
 
-        resp = await authed_admin_client.post(f"/admin/workspaces/members/{member_id}/enable")
+        resp = await authed_admin_client.post(
+            f"/admin/workspaces/members/{member_id}/enable", data=FORM
+        )
         assert resp.status_code == 303
         assert (await member.get(PAGE)).status_code == 200
     finally:
@@ -282,7 +294,7 @@ async def test_disabled_member_falls_back_to_another_enabled_workspace(
     other_ws = await _create_workspace("other")
     await _add(other_ws, member_id)
     try:
-        await authed_admin_client.post(f"/admin/workspaces/members/{member_id}/disable")
+        await authed_admin_client.post(f"/admin/workspaces/members/{member_id}/disable", data=FORM)
 
         resp = await member.get(PAGE)
         assert resp.status_code == 200
@@ -296,7 +308,9 @@ async def test_disabled_member_falls_back_to_another_enabled_workspace(
 async def test_owner_cannot_disable_self(authed_admin_client: AsyncClient) -> None:
     owner_id = await _owner_id()
 
-    resp = await authed_admin_client.post(f"/admin/workspaces/members/{owner_id}/disable")
+    resp = await authed_admin_client.post(
+        f"/admin/workspaces/members/{owner_id}/disable", data=FORM
+    )
 
     assert resp.status_code == 409
     assert (await _row(WS, owner_id)).disabled_at is None
@@ -310,7 +324,7 @@ async def test_owner_changes_role_and_it_is_audited(authed_admin_client: AsyncCl
     await client.aclose()
 
     resp = await authed_admin_client.post(
-        f"/admin/workspaces/members/{member_id}/role", data={"role": "owner"}
+        f"/admin/workspaces/members/{member_id}/role", data={"role": "owner", **FORM}
     )
 
     assert resp.status_code == 303
@@ -326,7 +340,7 @@ async def test_change_role_invalid_role_400(authed_admin_client: AsyncClient) ->
     await client.aclose()
 
     resp = await authed_admin_client.post(
-        f"/admin/workspaces/members/{member_id}/role", data={"role": "admin"}
+        f"/admin/workspaces/members/{member_id}/role", data={"role": "admin", **FORM}
     )
 
     assert resp.status_code == 400
@@ -337,12 +351,81 @@ async def test_self_demote_of_last_owner_is_refused(authed_admin_client: AsyncCl
     owner_id = await _owner_id()
 
     resp = await authed_admin_client.post(
-        f"/admin/workspaces/members/{owner_id}/role", data={"role": "member"}
+        f"/admin/workspaces/members/{owner_id}/role", data={"role": "member", **FORM}
     )
 
     assert resp.status_code == 409
     assert (await _row(WS, owner_id)).role == "owner"
     assert await _audit("change_member_role") == []
+
+
+# --- stale form across tabs -------------------------------------------------
+# The member routes act on the active workspace. A form rendered for another
+# workspace (the user switched in a second tab) must not change the active one.
+
+
+async def test_member_forms_carry_the_active_workspace_id(
+    authed_admin_client: AsyncClient,
+) -> None:
+    client, _member_id = await _client_for(name="Bob")
+    await client.aclose()
+    other, _other_id = await _client_for(role="owner", name="Other owner")
+    await other.aclose()
+
+    body = (await authed_admin_client.get(PAGE)).text
+
+    hidden = f'<input type="hidden" name="workspace_id" value="{WS}">'
+    # Bob: role, disable, remove. Other owner: role, disable, remove. Admin: role, leave.
+    assert body.count(hidden) == 8
+
+
+async def test_stale_form_of_another_workspace_is_refused(
+    authed_admin_client: AsyncClient,
+) -> None:
+    owner_id = await _owner_id()
+    other_ws = await _create_workspace("other")
+    await _add(other_ws, owner_id, role="owner")
+    member, member_id = await _client_for(name="Bob")
+    await member.aclose()
+    await _add(other_ws, member_id)
+    second_owner, _second_id = await _client_for(role="owner", name="Second owner")
+    await second_owner.aclose()
+    stale = {"workspace_id": other_ws}
+
+    for action in ("remove", "disable"):
+        for form in (stale, {}, {"workspace_id": "not-a-uuid"}):
+            resp = await authed_admin_client.post(
+                f"/admin/workspaces/members/{member_id}/{action}", data=form
+            )
+            assert resp.status_code == 409, (action, form)
+            assert "different workspace" in resp.text
+    resp = await authed_admin_client.post(
+        f"/admin/workspaces/members/{member_id}/role", data={"role": "owner", **stale}
+    )
+    assert resp.status_code == 409
+    resp = await authed_admin_client.post("/admin/workspaces/leave", data=stale)
+    assert resp.status_code == 409
+
+    row = await _row(WS, member_id)
+    assert row.role == "member"
+    assert row.disabled_at is None
+    assert await _row(WS, owner_id) is not None
+    assert (await _row(other_ws, member_id)).disabled_at is None
+    for action in ("remove_member", "disable_member", "change_member_role", "leave_workspace"):
+        assert await _audit(action) == [], action
+
+
+async def test_stale_enable_form_is_refused(authed_admin_client: AsyncClient) -> None:
+    client, member_id = await _client_for(name="Bob")
+    await client.aclose()
+    await authed_admin_client.post(f"/admin/workspaces/members/{member_id}/disable", data=FORM)
+
+    resp = await authed_admin_client.post(
+        f"/admin/workspaces/members/{member_id}/enable", data={"workspace_id": str(uuid.uuid4())}
+    )
+
+    assert resp.status_code == 409
+    assert (await _row(WS, member_id)).disabled_at is not None
 
 
 # --- authorization and tenancy ----------------------------------------------
@@ -354,10 +437,10 @@ async def test_member_cannot_use_owner_routes(app_client: AsyncClient) -> None:
     member, _member_id = await _client_for(name="Member")
     try:
         for action in ("remove", "disable", "enable"):
-            resp = await member.post(f"/admin/workspaces/members/{owner_id}/{action}")
+            resp = await member.post(f"/admin/workspaces/members/{owner_id}/{action}", data=FORM)
             assert resp.status_code == 403, action
         resp = await member.post(
-            f"/admin/workspaces/members/{owner_id}/role", data={"role": "member"}
+            f"/admin/workspaces/members/{owner_id}/role", data={"role": "member", **FORM}
         )
         assert resp.status_code == 403
     finally:
@@ -371,10 +454,12 @@ async def test_owner_cannot_act_on_another_workspace(authed_admin_client: AsyncC
     await stranger.aclose()
 
     for action in ("remove", "disable", "enable"):
-        resp = await authed_admin_client.post(f"/admin/workspaces/members/{stranger_id}/{action}")
+        resp = await authed_admin_client.post(
+            f"/admin/workspaces/members/{stranger_id}/{action}", data=FORM
+        )
         assert resp.status_code == 404, action
     resp = await authed_admin_client.post(
-        f"/admin/workspaces/members/{stranger_id}/role", data={"role": "owner"}
+        f"/admin/workspaces/members/{stranger_id}/role", data={"role": "owner", **FORM}
     )
     assert resp.status_code == 404
 
@@ -384,9 +469,11 @@ async def test_owner_cannot_act_on_another_workspace(authed_admin_client: AsyncC
 
 
 async def test_malformed_user_id_is_404(authed_admin_client: AsyncClient) -> None:
-    resp = await authed_admin_client.post("/admin/workspaces/members/not-a-uuid/remove")
+    resp = await authed_admin_client.post("/admin/workspaces/members/not-a-uuid/remove", data=FORM)
     assert resp.status_code == 404
-    resp = await authed_admin_client.post(f"/admin/workspaces/members/{uuid.uuid4()}/disable")
+    resp = await authed_admin_client.post(
+        f"/admin/workspaces/members/{uuid.uuid4()}/disable", data=FORM
+    )
     assert resp.status_code == 404
 
 
@@ -396,7 +483,7 @@ async def test_malformed_user_id_is_404(authed_admin_client: AsyncClient) -> Non
 async def test_member_leaves_workspace(authed_admin_client: AsyncClient) -> None:
     member, member_id = await _client_for(name="Bob")
     try:
-        resp = await member.post("/admin/workspaces/leave")
+        resp = await member.post("/admin/workspaces/leave", data=FORM)
         assert resp.status_code == 303
         assert resp.headers["location"] == "/admin/"
         assert await _row(WS, member_id) is None
@@ -412,7 +499,7 @@ async def test_member_leaves_workspace(authed_admin_client: AsyncClient) -> None
 
 
 async def test_last_owner_cannot_leave(authed_admin_client: AsyncClient) -> None:
-    resp = await authed_admin_client.post("/admin/workspaces/leave")
+    resp = await authed_admin_client.post("/admin/workspaces/leave", data=FORM)
 
     assert resp.status_code == 409
     assert await _row(WS, await _owner_id()) is not None
@@ -424,7 +511,7 @@ async def test_owner_leaves_when_another_enabled_owner_remains(
     other, _other_id = await _client_for(role="owner", name="Other owner")
     await other.aclose()
 
-    resp = await authed_admin_client.post("/admin/workspaces/leave")
+    resp = await authed_admin_client.post("/admin/workspaces/leave", data=FORM)
 
     assert resp.status_code == 303
     assert await _row(WS, await _owner_id()) is None
@@ -442,7 +529,7 @@ async def test_reinvite_of_disabled_member_keeps_it_disabled_and_not_active(
     await member.aclose()
     other_ws = await _create_workspace("other")
     await _add(other_ws, member_id)
-    await authed_admin_client.post(f"/admin/workspaces/members/{member_id}/disable")
+    await authed_admin_client.post(f"/admin/workspaces/members/{member_id}/disable", data=FORM)
 
     inv = SimpleNamespace(id="inv-1", payload={"workspace_id": WS, "role": "owner"})
     user = SimpleNamespace(id=member_id)
@@ -494,7 +581,9 @@ async def test_remove_and_disable_audit_the_revoked_credentials(
         await client.aclose()
         await _mint_token_and_invite(member_id)
 
-        resp = await authed_admin_client.post(f"/admin/workspaces/members/{member_id}/{action}")
+        resp = await authed_admin_client.post(
+            f"/admin/workspaces/members/{member_id}/{action}", data=FORM
+        )
         assert resp.status_code == 303
 
         rows = await _audit(f"{action}_member")
@@ -521,7 +610,7 @@ async def test_demote_audits_the_revoked_invitations(authed_admin_client: AsyncC
     await _mint_token_and_invite(member_id)
 
     resp = await authed_admin_client.post(
-        f"/admin/workspaces/members/{member_id}/role", data={"role": "member"}
+        f"/admin/workspaces/members/{member_id}/role", data={"role": "member", **FORM}
     )
 
     assert resp.status_code == 303

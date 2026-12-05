@@ -19,13 +19,14 @@ Policy (issue #97):
   the demoted owner issued for the workspace. A disabled member's role can
   change; a disabled owner never counts as an enabled owner.
 
-Concurrency: every mutation first locks the workspace row (`SELECT ... FOR
-UPDATE`), a per-workspace mutex. Two owners removing or demoting each other at
-the same time are serialized, and the second one sees the committed state, so
-the count of enabled owners cannot reach zero. The owner actions also re-check
+Concurrency: every mutation first locks the workspace row (`SELECT ... FOR NO
+KEY UPDATE`), a per-workspace mutex. Two owners removing or demoting each other
+at the same time are serialized, and the second one sees the committed state,
+so the count of enabled owners cannot reach zero. The owner actions also re-check
 the actor under the lock (`ACTOR_NOT_OWNER`): the role that `require_workspace`
 resolved before the lock may be stale if another owner removed, disabled or
-demoted the actor in the meantime.
+demoted the actor in the meantime, or the host locked the actor's account (read
+under `FOR SHARE` on the `users` row).
 
 Credential issuance (PAT, enrollment token, invitation) calls `lock_issuer`
 before inserting: it takes the same workspace lock plus a shared lock on the
@@ -34,6 +35,16 @@ offboarding is therefore either refused (the offboarding committed first) or
 committed before the offboarding's sweep runs, which then revokes it. The host
 CLI global disable updates the `users` row, so it serializes with the shared
 lock the same way.
+
+Invitation consumption (join, registration) does not take the mutex. It locks
+the invitation row with its conditional UPDATE, and every action that
+invalidates the issuer (remove, leave, disable, demote, global disable) revokes
+the issuer's pending invitations with an UPDATE of that same row. So either the
+offboarding commits first and the consumption finds the invitation revoked, or
+the consumption commits first (its issuer check saw the issuer still valid)
+and the offboarding then finds the invitation accepted. The membership insert
+of the join takes `FOR KEY SHARE` on the workspace row, which does not conflict
+with the mutex.
 
 No function commits; the caller does (after writing the audit row). A target
 that is not a member of `workspace_id` is `NOT_FOUND`, which the HTTP layer maps
@@ -98,21 +109,55 @@ class MemberChange:
 
 
 async def count_enabled_owners(db: AsyncSession, workspace_id: str) -> int:
+    """Owners who can still act: enabled membership and enabled account.
+
+    `FOR SHARE` on the owners' `users` rows holds the count through the commit,
+    so a concurrent host CLI global disable cannot drop the last usable owner.
+    """
     res = await db.execute(
-        select(func.count())
-        .select_from(WorkspaceMember)
+        select(WorkspaceMember.user_id)
+        .join(User, User.id == WorkspaceMember.user_id)
         .where(
             WorkspaceMember.workspace_id == workspace_id,
             WorkspaceMember.role == "owner",
             WorkspaceMember.disabled_at.is_(None),
+            User.disabled_at.is_(None),
         )
+        .with_for_update(read=True, of=User)
     )
-    return int(res.scalar_one())
+    return len(res.all())
 
 
 async def _lock_workspace(db: AsyncSession, workspace_id: str) -> None:
-    """Per-workspace mutex for membership mutations (see the module docstring)."""
-    await db.execute(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update())
+    """Per-workspace mutex for membership mutations (see the module docstring).
+
+    `FOR NO KEY UPDATE`, not `FOR UPDATE`: it conflicts with itself, so the
+    holders of the mutex are still serialized, but not with the `FOR KEY SHARE`
+    that a foreign-key check takes on the workspace row. An insert into
+    `admin_actions` or `workspace_members` by another transaction (host CLI
+    audit row, invitation join) therefore does not wait for the mutex, which
+    would deadlock when that transaction holds a row the mutex holder needs next
+    (the issuer's `users` row, the invitation row).
+    """
+    await db.execute(
+        select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(key_share=True)
+    )
+
+
+async def _account_disabled_at(db: AsyncSession, user_id: str) -> datetime | None:
+    """`users.disabled_at` of the user under `FOR SHARE`, held through the commit.
+
+    The host CLI global disable updates that row, so it waits for this
+    transaction, or this read waits for it and sees its commit.
+    """
+    return (
+        await db.execute(
+            select(User.disabled_at)
+            .where(User.id == user_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
 
 
 async def _load_member(db: AsyncSession, workspace_id: str, user_id: str) -> WorkspaceMember:
@@ -244,6 +289,10 @@ async def _locked_member(
     """Takes the workspace lock, re-checks the actor (owner actions) and loads the target."""
     await _lock_workspace(db, workspace_id)
     if actor_user_id is not None:
+        # The account too, like `lock_issuer`: a host CLI global disable that
+        # committed while this request waited for the lock stops the action.
+        if await _account_disabled_at(db, actor_user_id) is not None:
+            raise MemberActionError(MemberError.ACTOR_NOT_OWNER)
         try:
             actor = await _load_member(db, workspace_id, actor_user_id)
         except MemberActionError:
@@ -269,14 +318,7 @@ async def lock_issuer(
     or `ACTOR_NOT_OWNER` (enabled member without the owner role).
     """
     await _lock_workspace(db, workspace_id)
-    account_disabled = (
-        await db.execute(
-            select(User.disabled_at)
-            .where(User.id == user_id)
-            .with_for_update(read=True)
-            .execution_options(populate_existing=True)
-        )
-    ).scalar_one_or_none()
+    account_disabled = await _account_disabled_at(db, user_id)
     try:
         member = await _load_member(db, workspace_id, user_id)
     except MemberActionError:
@@ -299,8 +341,14 @@ async def remove_member(
 
 
 async def leave_workspace(db: AsyncSession, *, workspace_id: str, user_id: str) -> MemberChange:
-    """A member (or owner) leaves the workspace by themselves."""
+    """A member (or owner) leaves the workspace by themselves.
+
+    Under the workspace lock the leaver must still hold an enabled membership:
+    a disable that commits first wins, so the disabled row is not deleted.
+    """
     member = await _locked_member(db, workspace_id, user_id)
+    if member.disabled_at is not None:
+        raise MemberActionError(MemberError.ACTOR_NOT_MEMBER)
     await _guard_last_owner(db, member)
     return await _delete_membership(db, member)
 

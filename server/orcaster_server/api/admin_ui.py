@@ -1729,9 +1729,40 @@ async def _member_refused(
         # The actor lost the owner role (or the membership) while this request
         # waited for the workspace lock.
         raise HTTPException(status_code=403, detail="owner role required") from exc
+    if exc.code is MemberError.ACTOR_NOT_MEMBER:
+        # Leave lost the race to a disable: the membership is disabled now.
+        raise HTTPException(status_code=403, detail="membership disabled") from exc
     status_code = 400 if exc.code is MemberError.INVALID_ROLE else 409
     ctx_data = await _workspaces_context(session, ctx, error=_MEMBER_ERROR_MESSAGES[exc.code])
     return templates.TemplateResponse(request, "workspaces.html", ctx_data, status_code=status_code)
+
+
+_STALE_WORKSPACE_MESSAGE = (
+    "This form was opened for a different workspace than your active one, likely "
+    "before you switched workspaces in another tab. Nothing was changed; review "
+    "the members below and try again."
+)
+
+
+async def _stale_workspace_form(
+    request: Request, session: AsyncSession, ctx: WorkspaceContext, workspace_id: str
+) -> Response | None:
+    """409 re-render when the form's `workspace_id` is not the active workspace.
+
+    The member routes act on the active workspace (`ctx.workspace_id`), which
+    another tab may have switched since this page was rendered. Each form posts
+    the workspace it was rendered for; a missing, malformed or different value is
+    refused before anything is written, so a stale form never changes a
+    different workspace.
+    """
+    try:
+        posted = str(UUID(workspace_id))
+    except (ValueError, TypeError):
+        posted = None
+    if posted == ctx.workspace_id:
+        return None
+    ctx_data = await _workspaces_context(session, ctx, error=_STALE_WORKSPACE_MESSAGE)
+    return templates.TemplateResponse(request, "workspaces.html", ctx_data, status_code=409)
 
 
 async def _audit_member(
@@ -1756,9 +1787,15 @@ async def _audit_member(
 # auth: owner-only (members get 403). Self is refused (use leave).
 @router.post("/workspaces/members/{user_id}/remove")
 async def admin_workspace_member_remove(
-    request: Request, session: SessionDep, ctx: WorkspaceDep, user_id: str
+    request: Request,
+    session: SessionDep,
+    ctx: WorkspaceDep,
+    user_id: str,
+    workspace_id: Annotated[str, Form()] = "",
 ) -> Response:
     _require_owner(ctx)
+    if (stale := await _stale_workspace_form(request, session, ctx, workspace_id)) is not None:
+        return stale
     user_id = _member_user_id(user_id)
     try:
         change = await remove_member(
@@ -1780,9 +1817,15 @@ async def admin_workspace_member_remove(
 # auth: owner-only (members get 403). Self is refused.
 @router.post("/workspaces/members/{user_id}/disable")
 async def admin_workspace_member_disable(
-    request: Request, session: SessionDep, ctx: WorkspaceDep, user_id: str
+    request: Request,
+    session: SessionDep,
+    ctx: WorkspaceDep,
+    user_id: str,
+    workspace_id: Annotated[str, Form()] = "",
 ) -> Response:
     _require_owner(ctx)
+    if (stale := await _stale_workspace_form(request, session, ctx, workspace_id)) is not None:
+        return stale
     user_id = _member_user_id(user_id)
     try:
         change = await disable_member(
@@ -1805,9 +1848,15 @@ async def admin_workspace_member_disable(
 # auth: owner-only (members get 403).
 @router.post("/workspaces/members/{user_id}/enable")
 async def admin_workspace_member_enable(
-    request: Request, session: SessionDep, ctx: WorkspaceDep, user_id: str
+    request: Request,
+    session: SessionDep,
+    ctx: WorkspaceDep,
+    user_id: str,
+    workspace_id: Annotated[str, Form()] = "",
 ) -> Response:
     _require_owner(ctx)
+    if (stale := await _stale_workspace_form(request, session, ctx, workspace_id)) is not None:
+        return stale
     user_id = _member_user_id(user_id)
     try:
         change = await enable_member(
@@ -1836,8 +1885,11 @@ async def admin_workspace_member_role(
     ctx: WorkspaceDep,
     user_id: str,
     role: Annotated[str, Form()] = "",
+    workspace_id: Annotated[str, Form()] = "",
 ) -> Response:
     _require_owner(ctx)
+    if (stale := await _stale_workspace_form(request, session, ctx, workspace_id)) is not None:
+        return stale
     user_id = _member_user_id(user_id)
     try:
         change = await change_member_role(
@@ -1868,8 +1920,13 @@ async def admin_workspace_member_role(
 # active workspace. The last enabled owner cannot leave.
 @router.post("/workspaces/leave")
 async def admin_workspace_leave(
-    request: Request, session: SessionDep, ctx: WorkspaceDep
+    request: Request,
+    session: SessionDep,
+    ctx: WorkspaceDep,
+    workspace_id: Annotated[str, Form()] = "",
 ) -> Response:
+    if (stale := await _stale_workspace_form(request, session, ctx, workspace_id)) is not None:
+        return stale
     try:
         change = await leave_workspace(session, workspace_id=ctx.workspace_id, user_id=ctx.user.id)
     except MemberActionError as exc:

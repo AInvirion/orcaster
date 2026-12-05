@@ -30,6 +30,7 @@ from orcaster_server.signing import (
     sign_task,
     signature_to_b64,
 )
+from orcaster_server.workspaces.members import MemberActionError, lock_issuer
 
 router = APIRouter(prefix="/admin/workers", tags=["admin"])
 
@@ -330,7 +331,18 @@ async def retire_worker(
     without touching anything (the UPDATEs are not re-run and no second
     admin_action is recorded). 404 only if the row never existed in the active
     workspace, 409 if the worker is not offline and `force` is false.
+
+    The owner role that `require_workspace_owner` resolved may be stale by now
+    (a concurrent demote, disable, remove or account lock): `lock_issuer`
+    re-checks it under the workspace lock and the account's `FOR SHARE`, held
+    until the commit, and a lost role is 403 before anything changes.
     """
+    try:
+        await lock_issuer(
+            session, workspace_id=ctx.workspace_id, user_id=ctx.user.id, owner_required=True
+        )
+    except MemberActionError as exc:
+        raise HTTPException(status_code=403, detail="owner role required") from exc
     row = (
         await session.execute(
             _SQL_GET_WORKER_FOR_DELETE, {"id": worker_id, "workspace_id": ctx.workspace_id}

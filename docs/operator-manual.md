@@ -137,6 +137,7 @@ the server host. There is no dashboard control for it:
 ```sh
 cd server
 uv run orcaster-user disable ada@example.com   # or the user id
+uv run orcaster-user disable --force ada@example.com
 uv run orcaster-user enable ada@example.com
 ```
 
@@ -149,8 +150,16 @@ enrollment tokens and invitations stay revoked. The email lookup is case-insensi
 accounts share an email, use the user id. Each change writes a `disable_user`
 or `enable_user` row in the audit log (**Actions**, actor `host-cli`) of every
 workspace the user belongs to; a `disable_user` row also records how many
-enrollment tokens and invitations of that workspace were revoked. A user
-without workspaces is only logged.
+enrollment tokens and invitations of that workspace were revoked, and whether
+`--force` was used (`force`). A user without workspaces is only logged.
+
+`disable` keeps every workspace usable: if the account is the last enabled
+owner of a workspace (no other owner with both an enabled membership and an
+enabled account), the command changes nothing, exits with a non-zero status
+and lists the id and name of each such workspace. Promote or enable another
+owner there first, or add `--force` to lock the account anyway; the command
+then prints a warning for each workspace left without an enabled owner, and
+those workspaces have no usable owner until you run `enable` again.
 
 Invitations minted from the server host (`bootstrap`, `dev_invite`) have no issuer and stay valid, because the host is trusted; only invitations issued by a workspace owner are refused once that owner is no longer an enabled owner.
 

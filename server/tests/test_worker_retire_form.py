@@ -169,6 +169,51 @@ async def test_cross_origin_retire_is_403(authed_admin_client: AsyncClient) -> N
     assert (await _worker_row(wid))["deleted_at"] is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "loss",
+    [
+        "UPDATE workspace_members SET role = 'member' WHERE user_id = :u",
+        "UPDATE workspace_members SET disabled_at = now() WHERE user_id = :u",
+        "UPDATE users SET disabled_at = now() WHERE id = :u",
+    ],
+)
+async def test_retire_rechecks_the_owner_under_the_lock(
+    authed_admin_client: AsyncClient, loss: str
+) -> None:
+    """The route resolved Ben as owner; he is demoted, disabled or locked before
+    the retire runs. The stale role must not retire the worker (403)."""
+    from fastapi import HTTPException
+    from sqlalchemy import text
+
+    from orcaster_server import db as app_db
+    from orcaster_server.api.admin_workers import retire_worker
+    from orcaster_server.auth.models import User
+    from orcaster_server.deps import WorkspaceContext
+
+    wid = await _register(authed_admin_client)
+    await _set_status(wid, "offline")
+    async with app_db.get_sessionmaker()() as s:
+        row = await s.execute(
+            text("INSERT INTO users (display_name) VALUES ('Ben') RETURNING id::text")
+        )
+        ben = row.scalar_one()
+        await service.add_member(s, workspace_id=DEFAULT_WORKSPACE_ID, user_id=ben, role="owner")
+        await s.commit()
+        await s.execute(text(loss), {"u": ben})
+        await s.commit()
+
+        stale = WorkspaceContext(
+            user=await s.get(User, ben), workspace_id=DEFAULT_WORKSPACE_ID, role="owner"
+        )
+        with pytest.raises(HTTPException) as exc:
+            await retire_worker(s, stale, wid, force=False)
+        assert exc.value.status_code == 403
+        await s.rollback()
+
+    assert (await _worker_row(wid))["deleted_at"] is None
+
+
 # --- Markup: the form is the baseline, JavaScript enhances it ----------------
 
 

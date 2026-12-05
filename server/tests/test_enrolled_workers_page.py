@@ -17,7 +17,7 @@ from sqlalchemy import text
 
 from orcaster_server.models import Worker
 from orcaster_server.workspaces.enrollment import consume_enrollment_token, mint_enrollment_token
-from tests.test_workspace_members_page import PAGE, WS, _client_for, _sm
+from tests.test_workspace_members_page import FORM, PAGE, WS, _client_for, _sm
 
 FORMER = "Workers enrolled by former members"
 
@@ -62,7 +62,7 @@ async def test_disabled_member_row_still_lists_workers(authed_admin_client: Asyn
     client, bob = await _client_for(name="Bob")
     await client.aclose()
     await _enroll(bob, "bob-host")
-    resp = await authed_admin_client.post(f"/admin/workspaces/members/{bob}/disable")
+    resp = await authed_admin_client.post(f"/admin/workspaces/members/{bob}/disable", data=FORM)
     assert resp.status_code == 303
 
     body = (await authed_admin_client.get(PAGE)).text
@@ -90,7 +90,7 @@ async def test_removed_member_workers_move_to_former_members(
     client, bob = await _client_for(name="Bob")
     await client.aclose()
     worker = await _enroll(bob, "bob-host")
-    resp = await authed_admin_client.post(f"/admin/workspaces/members/{bob}/remove")
+    resp = await authed_admin_client.post(f"/admin/workspaces/members/{bob}/remove", data=FORM)
     assert resp.status_code == 303
 
     body = (await authed_admin_client.get(PAGE)).text
@@ -106,7 +106,7 @@ async def test_retire_removes_the_worker_from_the_lists(authed_admin_client: Asy
     client, bob = await _client_for(name="Bob")
     await client.aclose()
     worker = await _enroll(bob, "bob-host")
-    await authed_admin_client.post(f"/admin/workspaces/members/{bob}/remove")
+    await authed_admin_client.post(f"/admin/workspaces/members/{bob}/remove", data=FORM)
 
     resp = await authed_admin_client.delete(f"/admin/workers/{worker}")
     assert resp.status_code == 204

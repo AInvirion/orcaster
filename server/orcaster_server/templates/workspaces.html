@@ -178,6 +178,7 @@ ORCH_WORKER_NAME=</code></pre>
             {% if is_owner and not (is_self and last_owner) %}
             <form method="post" action="/admin/workspaces/members/{{ m.user_id }}/role"
                   class="ws-inline-form member-role-form">
+              <input type="hidden" name="workspace_id" value="{{ ws_active_id }}">
               <label class="visually-hidden" for="role-{{ m.user_id }}">Role of {{ m.display_name }}</label>
               <select id="role-{{ m.user_id }}" name="role">
                 <option value="member"{% if m.role == "member" %} selected{% endif %}>member</option>
@@ -190,11 +191,13 @@ ORCH_WORKER_NAME=</code></pre>
               {% if m.disabled_at %}
             <form method="post" action="/admin/workspaces/members/{{ m.user_id }}/enable"
                   class="ws-inline-form">
+              <input type="hidden" name="workspace_id" value="{{ ws_active_id }}">
               <button type="submit" class="btn-row-action">Enable</button>
             </form>
               {% elif not last_owner %}
             <form method="post" action="/admin/workspaces/members/{{ m.user_id }}/disable"
                   class="ws-inline-form">
+              <input type="hidden" name="workspace_id" value="{{ ws_active_id }}">
               <button type="submit" class="btn-row-action danger"
                       data-confirm
                       data-confirm-tone="warn"
@@ -209,6 +212,7 @@ ORCH_WORKER_NAME=</code></pre>
               {% if not last_owner %}
             <form method="post" action="/admin/workspaces/members/{{ m.user_id }}/remove"
                   class="ws-inline-form">
+              <input type="hidden" name="workspace_id" value="{{ ws_active_id }}">
               <button type="submit" class="btn-row-action danger"
                       data-confirm
                       data-confirm-tone="danger"
@@ -226,6 +230,7 @@ ORCH_WORKER_NAME=</code></pre>
             <span class="muted" title="Promote or enable another owner first.">Last enabled owner</span>
               {% else %}
             <form method="post" action="/admin/workspaces/leave" class="ws-inline-form">
+              <input type="hidden" name="workspace_id" value="{{ ws_active_id }}">
               <button type="submit" class="btn-row-action danger"
                       data-confirm
                       data-confirm-tone="danger"

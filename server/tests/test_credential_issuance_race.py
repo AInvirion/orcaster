@@ -8,20 +8,31 @@ with an enabled account. Transaction order:
 
 - offboarding first: the mint waits for the lock and is then refused;
 - mint first: the offboarding waits, and its sweep revokes the new credential.
+
+The workspace mutex is `FOR NO KEY UPDATE`: a foreign-key check on the
+workspace row (the host CLI audit insert, an invitation join's membership
+insert) does not wait for it, so neither deadlocks against a mutex holder that
+waits for a row the other transaction holds.
 """
 
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from orcaster_server.auth.config import AuthConfig, hash_token
-from orcaster_server.auth.service.invitation import create_invitation
+from orcaster_server.auth.service.invitation import (
+    InvitationState,
+    consume_invitation,
+    create_invitation,
+)
 from orcaster_server.cli import user as user_cli
 from orcaster_server.pats.service import mint_pat
+from orcaster_server.workspaces import seam
 from orcaster_server.workspaces.enrollment import mint_enrollment_token
 from orcaster_server.workspaces.members import (
     MemberActionError,
@@ -171,22 +182,119 @@ async def test_invitation_waiting_on_a_demote_is_refused(db_session, ws):
         await second.rollback()
 
 
-async def test_mint_waiting_on_a_global_disable_is_refused(db_session, ws):
+async def _waiting_tuple_lock(db, pid: int) -> list[str]:
+    """Relations on which backend `pid` holds a row (tuple) lock while it waits.
+
+    PostgreSQL takes the tuple lock of a row before it waits for the
+    transaction that holds that row, so it names the row the waiter needs.
+    """
+    res = await db.execute(
+        text("SELECT relation::regclass::text FROM pg_locks WHERE pid = :p AND locktype = 'tuple'"),
+        {"p": pid},
+    )
+    return list(res.scalars())
+
+
+async def test_mint_waiting_on_a_global_disable_is_refused(db_session, ws, monkeypatch):
+    """The CLI pauses after the account update, before its audit insert.
+
+    At that point the CLI holds only the user's `users` row, no lock on the
+    workspace row: the mint waits on the `users` row alone, so the test fails if
+    `lock_issuer` reads the account without `FOR SHARE`. When the CLI resumes,
+    its audit insert takes `FOR KEY SHARE` on the workspace row that the waiting
+    mint holds as mutex; with a `FOR UPDATE` mutex that was a deadlock.
+    """
     target = await _member(db_session, ws, "member", "Target")
     await db_session.commit()
+    paused, release = asyncio.Event(), asyncio.Event()
+    real_audit = user_cli.record_admin_action
+
+    async def audit_after_release(*args, **kwargs):
+        paused.set()
+        await release.wait()
+        return await real_audit(*args, **kwargs)
+
+    monkeypatch.setattr(user_cli, "record_admin_action", audit_after_release)
 
     maker = async_sessionmaker(db_session.bind, expire_on_commit=False)
-    async with maker() as first, maker() as second:
-        await user_cli.set_user_lock(first, target, disabled=True)
+    async with maker() as first, maker() as second, maker() as probe:
+        cli = asyncio.create_task(user_cli.set_user_lock(first, target, disabled=True))
+        await asyncio.wait_for(paused.wait(), timeout=5)
+        mint_pid = (await second.execute(text("SELECT pg_backend_pid()"))).scalar_one()
         blocked = asyncio.create_task(lock_issuer(second, workspace_id=ws, user_id=target))
         await asyncio.sleep(WAIT)
         assert not blocked.done(), "the mint must wait for the account lock"
+        assert await _waiting_tuple_lock(probe, mint_pid) == ["users"]
 
+        release.set()
+        await asyncio.wait_for(cli, timeout=5)
         await first.commit()
         with pytest.raises(MemberActionError) as exc:
-            await blocked
+            await asyncio.wait_for(blocked, timeout=5)
         assert exc.value.code is MemberError.ACTOR_NOT_MEMBER
         await second.rollback()
+
+    res = await db_session.execute(
+        text("SELECT count(*) FROM admin_actions WHERE action = 'disable_user'")
+    )
+    assert res.scalar_one() == 1
+
+
+async def test_join_and_a_disable_of_the_issuer_do_not_deadlock(db_session, ws):
+    """Cara joins with Ben's invitation while Ada disables Ben.
+
+    Join consumes (locks) the invitation; Disable holds the workspace mutex and
+    waits for that invitation row to revoke it; Join then inserts the membership,
+    whose foreign-key check needs `FOR KEY SHARE` on the workspace row. With a
+    `FOR UPDATE` mutex that was a deadlock. Now Join commits first with a valid
+    issuer (Disable had not committed), and Disable finds the invitation
+    accepted, so nothing is left to revoke.
+    """
+    owner = await _member(db_session, ws, "owner", "Ada")
+    issuer = await _member(db_session, ws, "owner", "Ben")
+    row = await db_session.execute(
+        text("INSERT INTO users (display_name) VALUES ('Cara') RETURNING id")
+    )
+    joiner = str(row.scalar_one())
+    await db_session.commit()
+    token = await create_invitation(
+        db_session,
+        CFG,
+        payload={"workspace_id": ws, "role": "member"},
+        label="x",
+        created_by_user_id=issuer,
+    )
+    await db_session.commit()
+
+    maker = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    async with maker() as join, maker() as offboard:
+        state, inv = await consume_invitation(join, token, user_id=joiner)
+        assert state is InvitationState.OK
+        assert not await seam.is_invitation_refused(join, inv)
+        disable = asyncio.create_task(
+            disable_member(offboard, workspace_id=ws, user_id=issuer, actor_user_id=owner)
+        )
+        await asyncio.sleep(WAIT)
+        assert not disable.done(), "the disable must wait for the consumed invitation"
+
+        await asyncio.wait_for(
+            seam.on_invitation_accepted(join, SimpleNamespace(id=joiner), inv, None), timeout=5
+        )
+        await join.commit()
+        change = await asyncio.wait_for(disable, timeout=5)
+        await offboard.commit()
+
+    assert change.revoked_invitations == 0
+    res = await db_session.execute(
+        text(
+            "SELECT user_id::text, disabled_at FROM workspace_members "
+            "WHERE workspace_id = :w AND user_id IN (:i, :j)"
+        ),
+        {"w": ws, "i": issuer, "j": joiner},
+    )
+    rows = {r[0]: r[1] for r in res.all()}
+    assert rows[joiner] is None
+    assert rows[issuer] is not None
 
 
 # --- mint first: the offboarding sweep revokes it ---------------------------------
@@ -219,6 +327,8 @@ async def test_offboarding_waiting_on_a_mint_revokes_the_new_credential(db_sessi
 
 @pytest.mark.parametrize("kind", ["enrollment_token", "invitation"])
 async def test_global_disable_waiting_on_a_mint_revokes_the_new_credential(db_session, ws, kind):
+    # A second owner, so the disable does not leave the workspace without one.
+    await _member(db_session, ws, "owner", "Owner")
     target = await _member(db_session, ws, "owner", "Target")
     await db_session.commit()
 

@@ -688,8 +688,15 @@
       // Same percent-encoding as the htmx:configRequest listener above:
       // fetch() also rejects header values outside Latin-1.
       if (reason) headers['HX-Prompt'] = encodeURIComponent(reason);
+      // A POST button inside a form sends that form's fields too, as the
+      // no-JS submit does (e.g. the hidden `workspace_id` of the member
+      // actions, which the server checks against the active workspace).
+      const init = { method, headers, credentials: 'same-origin' };
+      if (method === 'POST' && el.form) {
+        init.body = new URLSearchParams(new FormData(el.form));
+      }
       try {
-        const resp = await fetch(url, { method, headers, credentials: 'same-origin' });
+        const resp = await fetch(url, init);
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         const after = el.dataset.confirmAfter || 'reload';
         if (after === 'dashboard') window.location.href = '/admin/';

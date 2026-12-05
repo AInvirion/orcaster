@@ -232,6 +232,9 @@ async def test_global_disable_revokes_tokens_and_invitations_in_every_workspace(
 ):
     uid = await _member(db_session, ws, "owner", "Ada")
     await add_member(db_session, workspace_id=other_ws, user_id=uid, role="owner")
+    # Another enabled owner in each workspace, so the last-owner rule allows it.
+    ben = await _member(db_session, ws, "owner", "Ben")
+    await add_member(db_session, workspace_id=other_ws, user_id=ben, role="owner")
     token_a = await mint_enrollment_token(db_session, workspace_id=ws, created_by_user_id=uid)
     token_b = await mint_enrollment_token(db_session, workspace_id=other_ws, created_by_user_id=uid)
     invite_a = await _invite(db_session, ws, uid)
@@ -258,6 +261,7 @@ async def test_global_disable_revokes_tokens_and_invitations_in_every_workspace(
 async def test_global_disable_audit_rows_carry_revoked_counts(db_session, ws, other_ws):
     uid = await _member(db_session, ws, "owner", "Ada")
     await add_member(db_session, workspace_id=other_ws, user_id=uid, role="member")
+    await _member(db_session, ws, "owner", "Ben")
     await mint_enrollment_token(db_session, workspace_id=ws, created_by_user_id=uid)
     await mint_enrollment_token(db_session, workspace_id=ws, created_by_user_id=uid)
     await _invite(db_session, ws, uid)
@@ -270,5 +274,13 @@ async def test_global_disable_audit_rows_carry_revoked_counts(db_session, ws, ot
         text("SELECT workspace_id::text, payload FROM admin_actions WHERE action = 'disable_user'")
     )
     payloads = {row[0]: row[1] for row in res.all()}
-    assert payloads[ws] == {"revoked_enrollment_tokens": 2, "revoked_invitations": 1}
-    assert payloads[other_ws] == {"revoked_enrollment_tokens": 0, "revoked_invitations": 0}
+    assert payloads[ws] == {
+        "revoked_enrollment_tokens": 2,
+        "revoked_invitations": 1,
+        "force": False,
+    }
+    assert payloads[other_ws] == {
+        "revoked_enrollment_tokens": 0,
+        "revoked_invitations": 0,
+        "force": False,
+    }
