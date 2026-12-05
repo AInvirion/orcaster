@@ -77,6 +77,10 @@ class WorkspaceMember(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    # Migration 0062: per-workspace disable. NULL = enabled. A disabled member is
+    # a non-member of this workspace; unrelated to the instance-wide
+    # `users.disabled_at` lock.
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class WorkerEnrollmentToken(Base):

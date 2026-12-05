@@ -789,7 +789,7 @@ _SQL_LIST_ADMIN_ACTIONS = text(
 )
 
 # Universe of valid values for the audit log filters. They must match
-# the CHECK constraints of `admin_actions` (current state as of migration 0056; we do not
+# the CHECK constraints of `admin_actions` (current state as of migration 0062; we do not
 # use a native enum to ease evolution). Without this, existing actions
 # missing from the list render in the table but cannot be filtered.
 # `tests/test_migration_0048.py` compares this tuple against the real DB CHECK,
@@ -820,8 +820,25 @@ _ACTION_VALUES = (
     "set_task_secret",
     "delete_task_secret",
     "deliver_task_secrets",
+    # Migration 0062: workspace member access control.
+    "remove_member",
+    "leave_workspace",
+    "disable_member",
+    "enable_member",
+    "change_member_role",
+    "disable_user",
+    "enable_user",
 )
-_TARGET_KIND_VALUES = ("worker", "task", "pat", "enrollment_token", "share_token", "task_secret")
+_TARGET_KIND_VALUES = (
+    "worker",
+    "task",
+    "pat",
+    "enrollment_token",
+    "share_token",
+    "task_secret",
+    "member",
+    "user",
+)
 
 
 _SQL_GET_TASK = text(
