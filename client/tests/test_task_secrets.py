@@ -312,7 +312,11 @@ class _CaptureAPI:
     async def output(self, task_id: int, *, lease_token: str, events: list[dict]) -> None:
         self.events.extend(events)
 
-    async def complete(self, task_id: int, *, lease_token: str, exit_code, status, **kw) -> None:
+    async def complete(
+        self, task_id: int, *, lease_token: str, exit_code, status, missing_required_env=False, **kw
+    ) -> None:
+        if missing_required_env:
+            kw["missing_required_env"] = True
         self.completes.append({"status": status, "exit_code": exit_code, **kw})
 
 
@@ -518,6 +522,90 @@ async def test_run_external_secrets_reach_env_and_output_is_masked(
     assert "worker_env=[GITHUB_TOKEN]" in line
     assert "missing=[NOT_SET_ANYWHERE]" in line
     assert all(SECRET not in r.getMessage() for r in caplog.records)
+
+
+async def test_missing_required_env_stops_before_venv(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orcaster_worker import main as main_mod
+
+    names = ["ORCASTER_TEST_MISSING_ONE", "ORCASTER_TEST_MISSING_TWO"]
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    api = _CaptureAPI()
+    task = _task(
+        payload={
+            "requirements": [],
+            "commands": ["echo hi"],
+            "task_env": [*names, "ORCASTER_TEST_OPTIONAL"],
+            "task_env_required": names,
+        },
+    )
+    with (
+        patch("orcaster_worker.main.ephemeral_venv") as venv,
+        patch("orcaster_worker.main.dispatch_run_batch") as dispatch,
+    ):
+        await main_mod._run_external(api, settings, main_mod.BusyState(), asyncio.Event(), task)
+
+    venv.assert_not_called()
+    dispatch.assert_not_called()
+    assert len(api.events) == 1
+    assert _joined(api.events, "stderr").splitlines() == [
+        "Missing required task environment variables: ORCASTER_TEST_MISSING_ONE, "
+        "ORCASTER_TEST_MISSING_TWO",
+    ]
+    assert len(api.completes) == 1
+    assert api.completes[0]["status"] == "failed"
+    assert api.completes[0]["exit_code"] == 2
+    assert api.completes[0]["missing_required_env"] is True
+
+
+async def test_required_env_accepts_stored_secret_and_worker_value(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+) -> None:
+    from orcaster_worker import main as main_mod
+    from orcaster_worker import venv_manager
+
+    fake_python = tmp_path / "python"
+    fake_python.touch()
+    settings.egress_allow_file = tmp_path / "allow.txt"
+    monkeypatch.setattr(venv_manager, "_venv_python", lambda _: fake_python)
+
+    monkeypatch.delenv("API_TOKEN", raising=False)
+    monkeypatch.delenv("ORCASTER_TEST_OPTIONAL", raising=False)
+    monkeypatch.setenv("ORCASTER_TEST_REQUIRED", "worker-value")
+    task = _task(
+        payload={
+            "requirements": [],
+            "commands": ["echo hi"],
+            "task_env": ["API_TOKEN", "ORCASTER_TEST_REQUIRED", "ORCASTER_TEST_OPTIONAL"],
+            "task_env_required": ["API_TOKEN", "ORCASTER_TEST_REQUIRED"],
+        },
+        secrets={"API_TOKEN": SECRET},
+    )
+    api = _CaptureAPI()
+
+    with (
+        patch("orcaster_worker.venv_manager._spawn_uv", return_value=(0, "", "")),
+        patch(
+            "orcaster_worker.main.dispatch_run_batch",
+            return_value=("ok", {"exit_codes": [0], "failed_at": None}),
+        ) as dispatch,
+    ):
+        await main_mod._run_external(api, settings, main_mod.BusyState(), asyncio.Event(), task)
+
+    env = dispatch.call_args.kwargs["env"]
+    assert env["API_TOKEN"] == SECRET
+    assert env["ORCASTER_TEST_REQUIRED"] == "worker-value"
+    assert "ORCASTER_TEST_OPTIONAL" not in env
+    warnings = [message for message in caplog.messages if "name(s) absent" in message]
+    assert len(warnings) == 1
+    assert "ORCASTER_TEST_OPTIONAL" in warnings[0]
+    assert "API_TOKEN" not in warnings[0]
+    assert api.completes[-1]["status"] == "completed"
 
 
 async def test_run_external_venv_failure_message_is_masked(

@@ -137,6 +137,7 @@ class TaskCompleteRequest(BaseModel):
     # the task closes.
     status: Literal["completed", "failed", "cancelled"]
     cancelled_reason: str | None = None
+    missing_required_env: bool = False
 
     @model_validator(mode="after")
     def _check_cancelled_reason(self) -> TaskCompleteRequest:
@@ -324,7 +325,7 @@ class AdminCreateTaskRequest(BaseModel):
         """Validates the reserved isolation keys if present.
 
         Tri-state semantics: absent = legacy; present (even []) = strict.
-        Only the shape is validated here; enforcement lives in the worker.
+        Required names must also be declared. Enforcement lives in the worker.
         """
         # Only on create: this validator does not run when reading stored rows.
         validate_payload_task_env(v)
@@ -576,8 +577,7 @@ class AdminControlOpRequest(BaseModel):
     @field_validator("payload")
     @classmethod
     def _validate_isolation_fields(cls, v: dict) -> dict:
-        """Same shape rules for `payload.task_env` and
-        `payload.egress_allowlist` as creating a task."""
+        """Apply the same isolation validation as when creating a task."""
         validate_payload_task_env(v)
         validate_payload_egress_allowlist(v)
         return v

@@ -208,21 +208,34 @@ def validate_task_env_entries(entries: list, *, field: str) -> None:
 
 
 def validate_payload_task_env(payload: dict) -> None:
-    """Validate `payload.task_env` if present; raises `ValueError`.
+    """Validate the declared environment and its required subset at write time.
 
     It is the single rule of the routes that store a payload that the worker
     runs: creating and forking a task (`AdminCreateTaskRequest`), `POST
     /admin/workers/{id}/command` and `POST /admin/workers/{id}/control-op`.
-    Absent (or `None`) is not validated: it is the legacy mode. If present it
-    must be a list and each entry passes `validate_task_env_entries`. Only at
-    write time: rows already stored are still served and run.
+    An absent or null `task_env` selects legacy mode and cannot have a required
+    subset. Rows already stored are still served without revalidation.
     """
     env = payload.get("task_env")
-    if env is None:
+    if env is not None:
+        if not isinstance(env, list):
+            raise ValueError("payload.task_env must be a list of strings")
+        validate_task_env_entries(env, field="payload.task_env")
+
+    if "task_env_required" not in payload:
         return
-    if not isinstance(env, list):
-        raise ValueError("payload.task_env must be a list of strings")
-    validate_task_env_entries(env, field="payload.task_env")
+    field = "payload.task_env_required"
+    required = payload["task_env_required"]
+    if not isinstance(required, list):
+        raise ValueError(f"{field} must be a list of strings")
+    validate_task_env_entries(required, field=field)
+    if env is None:
+        entry_field = f"{field}[0]" if required else field
+        raise ValueError(f"{entry_field} requires payload.task_env")
+    declared = set(env)
+    for index, name in enumerate(required):
+        if name not in declared:
+            raise ValueError(f"{field}[{index}] must also be declared in payload.task_env")
 
 
 def validate_payload_egress_allowlist(payload: dict) -> None:

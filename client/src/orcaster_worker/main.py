@@ -100,7 +100,7 @@ from orcaster_worker.task_cache import (
     sweep_trash_dirs,
     trash_root,
 )
-from orcaster_worker.task_env import describe_env_sources, render_names
+from orcaster_worker.task_env import describe_env_sources, missing_declared_names, render_names
 from orcaster_worker.venv_manager import (
     VenvAbandonedError,
     VenvCreationError,
@@ -537,6 +537,12 @@ def _extract_task_payload(
     return list(raw_reqs), list(raw_cmds), raw_timeout
 
 
+def _as_str_list(value: object) -> list[str] | None:
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return list(value)
+    return None
+
+
 def _extract_isolation_payload(
     payload: dict[str, Any],
 ) -> tuple[list[str] | None, list[str] | None]:
@@ -546,13 +552,8 @@ def _extract_isolation_payload(
     (even []). Malformed -> None (tolerant: the server already validates at creation;
     a worker must not crash because of a crooked payload)."""
 
-    def _as_str_list(v: object) -> list[str] | None:
-        if isinstance(v, list) and all(isinstance(x, str) for x in v):
-            return list(v)
-        return None
-
-    task_env = _as_str_list(payload["task_env"]) if "task_env" in payload else None
-    egress = _as_str_list(payload["egress_allowlist"]) if "egress_allowlist" in payload else None
+    task_env = _as_str_list(payload.get("task_env"))
+    egress = _as_str_list(payload.get("egress_allowlist"))
     return task_env, egress
 
 
@@ -969,6 +970,7 @@ async def _safe_complete_poll(
     status: str,
     exit_code: int | None,
     cancelled_reason: str | None = None,
+    missing_required_env: bool = False,
 ) -> None:
     try:
         await api.complete(
@@ -977,6 +979,7 @@ async def _safe_complete_poll(
             exit_code=exit_code,
             status=status,
             cancelled_reason=cancelled_reason,
+            missing_required_env=missing_required_env,
         )
         log.info(
             "Completed task_id=%s status=%s exit_code=%s",
@@ -1170,6 +1173,20 @@ async def _run_external(
         )
         return
     requirements, commands, timeout_seconds = parsed
+
+    required = _as_str_list(task.payload.get("task_env_required"))
+    missing, _ = missing_declared_names(required, secrets=task.secrets)
+    if missing:
+        await _emit_synthetic_output(
+            api,
+            settings,
+            task,
+            stderr=f"Missing required task environment variables: {render_names(missing, ', ')}\n",
+        )
+        await _safe_complete_poll(
+            api, task, status="failed", exit_code=2, missing_required_env=True
+        )
+        return
 
     # Single streamer for the whole execution: venv setup + run_batch share
     # the same seq counter and the same backlog channel. It is created before

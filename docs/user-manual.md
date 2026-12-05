@@ -1173,10 +1173,10 @@ with a DNS resolution error (for example `dns error` or `Name does not
 resolve`), not with a connection timeout, even if the domain is allowed in the
 `egress_allowlist`.
 
-**A declared name that the worker does not have is not injected.** If
+**Missing optional names generate a worker warning.** If
 `task_env` lists a variable that the worker's environment does not have and that
-no stored secret of the task delivers, the task starts without it and does not
-fail because of that. The worker log records one warning per run, with the
+no stored secret of the task delivers, the task starts without it by default.
+The worker log records one warning per run, with the
 task id (the same one that `orcaster task` shows, as `task_id=<id>`) and the
 missing names (names only, never values). A `task_env` entry that is not a
 valid variable name (for example `API_TOKEN=value`, written as in `podman -e`)
@@ -1187,6 +1187,25 @@ characters is not written, only counted. It is read by whoever operates the
 worker, not by whoever creates the task: the task's output does not include it.
 If a task fails because of a variable that it did declare, ask whoever operates
 the worker to look for that warning by the task id.
+
+**Missing required names fail the execution before setup.** Add
+`task_env_required` to a command batch payload to require selected names from
+`task_env`. For example, pass this JSON through `orcaster task create --payload`:
+
+```json
+{
+  "commands": ["./run"],
+  "task_env": ["API_TOKEN", "MODEL_PROVIDER"],
+  "task_env_required": ["API_TOKEN"]
+}
+```
+
+Here, a stored secret or the worker environment can supply `API_TOKEN`.
+If neither supplies it, the worker reports exit code 2 before creating the
+virtual environment or running commands. One line in the execution's stderr
+lists the missing required names. A missing `MODEL_PROVIDER` only generates a
+worker warning. Older workers ignore `task_env_required` and still run the
+task. Update the server and workers before relying on the requirement.
 
 **An optional-by-design name warns on every run, and that is expected.** The
 warning does not tell a forgotten name apart from one that the task declares on
