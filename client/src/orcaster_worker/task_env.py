@@ -62,6 +62,13 @@ BASE_ENV_PASSTHROUGH: tuple[str, ...] = (
     "PYTHONUNBUFFERED",
 )
 
+# Egress proxy names. With egress isolation the worker environment carries the proxy
+# in the uppercase names; a strict task gets all six names (both cases) injected from
+# those uppercase values, declared or not. ALL_PROXY and GIT_* are never injected.
+PROXY_ENV_NAMES: tuple[str, ...] = ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY")
+PROXY_ENV_NAMES_LOWER: tuple[str, ...] = tuple(n.lower() for n in PROXY_ENV_NAMES)
+_PROXY_NAMES_ALL = frozenset(PROXY_ENV_NAMES + PROXY_ENV_NAMES_LOWER)
+
 
 # Bounds of the missing-names warning. The server limits neither how many names
 # `task_env` carries nor their length, so the warning cannot list them all: it lists at
@@ -286,6 +293,72 @@ def is_reserved_env_name(name: str) -> bool:
     )
 
 
+def egress_proxy_active(src: Mapping[str, str]) -> bool:
+    """True when the worker environment carries a proxy (egress isolation on)."""
+    return bool(src.get("HTTPS_PROXY") or src.get("HTTP_PROXY"))
+
+
+def proxy_env(src: Mapping[str, str]) -> dict[str, str]:
+    """Proxy variables injected into every strict task, both cases.
+
+    Empty without a proxy in ``src``. The lowercase values come from the
+    uppercase worker values, never from a lowercase name in ``src``: on a host with
+    several workers each has its own proxy while ``EXTRA_ENV`` is shared, so a
+    lowercase value could point a task to the proxy (and allowlist) of another worker."""
+    if not egress_proxy_active(src):
+        return {}
+    out: dict[str, str] = {}
+    for upper in PROXY_ENV_NAMES:
+        if upper in src:
+            out[upper] = src[upper]
+            out[upper.lower()] = src[upper]
+    return out
+
+
+def _worker_value(name: str, src: Mapping[str, str]) -> str:
+    """Worker value of ``name``; a lowercase proxy name without its own value uses
+    the uppercase one."""
+    return src[name] if name in src else src[name.upper()]
+
+
+def warn_lowercase_proxy_mismatch(*, source: Mapping[str, str] | None = None) -> list[str]:
+    """Startup warning, one record per lowercase proxy name of the worker environment
+    whose value differs from its uppercase name. Names only, never values."""
+    src = os.environ if source is None else source
+    differing = [n for n in PROXY_ENV_NAMES_LOWER if n in src and src[n] != src.get(n.upper())]
+    for name in differing:
+        log.warning(
+            "startup: %s differs from %s in the worker environment; tasks get the "
+            "lowercase proxy names from the uppercase values (not injected from %s "
+            "unless a task declares it)",
+            name,
+            name.upper(),
+            name,
+        )
+    return differing
+
+
+def warn_undeclared_proxy(
+    declared: list[str] | None,
+    *,
+    task_id: str,
+    source: Mapping[str, str] | None = None,
+) -> bool:
+    """Once per execution: warn when a strict task declares none of the proxy names
+    while the worker injects them. Informative only; no value is logged."""
+    src = os.environ if source is None else source
+    if declared is None or not egress_proxy_active(src):
+        return False
+    if _PROXY_NAMES_ALL.intersection(declared):
+        return False
+    log.warning(
+        "task_id=%s task_env declares none of the egress proxy variables; the worker "
+        "injects them anyway, the declaration can be dropped or kept",
+        task_id,
+    )
+    return True
+
+
 def _value_origin(
     name: str, src: Mapping[str, str], server: Mapping[str, str]
 ) -> Literal["server", "worker"] | None:
@@ -300,6 +373,8 @@ def _value_origin(
     if name in server and not is_reserved_env_name(name):
         return "server"
     if name in src:
+        return "worker"
+    if name in PROXY_ENV_NAMES_LOWER and name.upper() in proxy_env(src):
         return "worker"
     return None
 
@@ -326,6 +401,7 @@ def build_scrubbed_base_env(
             env[name] = src[name]
     if "PATH" in src:
         env["PATH"] = src["PATH"]
+    env.update(proxy_env(src))
     invalid_denylisted = 0
     for name in declared:
         if _denylisted(name):
@@ -343,7 +419,7 @@ def build_scrubbed_base_env(
         if origin == "server":
             env[name] = server[name]
         elif origin == "worker":
-            env[name] = src[name]
+            env[name] = _worker_value(name, src)
         # nonexistent name -> not injected; the warning is emitted by
         # `warn_missing_declared` once per execution (this function is called
         # several times per execution and must not warn) and `describe_env_sources`
@@ -582,6 +658,9 @@ def describe_env_sources(
         else:
             missing[name] = None
     declared_set = set(declared)
+    for name in proxy_env(src):
+        # Injected whether or not declared: reported as coming from the worker.
+        from_worker.setdefault(name, None)
     refused = sorted(n for n in server if is_reserved_env_name(n) and not _denylisted(n))
     refused_set = set(refused)
     ignored = sorted(

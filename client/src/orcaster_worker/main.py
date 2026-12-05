@@ -100,7 +100,11 @@ from orcaster_worker.task_cache import (
     sweep_trash_dirs,
     trash_root,
 )
-from orcaster_worker.task_env import describe_env_sources, render_names
+from orcaster_worker.task_env import (
+    describe_env_sources,
+    render_names,
+    warn_lowercase_proxy_mismatch,
+)
 from orcaster_worker.venv_manager import (
     VenvAbandonedError,
     VenvCreationError,
@@ -2494,6 +2498,7 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     # basicConfig only so that the ERROR reaches the log with formatting.
     make_process_non_dumpable()
     _take_egress_key_from_environ(settings)
+    warn_lowercase_proxy_mismatch()
 
     # Local logs mask the secrets of the task in progress.
     install_log_redaction()

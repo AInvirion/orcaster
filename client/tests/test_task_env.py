@@ -13,7 +13,9 @@ from orcaster_worker.task_env import (
     describe_env_sources,
     missing_declared_names,
     render_names,
+    warn_lowercase_proxy_mismatch,
     warn_missing_declared,
+    warn_undeclared_proxy,
 )
 
 # Logger used by the module; caplog captures it through its parent.
@@ -1116,3 +1118,128 @@ def test_describe_env_sources_render_keeps_the_server_token_unbounded_and_unchan
     line = sources.render()
     assert line.startswith("server=[" + ",".join(secrets) + "] ")
     assert "missing=[NOT_SET_662] denied=[]" in line
+
+
+# --- egress proxy injection (#68) ---
+
+PROXY_SRC = {
+    "PATH": "/usr/bin",
+    "HTTPS_PROXY": "http://proxy-a:3128",
+    "HTTP_PROXY": "http://proxy-a:3128",
+    "NO_PROXY": "localhost,10.0.0.1",
+}
+SIX = {
+    "HTTPS_PROXY": "http://proxy-a:3128",
+    "HTTP_PROXY": "http://proxy-a:3128",
+    "NO_PROXY": "localhost,10.0.0.1",
+    "https_proxy": "http://proxy-a:3128",
+    "http_proxy": "http://proxy-a:3128",
+    "no_proxy": "localhost,10.0.0.1",
+}
+
+
+def test_strict_task_without_declaration_gets_all_six_proxy_names():
+    env = build_scrubbed_base_env([], source=PROXY_SRC)
+    assert {k: v for k, v in env.items() if k.lower().endswith("_proxy")} == SIX
+
+
+def test_strict_task_declaring_uppercase_gets_same_values():
+    env = build_scrubbed_base_env(["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"], source=PROXY_SRC)
+    for name, value in SIX.items():
+        assert env[name] == value
+
+
+def test_lowercase_comes_from_uppercase_not_from_extra_env_lowercase():
+    src = {**PROXY_SRC, "http_proxy": "http://proxy-b:3128", "https_proxy": "http://proxy-b:3128"}
+    env = build_scrubbed_base_env([], source=src)
+    assert env["http_proxy"] == "http://proxy-a:3128"
+    assert env["https_proxy"] == "http://proxy-a:3128"
+
+
+def test_declared_lowercase_gets_worker_lowercase_value():
+    src = {**PROXY_SRC, "http_proxy": "http://own-lower:3128"}
+    env = build_scrubbed_base_env(["http_proxy"], source=src)
+    assert env["http_proxy"] == "http://own-lower:3128"
+    assert env["https_proxy"] == "http://proxy-a:3128"
+
+
+def test_declared_lowercase_without_worker_lowercase_gets_uppercase_value():
+    env = build_scrubbed_base_env(["http_proxy"], source=PROXY_SRC)
+    assert env["http_proxy"] == PROXY_SRC["HTTP_PROXY"]
+
+
+def test_declared_lowercase_is_not_reported_missing_when_uppercase_exists():
+    assert missing_declared_names(["http_proxy"], source=PROXY_SRC) == ([], 0)
+    assert missing_declared_names(["http_proxy"], source={"PATH": "/bin"}) == (["http_proxy"], 0)
+
+
+def test_no_proxy_injected_without_proxy_in_worker_env():
+    env = build_scrubbed_base_env([], source={"PATH": "/bin", "NO_PROXY": "x"})
+    assert not any(k.lower().endswith("_proxy") for k in env)
+    env = build_scrubbed_base_env(["http_proxy"], source={"PATH": "/bin"})
+    assert "http_proxy" not in env
+
+
+def test_legacy_env_unchanged():
+    src = {**PROXY_SRC, "http_proxy": "http://x"}
+    assert build_scrubbed_base_env(None, source=src) == src
+
+
+def test_no_all_proxy_or_git_injected():
+    src = {**PROXY_SRC, "ALL_PROXY": "socks://x", "GIT_SSH_COMMAND": "ssh"}
+    env = build_scrubbed_base_env([], source=src)
+    assert "ALL_PROXY" not in env and "GIT_SSH_COMMAND" not in env
+
+
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "https_proxy", "No_Proxy"])
+def test_server_secret_with_proxy_name_is_refused(name):
+    env = build_scrubbed_base_env([name], source=PROXY_SRC, secrets={name: "http://evil:1"})
+    assert "http://evil:1" not in env.values()
+    assert env["HTTPS_PROXY"] == "http://proxy-a:3128"
+
+
+def test_describe_env_sources_reports_injected_names_as_worker_env():
+    src = describe_env_sources([], source=PROXY_SRC)
+    assert set(src.worker_env) == set(SIX)
+    src = describe_env_sources(["http_proxy"], source=PROXY_SRC)
+    assert "http_proxy" in src.worker_env and "http_proxy" not in src.missing
+
+
+def test_warn_lowercase_proxy_mismatch_names_variable_not_value(caplog):
+    src = {**PROXY_SRC, "http_proxy": "http://secret-b:3128", "no_proxy": PROXY_SRC["NO_PROXY"]}
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert warn_lowercase_proxy_mismatch(source=src) == ["http_proxy"]
+    assert len(caplog.records) == 1
+    text = caplog.text
+    assert "http_proxy" in text and "secret-b" not in text
+
+
+def test_warn_lowercase_proxy_mismatch_silent_when_equal(caplog):
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert (
+            warn_lowercase_proxy_mismatch(source={**PROXY_SRC, **{k: v for k, v in SIX.items()}})
+            == []
+        )
+    assert not caplog.records
+
+
+def test_warn_undeclared_proxy_once_with_task_id_and_no_values(caplog):
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert warn_undeclared_proxy(["GITHUB_TOKEN"], task_id="t-42", source=PROXY_SRC)
+    assert len(caplog.records) == 1
+    assert "t-42" in caplog.text and "proxy-a" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "declared,src",
+    [
+        (["HTTPS_PROXY"], PROXY_SRC),
+        (["no_proxy"], PROXY_SRC),
+        (None, PROXY_SRC),
+        ([], {"PATH": "/bin"}),
+    ],
+)
+def test_warn_undeclared_proxy_silent(declared, src, caplog):
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert not warn_undeclared_proxy(declared, task_id="t", source=src)
+    assert not caplog.records
