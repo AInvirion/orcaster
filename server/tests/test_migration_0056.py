@@ -104,7 +104,8 @@ async def test_migration_0056_up_and_down(migrated_db_url: str) -> None:
     # Previous values preserved (a badly copied DROP + recreate would remove them).
     assert {"pause_worker", "mint_share_token", "auto_retry_task"} <= actions
     kinds = await _check_values(url, "admin_actions_target_kind_check")
-    assert kinds == {"worker", "task", "pat", "enrollment_token", "share_token", "task_secret"}
+    # Superset: later migrations (0062) add their own kinds at head.
+    assert kinds >= {"worker", "task", "pat", "enrollment_token", "share_token", "task_secret"}
 
     # UNIQUE (workspace_id, name).
     engine = create_async_engine(url)
