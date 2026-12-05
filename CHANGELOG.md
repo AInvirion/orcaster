@@ -9,6 +9,13 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ### Added
 
+- `setup-scripts/debian13`: optional `TRUSTED_PROXY_RANGES` and
+  `CLIENT_IP_HEADER` in `setup.env` so the generated Caddyfile passes the real
+  client address when a CDN, WAF or proxy sits in front of Caddy. With the
+  ranges set, `06-caddy.sh` writes the trusted proxy chain and
+  `header_up X-Forwarded-For {client_ip}`, requires Caddy 2.8 or later and
+  rejects invalid ranges before replacing the Caddyfile. Unset, the Caddyfile
+  is unchanged (#82).
 - Workspace owners manage members from the **Members** section of
   `/admin/workspaces`: change role (`owner`/`member`), disable and enable a
   member in that workspace only, and remove a member. Any member can leave a
