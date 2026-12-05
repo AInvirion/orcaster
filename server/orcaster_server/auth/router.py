@@ -56,7 +56,7 @@ def _clean_display_name(raw: str) -> str | None:
     return name
 
 
-def _safe_next(raw: str | None) -> str | None:
+def safe_admin_path(raw: str | None) -> str | None:
     """Validates that `raw` is a local path under /admin that is safe to redirect to.
 
     Prevents open redirect: only accepts paths that start with /admin
@@ -139,7 +139,7 @@ def build_router(
     @router.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request):
         raw = request.query_params.get("next")
-        safe_next = _safe_next(raw)
+        safe_next = safe_admin_path(raw)
         return _TEMPLATES.TemplateResponse(
             request, "login.html", {"rp_id": config.rp_id, "next": safe_next}
         )
