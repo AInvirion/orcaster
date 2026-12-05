@@ -9,6 +9,9 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ### Added
 
+- Tasks can declare `task_env_required` as a subset of `task_env`. The worker
+  fails before virtual environment setup with exit code 2 if a required name
+  is unavailable. Missing optional names still generate a warning (#28).
 - Workspace owners manage members from the **Members** section of
   `/admin/workspaces`: change role (`owner`/`member`), disable and enable a
   member in that workspace only, and remove a member. Any member can leave a

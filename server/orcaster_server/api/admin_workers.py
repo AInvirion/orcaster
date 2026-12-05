@@ -169,9 +169,7 @@ class _CommandBody(BaseModel):
     @field_validator("payload")
     @classmethod
     def _validate_isolation_fields(cls, v: dict | None) -> dict | None:
-        """Same shape rules as creating a task: `payload.task_env` and
-        `payload.egress_allowlist`. The worker runs a non-reserved command
-        with `_run_external`, which reads both keys."""
+        """Apply the same isolation validation as when creating a task."""
         if v is not None:
             validate_payload_task_env(v)
             validate_payload_egress_allowlist(v)

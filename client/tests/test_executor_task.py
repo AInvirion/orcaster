@@ -1078,6 +1078,7 @@ async def test_streaming_completes_with_none_output(
             exit_code,
             status,
             cancelled_reason=None,
+            missing_required_env=False,
         ):
             complete_calls.append(
                 {
