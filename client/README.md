@@ -656,13 +656,13 @@ neither.
 Behavior to keep in mind when declaring isolation with `EGRESS_ISOLATION=1`
 active:
 
-- **The proxy is not transparent to strict `task_env`.** `HTTPS_PROXY`,
-  `HTTP_PROXY` and `NO_PROXY` are not part of the fixed passthrough base: a task
-  with strict `task_env` does not inherit them, so its traffic does not use the
-  sidecar and, on the `--internal` network, does not get out (not even to hosts
-  in its `egress_allowlist`). If the task needs network access, declare them
-  explicitly in `task_env` next to its secrets (`--env HTTPS_PROXY --env
-  HTTP_PROXY --env NO_PROXY ...`); they are re-injected from the worker's env.
+- **The proxy reaches strict `task_env` tasks.** With `EGRESS_ISOLATION=1` the
+  worker adds `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase forms to
+  every strict task environment, declared or not. The lowercase values are copied
+  from the uppercase ones of the same worker. A declared lowercase name takes
+  the worker lowercase value if there is one, otherwise the uppercase value.
+  Server secrets with these names are refused; `ALL_PROXY` and `GIT_*` are not
+  injected. The proxy still applies the task `egress_allowlist`.
 - **A declared name that the worker does not have is reported, not a failure.**
   In strict mode, a `task_env` name that is not in the worker's environment
   (`EXTRA_ENV`) and is not provided by a stored secret of the task is not
@@ -719,16 +719,13 @@ worker writes the allowlist before creating the venv, so `uv venv` /
 dependency declared by URL (a `github.com` tarball, `git+https://...`) installs
 fine as long as its host is in the `egress_allowlist`.
 
-Note: the strict `task_env` limit from the previous point applies **also to the
-install phase**. `uv venv`/`uv pip install` run with the same scrubbed env as
-the task's commands (`venv_manager.py::_spawn_uv` uses
-`build_scrubbed_base_env(task_env)`), so a task with strict `task_env` that does
-not declare `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` leaves `uv` without a proxy
-inside the `--internal` network: `venv setup` fails within seconds with a DNS
-resolution error (`dns error`, `Name does not resolve`; not a proxy `DENY` nor a
-connection timeout), even if the host is in the `egress_allowlist`. If the task
-declares `task_env` and its `requirements` need network access, include the
-three proxy variables in `task_env`.
+Note: the install phase gets the same environment. `uv venv`/`uv pip install`
+run with the same scrubbed env as the task commands
+(`venv_manager.py::_spawn_uv` uses `build_scrubbed_base_env(task_env)`), so the
+proxy variables are injected there too. At startup the worker logs one WARNING
+for each lowercase proxy name of its environment that differs from its uppercase
+name (the name only, never the value), and one warning per execution, with the
+task id, when a strict task declares none of the proxy names.
 
 ### Recommended allowlist for tasks that download packages or data
 

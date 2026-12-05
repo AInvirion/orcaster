@@ -1153,25 +1153,25 @@ make up client EGRESS_ISOLATION=0
 
 <a id="the-known-limit"></a>
 <a id="the-two-known-limits"></a>
-### The known limit
+### Proxy variables in strict `task_env` tasks
 
-**Proxy variables are not inherited in strict `task_env` mode.** If you declare
-`task_env` for a task, it starts with a clean environment: only the variables
-you listed are forwarded, plus a fixed base (for example `HOME`, `LANG`, `TZ`,
-`TMPDIR`, certificates). `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are **not**
-in that base. If your commands need to reach the Internet through the worker's
-proxy, you must declare those three variables explicitly in **Environment
-variables**; otherwise, any library that depends on those environment
-variables to route its connections will not find the proxy.
+**The worker injects the proxy variables into strict `task_env` tasks.** A task
+that declares `task_env` starts with a clean environment: the variables you
+listed plus a fixed base. When the worker runs with network isolation, it also
+adds `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, and their lowercase forms
+(`https_proxy`, `http_proxy`, `no_proxy`), whether or not you declare them. The
+lowercase values are copied from the uppercase ones of the same worker. This
+covers the task commands and the **installation of dependencies** (`uv pip
+install`). You do not need to list these names in **Environment variables**;
+listing them is harmless. The proxy still applies the task's
+`egress_allowlist`, so the task reaches only the allowed hosts.
 
-This limit also covers the **installation of dependencies** of the task: the
-`uv pip install` of the ephemeral venv runs with that same clean environment.
-If the task declares `task_env` and its `requirements` need network access (for
-example a package declared by URL), include `HTTPS_PROXY`, `HTTP_PROXY` and
-`NO_PROXY` in `task_env`; without them the installation fails within seconds
-with a DNS resolution error (for example `dns error` or `Name does not
-resolve`), not with a connection timeout, even if the domain is allowed in the
-`egress_allowlist`.
+Details: a declared lowercase name takes the lowercase value of the worker if it
+has one, and otherwise the uppercase value. A server secret with one of these
+names is refused. `ALL_PROXY` and `GIT_*` variables are not injected. Without
+network isolation, and for tasks without `task_env` (they inherit the worker
+environment), nothing changes. If a task declares none of the proxy names, the
+worker log records one warning with the task id; the task still runs.
 
 **A declared name that the worker does not have is not injected.** If
 `task_env` lists a variable that the worker's environment does not have and that
@@ -1778,8 +1778,8 @@ from 0. Neither message repeats what you typed.
 > This **per-task** isolation is independent of the network isolation that
 > the worker applies by default at the level of the whole host. See
 > [Isolating a Worker's Network (Egress)](#isolating-a-workers-network-egress)
-> for the known limit (proxy variables are not inherited in strict
-> `task_env` mode) and for how to turn it off.
+> for how the worker injects the proxy variables into strict `task_env`
+> tasks and for how to turn the isolation off.
 
 <details>
 <summary>Technical Information</summary>
@@ -2603,11 +2603,11 @@ To check where a task got each variable from, look in the worker's log for the
 per-task line:
 
 ```text
-task_id=<id> task_env sources: server=[API_TOKEN] worker_env=[HTTPS_PROXY,HTTP_PROXY,NO_PROXY] missing=[] denied=[] ignored_server_secrets=[] refused_server=[]
+task_id=<id> task_env sources: server=[API_TOKEN] worker_env=[HTTPS_PROXY,HTTP_PROXY,NO_PROXY,https_proxy,http_proxy,no_proxy] missing=[] denied=[] ignored_server_secrets=[] refused_server=[]
 ```
 
 `server` are the values that came from the server, `worker_env` those that
-came from `EXTRA_ENV` and `missing` the declared names that exist
+came from the worker environment (the injected proxy names are listed here) and `missing` the declared names that exist
 in neither. If any of `server` is a secret scoped to that
 worker, the line ends with `server_worker_scoped=[GITHUB_TOKENS]`. The line only names variables, never values. A
 declared entry that is not a valid variable name (for example
@@ -2781,7 +2781,7 @@ key. See the details in
 | Message | Typical cause | What to do |
 |---------|---------------|------------|
 | `uv venv failed (exit=N): …` | Failure creating the virtual environment (for example, full disk). | Check the space in `/var/cache/orcaster` (see [Freeing disk when the worker fills up](#freeing-disk-when-the-worker-fills-up)). |
-| `uv pip install failed (exit=N): …` | Almost always a proxy `DENY` during package installation, or a DNS resolution error within seconds (`dns error`, `Name does not resolve`) if the task declares a strict `task_env` without the proxy variables. | Check `podman logs orcaster-proxy`. If there is a `DENY`: the **task's** allowlist already applies in this phase, so add the missing domain to the task's **Egress allowlist** (or the package index to the worker's base allowlist, if every task needs it). If there is no `DENY` and the error is a DNS one (`dns error`, `Name does not resolve`): add `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` to the task's `task_env` (see [The known limit](#the-known-limit)). |
+| `uv pip install failed (exit=N): …` | Almost always a proxy `DENY` during package installation, or a DNS resolution error within seconds (`dns error`, `Name does not resolve`) if the worker has no proxy configured for the task (for example a worker started without the proxy variables). | Check `podman logs orcaster-proxy`. If there is a `DENY`: the **task's** allowlist already applies in this phase, so add the missing domain to the task's **Egress allowlist** (or the package index to the worker's base allowlist, if every task needs it). If there is no `DENY` and the error is a DNS one (`dns error`, `Name does not resolve`): check that the worker runs with network isolation and has `HTTPS_PROXY` in its environment (see [Proxy variables in strict `task_env` tasks](#the-known-limit)); the worker injects them into the task. |
 
 ### The task ended `failed` with `exit_code=2`
 
