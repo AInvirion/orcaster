@@ -7,6 +7,15 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Fixed
+
+- Releases are published with their notes. `changelog.disable: true` made
+  GoReleaser skip `--release-notes` and publish an empty body (v2.0.1). The
+  setting is removed from `orcaster/.goreleaser.yaml`, a bats test fails if it
+  returns, and the release workflow ends with
+  `ops/release/check-release-body.sh`, which fails unless the published body
+  equals the built notes.
+
 ### Changed
 
 - The worker image runs on `python:3.15-slim-bookworm` (was 3.13). The

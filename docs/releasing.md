@@ -86,6 +86,11 @@ the end it prints the release title, the asset list and the path of the notes.
       worker and CLI";
    8. write a GitHub artifact attestation for every asset (skipped while the
       repository is private).
+   9. check that the published release body equals the notes of step 4
+      (`check-release-body.sh`); the job fails otherwise. GoReleaser publishes
+      an empty body, and still succeeds, when `changelog.disable: true` is set
+      in `orcaster/.goreleaser.yaml`, so that setting must not be added (a bats
+      test guards it). Trailing newlines are ignored in the comparison.
 
 ## What the workflow checks
 

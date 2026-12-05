@@ -53,6 +53,10 @@ repository with the same tags the job is skipped. The full procedure is in
   lacks one of the three component files or holds any other file, or if
   `orcaster-<version>-checksums.txt` does not list every one of them with its
   SHA-256.
+- `check-release-body.sh vX.Y.Z NOTES_FILE OWNER/REPO`: reads the published
+  body with `gh release view` and fails unless it equals `NOTES_FILE`
+  (trailing newlines are ignored; an empty body fails). The release workflow
+  runs it last. Needs `GH_TOKEN`.
 - `dry-run.sh [vX.Y.Z] [--out DIR]`: runs `build-components.sh`,
   `release-body.sh`, `goreleaser release --snapshot` and `check-archives.sh`
   locally, without a tag and without publishing. Also `make release-dry-run`.
