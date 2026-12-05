@@ -20,6 +20,7 @@ simply does not join any workspace.
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import TYPE_CHECKING
 
 from orcaster_server.auth.config import INVITATION_WITHHELD
@@ -93,7 +94,14 @@ async def describe_invitation(db: AsyncSession, inv: Invitation) -> str | None:
 
 
 async def is_invitation_refused(db: AsyncSession, inv: Invitation) -> bool:
-    """True if the invitation points to a disabled workspace.
+    """True if the invitation points to a disabled workspace, or if its issuer is
+    no longer an enabled owner of that workspace (issue #97).
+
+    The issuer check covers an owner who was removed, disabled in the workspace,
+    demoted, or disabled instance-wide after issuing the link: offboarding revokes
+    their pending invitations, and this refusal also holds for any other path. An
+    invitation without an issuer (`created_by_user_id` NULL: minted by the host
+    CLI, bootstrap or dev invite) is not refused by this rule.
 
     Same rule as `describe_invitation`: `is_workspace_disabled` accepts aliases of
     the UUID and never raises because of the payload content. A payload that does
@@ -104,7 +112,23 @@ async def is_invitation_refused(db: AsyncSession, inv: Invitation) -> bool:
     if not isinstance(payload, dict):
         return False
     workspace_id = payload.get("workspace_id")
-    return isinstance(workspace_id, str) and await service.is_workspace_disabled(db, workspace_id)
+    if not isinstance(workspace_id, str):
+        return False
+    if await service.is_workspace_disabled(db, workspace_id):
+        return True
+    if inv.created_by_user_id is None or not _is_uuid(workspace_id):
+        return False
+    return not await service.is_enabled_owner(
+        db, workspace_id=workspace_id, user_id=inv.created_by_user_id
+    )
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
 
 
 async def on_invitation_accepted(

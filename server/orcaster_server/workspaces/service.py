@@ -166,6 +166,32 @@ async def is_workspace_disabled(db: AsyncSession, workspace_id: str) -> bool:
     return res.scalar_one_or_none() is not None
 
 
+async def is_enabled_owner(db: AsyncSession, *, workspace_id: str, user_id: str) -> bool:
+    """True if the user is an enabled owner of the workspace with an enabled account.
+
+    Enabled owner: `role = 'owner'`, membership not disabled, and
+    `users.disabled_at` NULL (the instance-wide lock). Like
+    `is_workspace_disabled`, it accepts UUID aliases of the workspace id; an id
+    that is not a UUID is False.
+    """
+    try:
+        parsed = uuid.UUID(workspace_id)
+    except ValueError:
+        return False
+    res = await db.execute(
+        select(WorkspaceMember.user_id)
+        .join(User, User.id == WorkspaceMember.user_id)
+        .where(
+            WorkspaceMember.workspace_id == str(parsed),
+            WorkspaceMember.user_id == user_id,
+            WorkspaceMember.role == "owner",
+            WorkspaceMember.disabled_at.is_(None),
+            User.disabled_at.is_(None),
+        )
+    )
+    return res.scalar_one_or_none() is not None
+
+
 async def rename_workspace(db: AsyncSession, *, workspace_id: str, name: str) -> None:
     """Renames a workspace. It does not commit (the caller decides).
 
