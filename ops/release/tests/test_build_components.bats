@@ -8,11 +8,12 @@ setup() {
     T="$(mktemp -d)"
     REPO="$T/repo"
     OUT="$T/out"
-    mkdir -p "$REPO/ops/release" "$REPO/client/src/orcaster_worker" "$REPO/server"
+    mkdir -p "$REPO/ops/release" "$REPO/client/src/orcaster_worker" "$REPO/server/orcaster_server"
     cp "$SRC/make-release.sh" "$SRC/build-components.sh" "$REPO/ops/release/"
     write_client 1.2.3
     write_server 1.2.3
     : >"$REPO/client/src/orcaster_worker/__init__.py"
+    : >"$REPO/server/orcaster_server/__init__.py"
     git -C "$REPO" init -q
     git -C "$REPO" config user.name Test
     git -C "$REPO" config user.email test@example.com
@@ -40,7 +41,19 @@ packages = ["src/orcaster_worker"]
 EOF
 }
 write_server() {
-    printf '[project]\nname = "orcaster-server"\nversion = "%s"\n' "$1" >"$REPO/server/pyproject.toml"
+    cat >"$REPO/server/pyproject.toml" <<EOF
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "orcaster-server"
+version = "$1"
+requires-python = ">=3.13"
+
+[tool.hatch.build.targets.wheel]
+packages = ["orcaster_server"]
+EOF
 }
 commit_all() {
     git -C "$REPO" add -A
@@ -101,12 +114,17 @@ commit_all() {
     [ "$(ls "$OUT")" = "stray" ]
 }
 
-@test "build-components: builds the three files; server and worker bundles are identical" {
+@test "build-components: builds both wheels from the ref and both bundles are identical" {
     command -v uv >/dev/null 2>&1 || skip "uv is not installed"
+    rm "$REPO/server/orcaster_server/__init__.py" "$REPO/client/src/orcaster_worker/__init__.py"
     run --separate-stderr bash "$REPO/ops/release/build-components.sh" v1.2.3 "$OUT"
     if [ "$status" -ne 0 ]; then echo "$stderr" >&2; fi
     [ "$status" -eq 0 ]
-    [ "$(ls "$OUT" | LC_ALL=C sort)" = "$(printf '%s\n' orcaster-server-1.2.3.tar.gz orcaster-worker-1.2.3.tar.gz orcaster_worker-1.2.3-py3-none-any.whl | LC_ALL=C sort)" ]
+    [ "$(ls "$OUT" | LC_ALL=C sort)" = "$(printf '%s\n' \
+        orcaster-server-1.2.3.tar.gz orcaster-worker-1.2.3.tar.gz \
+        orcaster_server-1.2.3-py3-none-any.whl orcaster_worker-1.2.3-py3-none-any.whl)" ]
+    unzip -Z1 "$OUT/orcaster_server-1.2.3-py3-none-any.whl" | grep -Fxq "orcaster_server/__init__.py"
+    unzip -Z1 "$OUT/orcaster_worker-1.2.3-py3-none-any.whl" | grep -Fxq "orcaster_worker/__init__.py"
     cmp "$OUT/orcaster-server-1.2.3.tar.gz" "$OUT/orcaster-worker-1.2.3.tar.gz"
     tar -tzf "$OUT/orcaster-server-1.2.3.tar.gz" | grep -Fxq "orcaster/RELEASE"
 }

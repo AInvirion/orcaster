@@ -264,8 +264,8 @@ Or with the CLI. Install `orcaster` in one of three ways:
   (`<archive>.sbom.json`). Check the archive against the SHA-256 in
   `orcaster-<version>-checksums.txt`, or verify its build provenance with
   `gh attestation verify <archive> -R AInvirion/orcaster`, then put the binary
-  on your `PATH`. The same release also carries the server and worker bundles
-  and the worker wheel; see [Releasing Orcaster](docs/releasing.md);
+  on your `PATH`. The same release carries the server and worker bundles and
+  wheels. See [Releasing Orcaster](docs/releasing.md).
 - with Go:
 
   ```bash
