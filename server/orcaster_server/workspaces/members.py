@@ -27,6 +27,14 @@ the actor under the lock (`ACTOR_NOT_OWNER`): the role that `require_workspace`
 resolved before the lock may be stale if another owner removed, disabled or
 demoted the actor in the meantime.
 
+Credential issuance (PAT, enrollment token, invitation) calls `lock_issuer`
+before inserting: it takes the same workspace lock plus a shared lock on the
+issuer's `users` row, and re-checks the issuer under them. A mint that races an
+offboarding is therefore either refused (the offboarding committed first) or
+committed before the offboarding's sweep runs, which then revokes it. The host
+CLI global disable updates the `users` row, so it serializes with the shared
+lock the same way.
+
 No function commits; the caller does (after writing the audit row). A target
 that is not a member of `workspace_id` is `NOT_FOUND`, which the HTTP layer maps
 to 404 so as not to disclose memberships of other tenants.
@@ -41,7 +49,7 @@ from datetime import UTC, datetime
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orcaster_server.auth.models import Invitation
+from orcaster_server.auth.models import Invitation, User
 from orcaster_server.pats.models import PersonalAccessToken
 from orcaster_server.workspaces.models import (
     UserActiveWorkspace,
@@ -59,6 +67,7 @@ class MemberError(enum.Enum):
     SELF_ACTION = "self_action"
     INVALID_ROLE = "invalid_role"
     ACTOR_NOT_OWNER = "actor_not_owner"
+    ACTOR_NOT_MEMBER = "actor_not_member"
 
 
 class MemberActionError(Exception):
@@ -242,6 +251,40 @@ async def _locked_member(
         if actor.role != "owner" or actor.disabled_at is not None:
             raise MemberActionError(MemberError.ACTOR_NOT_OWNER)
     return await _load_member(db, workspace_id, user_id)
+
+
+async def lock_issuer(
+    db: AsyncSession, *, workspace_id: str, user_id: str, owner_required: bool = False
+) -> None:
+    """Serializes a credential mint against offboarding and re-checks the issuer.
+
+    Takes the per-workspace lock (the one remove, leave, disable and role change
+    take) and `FOR SHARE` on the issuer's `users` row (the host CLI global
+    disable updates it). Under both locks the issuer must still be an enabled
+    member, owner when `owner_required`, with an enabled account. Hold the locks
+    through the commit: call it in the same transaction that inserts the
+    credential, before the insert.
+
+    Raises `ACTOR_NOT_MEMBER` (membership gone or disabled, or account disabled)
+    or `ACTOR_NOT_OWNER` (enabled member without the owner role).
+    """
+    await _lock_workspace(db, workspace_id)
+    account_disabled = (
+        await db.execute(
+            select(User.disabled_at)
+            .where(User.id == user_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    try:
+        member = await _load_member(db, workspace_id, user_id)
+    except MemberActionError:
+        raise MemberActionError(MemberError.ACTOR_NOT_MEMBER) from None
+    if member.disabled_at is not None or account_disabled is not None:
+        raise MemberActionError(MemberError.ACTOR_NOT_MEMBER)
+    if owner_required and member.role != "owner":
+        raise MemberActionError(MemberError.ACTOR_NOT_OWNER)
 
 
 async def remove_member(

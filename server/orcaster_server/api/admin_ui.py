@@ -104,6 +104,7 @@ from orcaster_server.workspaces.members import (
     disable_member,
     enable_member,
     leave_workspace,
+    lock_issuer,
     remove_member,
 )
 from orcaster_server.workspaces.service import (
@@ -1467,6 +1468,28 @@ async def admin_workspace_rename(
     return RedirectResponse(url="/admin/workspaces", status_code=303)
 
 
+async def _lock_issuer_or_403(
+    session: AsyncSession, ctx: WorkspaceContext, *, owner_required: bool = False
+) -> None:
+    """Serializes a credential mint against offboarding (issue #97).
+
+    `require_workspace` resolved the role before any lock; a concurrent remove,
+    disable, demote or account lock may have committed since. Under the lock the
+    issuer is re-checked, and a lost membership or role is 403 before anything is
+    issued. The lock is held until the handler commits the new credential.
+    """
+    try:
+        await lock_issuer(
+            session,
+            workspace_id=ctx.workspace_id,
+            user_id=ctx.user.id,
+            owner_required=owner_required,
+        )
+    except MemberActionError as exc:
+        detail = "owner role required" if exc.code is MemberError.ACTOR_NOT_OWNER else "forbidden"
+        raise HTTPException(status_code=403, detail=detail) from exc
+
+
 # auth: owner-only (members get 403).
 @router.post("/workspaces/invite")
 async def admin_workspace_invite(
@@ -1479,6 +1502,7 @@ async def admin_workspace_invite(
         raise HTTPException(status_code=400, detail="role must be 'owner' or 'member'")
     # The label is human-readable text (workspace name); the acceptance
     # page still derives workspace and role from the payload.
+    await _lock_issuer_or_403(session, ctx, owner_required=True)
     ws_name = await get_workspace_name(session, ctx.workspace_id)
     token = await create_invitation(
         session,
@@ -1524,6 +1548,7 @@ async def admin_workspace_mint_token(
         # Same pattern as rename: re-render with error and 400 (no-JS fallback).
         ctx_data = await _workspaces_context(session, ctx, error="Invalid token settings.")
         return templates.TemplateResponse(request, "workspaces.html", ctx_data, status_code=400)
+    await _lock_issuer_or_403(session, ctx)
     token, token_id = await mint_enrollment_token_returning_id(
         session,
         workspace_id=ctx.workspace_id,
@@ -1999,6 +2024,7 @@ async def admin_pat_mint(
         if days not in _PAT_EXPIRY_DAYS:
             raise HTTPException(status_code=400, detail="invalid expiration")
         expires_at = datetime.now(UTC) + timedelta(days=int(days))
+    await _lock_issuer_or_403(session, ctx)
     token, pat_id = await mint_pat_returning_id(
         session,
         user_id=ctx.user.id,
