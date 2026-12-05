@@ -7,6 +7,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-05
+
 ### Fixed
 
 - Releases are published with their notes. `changelog.disable: true` made
