@@ -130,3 +130,11 @@ jobs:
             orcaster/dist/*.sbom.json
             orcaster/dist/orcaster-*-checksums.txt
             ${{ env.ORCASTER_COMPONENTS_DIR }}/*
+
+      - name: Check the published release body
+        # GoReleaser exits with success and publishes an empty body when
+        # changelog.disable is true. Fail unless the published body equals the
+        # notes built above.
+        run: ops/release/check-release-body.sh "${GITHUB_REF_NAME}" "${RUNNER_TEMP}/release-notes.md" "${GITHUB_REPOSITORY}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
