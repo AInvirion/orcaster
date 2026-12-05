@@ -98,12 +98,14 @@ from orcaster_server.workspaces.enrollment import (
     revoke_enrollment_token_by_id,
 )
 from orcaster_server.workspaces.members import (
+    EnrolledWorker,
     MemberActionError,
     MemberError,
     change_member_role,
     disable_member,
     enable_member,
     leave_workspace,
+    list_enrolled_workers,
     lock_issuer,
     remove_member,
 )
@@ -1380,11 +1382,24 @@ async def _workspaces_context(
         }
         for t in token_rows
     ]
+    # Owner only: the live workers each user enrolled here, for the review when a
+    # member leaves (issue #97). Members' rows get theirs; the workers of users
+    # who are no longer members go to their own section. Nothing is retired
+    # automatically: each entry offers the existing soft-delete.
+    enrolled_workers: dict[str, list[EnrolledWorker]] = {}
+    former_member_workers: dict[str, list[EnrolledWorker]] = {}
+    if ctx.role == "owner":
+        member_ids = {m.user_id for m in members}
+        for w in await list_enrolled_workers(session, ctx.workspace_id):
+            target = enrolled_workers if w.user_id in member_ids else former_member_workers
+            target.setdefault(w.user_id, []).append(w)
     return {
         **header,
         "is_owner": ctx.role == "owner",
         "current_user_id": ctx.user.id,
         "members": members,
+        "enrolled_workers": enrolled_workers,
+        "former_member_workers": former_member_workers,
         # The UI hides the controls that would take away the last enabled owner;
         # the service layer enforces the same rule (`workspaces/members.py`).
         "enabled_owner_count": sum(

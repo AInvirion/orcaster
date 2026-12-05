@@ -104,6 +104,40 @@ ORCH_WORKER_NAME=</code></pre>
   {% endif %}
 </section>
 
+{# Live workers a user enrolled in this workspace (issue #97), owner only.
+   Retire calls the existing owner-only soft-delete; a worker that is not
+   offline needs `?force=true`, which also cancels its active executions. #}
+{% macro enrolled_worker_list(workers) %}
+<ul class="enrolled-workers">
+  {% for w in workers %}
+  {% set label = w.name or w.hostname %}
+  <li>
+    <a href="/admin/workers/{{ w.worker_id }}">{{ label }}</a>
+    <span class="badge badge-{{ w.status }}">{{ w.status }}</span>
+    <button type="button" class="btn-row-action danger"
+            data-confirm
+            data-confirm-action="delete"
+            data-confirm-tone="danger"
+            data-confirm-title="Retire worker {{ label }}?"
+            {% if w.status == "offline" %}
+            data-confirm-message="The worker is removed from this workspace and its key stops working. Re-enroll the host with a new token if you keep it. This cannot be undone."
+            data-confirm-url="/admin/workers/{{ w.worker_id }}"
+            {% else %}
+            data-confirm-message="The worker is {{ w.status }}: retiring it cancels its active executions, removes it from this workspace and its key stops working. This cannot be undone."
+            data-confirm-url="/admin/workers/{{ w.worker_id }}?force=true"
+            {% endif %}
+            data-confirm-ok-label="Retire worker"
+            data-confirm-after="reload">Retire</button>
+  </li>
+  {% endfor %}
+</ul>
+{% endmacro %}
+
+{# Confirmation suffix naming the workers a member enrolled. #}
+{% macro workers_note(workers) -%}
+{% if workers %} Workers they enrolled stay active until you retire them: {{ workers | map(attribute="hostname") | join(", ") }}.{% endif %}
+{%- endmacro %}
+
 <section class="panel">
   <h2>Members</h2>
   {% if members %}
@@ -111,12 +145,13 @@ ORCH_WORKER_NAME=</code></pre>
   <figure class="table-wrap">
     <table>
       <thead>
-        <tr><th>Name</th><th>Role</th><th>Status</th><th>Joined</th><th class="col-member-actions">Actions</th></tr>
+        <tr><th>Name</th><th>Role</th><th>Status</th><th>Joined</th>{% if is_owner %}<th>Enrolled workers</th>{% endif %}<th class="col-member-actions">Actions</th></tr>
       </thead>
       <tbody>
         {% for m in members %}
         {% set is_self = m.user_id == current_user_id %}
         {% set last_owner = m.role == "owner" and m.disabled_at is none and enabled_owner_count <= 1 %}
+        {% set member_workers = enrolled_workers.get(m.user_id, []) %}
         <tr>
           <td>{{ m.display_name }}{% if is_self %} <span class="muted">(you)</span>{% endif %}</td>
           <td><span class="badge badge-{{ m.role }}">{{ m.role }}</span></td>
@@ -128,6 +163,11 @@ ORCH_WORKER_NAME=</code></pre>
             {% endif %}
           </td>
           <td class="muted">{{ ts(m.created_at, 'datetime') }}</td>
+          {% if is_owner %}
+          <td>
+            {% if member_workers %}{{ enrolled_worker_list(member_workers) }}{% else %}<span class="muted">None</span>{% endif %}
+          </td>
+          {% endif %}
           <td class="col-member-actions">
             <div class="member-actions">
             {% if is_owner and not (is_self and last_owner) %}
@@ -154,7 +194,7 @@ ORCH_WORKER_NAME=</code></pre>
                       data-confirm
                       data-confirm-tone="warn"
                       data-confirm-title="Disable {{ m.display_name }}?"
-                      data-confirm-message="They lose access to this workspace and their personal access tokens for it are revoked. Their membership and role are kept, so you can enable them again; revoked tokens stay revoked."
+                      data-confirm-message="They lose access to this workspace. Their personal access tokens, worker enrollment tokens and pending invitations for it are revoked. Their membership and role are kept, so you can enable them again; revoked credentials stay revoked.{{ workers_note(member_workers) }}"
                       data-confirm-ok-label="Disable member"
                       data-confirm-url="/admin/workspaces/members/{{ m.user_id }}/disable"
                       data-confirm-method="POST"
@@ -168,7 +208,7 @@ ORCH_WORKER_NAME=</code></pre>
                       data-confirm
                       data-confirm-tone="danger"
                       data-confirm-title="Remove {{ m.display_name }}?"
-                      data-confirm-message="They lose access to this workspace and their personal access tokens for it are revoked. To return they need a new invitation."
+                      data-confirm-message="They lose access to this workspace. Their personal access tokens, worker enrollment tokens and pending invitations for it are revoked. To return they need a new invitation.{{ workers_note(member_workers) }}"
                       data-confirm-ok-label="Remove member"
                       data-confirm-url="/admin/workspaces/members/{{ m.user_id }}/remove"
                       data-confirm-method="POST"
@@ -185,7 +225,7 @@ ORCH_WORKER_NAME=</code></pre>
                       data-confirm
                       data-confirm-tone="danger"
                       data-confirm-title="Leave this workspace?"
-                      data-confirm-message="You lose access to this workspace and your personal access tokens for it are revoked. To return you need a new invitation."
+                      data-confirm-message="You lose access to this workspace. Your personal access tokens, worker enrollment tokens and pending invitations for it are revoked. To return you need a new invitation."
                       data-confirm-ok-label="Leave workspace"
                       data-confirm-url="/admin/workspaces/leave"
                       data-confirm-method="POST"
@@ -202,6 +242,24 @@ ORCH_WORKER_NAME=</code></pre>
   </figure>
   {% else %}
   <p class="muted">No members yet.</p>
+  {% endif %}
+
+  {% if is_owner and former_member_workers %}
+  <h3>Workers enrolled by former members</h3>
+  <p class="muted">These workers were enrolled by people who are no longer members of this workspace. They keep working until you retire them.</p>
+  <figure class="table-wrap">
+    <table>
+      <thead><tr><th>Enrolled by</th><th>Workers</th></tr></thead>
+      <tbody>
+        {% for user_id, workers in former_member_workers.items() %}
+        <tr>
+          <td>{{ workers[0].display_name or "Deleted user" }} <span class="muted">({{ user_id[:8] }})</span></td>
+          <td>{{ enrolled_worker_list(workers) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </figure>
   {% endif %}
 
   {% if is_owner %}

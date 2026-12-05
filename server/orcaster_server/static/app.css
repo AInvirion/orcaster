@@ -6096,6 +6096,21 @@ body:has(.kbd-cheatsheet.is-open) .kbd-toggle {
   justify-content: flex-end;
   align-items: center;
 }
+/* Workers a member enrolled (issue #97): one line per worker with its status
+   and the Retire action; wraps on narrow screens. */
+.enrolled-workers {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--sp-1);
+}
+.enrolled-workers li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  align-items: center;
+}
 .member-role-form {
   display: inline-flex;
   gap: var(--sp-1);

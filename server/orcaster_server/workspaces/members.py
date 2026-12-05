@@ -46,7 +46,7 @@ import enum
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orcaster_server.auth.models import Invitation, User
@@ -386,3 +386,66 @@ async def change_member_role(
             await revoke_invitations(db, user_id=user_id, workspace_id=workspace_id)
         )
     return MemberChange(previous_role=previous, revoked_invitations=revoked_invitations)
+
+
+@dataclass(frozen=True)
+class EnrolledWorker:
+    """A live worker of the workspace and the user whose token enrolled it."""
+
+    user_id: str
+    display_name: str | None
+    worker_id: str
+    name: str | None
+    hostname: str
+    status: str
+
+
+# Who enrolled each live worker of the workspace. Three sources, deduplicated:
+# - token uses joined to their token (`worker_enrollment_token_uses`);
+# - the legacy single-use mark `worker_enrollment_tokens.used_by_worker_id`;
+# - the audit rows, for tokens whose row was deleted (the delete cascades the
+#   uses): the consumption row names the worker and the token, the mint row of
+#   that token names its creator (`actor`).
+# Only workers of the same workspace that are not soft-deleted.
+_SQL_ENROLLED_WORKERS = text(
+    """
+    WITH enrolled AS (
+        SELECT t.created_by_user_id::text AS user_id, u.worker_id::text AS worker_id
+        FROM worker_enrollment_token_uses u
+        JOIN worker_enrollment_tokens t ON t.id = u.token_id
+        WHERE t.workspace_id = :ws AND t.created_by_user_id IS NOT NULL
+          AND u.worker_id IS NOT NULL
+        UNION
+        SELECT t.created_by_user_id::text, t.used_by_worker_id::text
+        FROM worker_enrollment_tokens t
+        WHERE t.workspace_id = :ws AND t.created_by_user_id IS NOT NULL
+          AND t.used_by_worker_id IS NOT NULL
+        UNION
+        SELECT m.actor, c.payload->>'worker_id'
+        FROM admin_actions c
+        JOIN admin_actions m
+          ON m.workspace_id = c.workspace_id
+         AND m.action = 'mint_enrollment_token'
+         AND m.target_id = c.target_id
+        WHERE c.workspace_id = :ws AND c.action = 'consume_enrollment_token'
+          AND m.actor IS NOT NULL AND c.payload->>'worker_id' IS NOT NULL
+    )
+    SELECT e.user_id, usr.display_name, w.id::text AS worker_id, w.name, w.hostname, w.status
+    FROM enrolled e
+    JOIN workers w ON w.id::text = e.worker_id
+    LEFT JOIN users usr ON usr.id::text = e.user_id
+    WHERE w.workspace_id = :ws AND w.deleted_at IS NULL
+    ORDER BY usr.display_name NULLS LAST, e.user_id, w.hostname, w.id
+    """
+)
+
+
+async def list_enrolled_workers(db: AsyncSession, workspace_id: str) -> list[EnrolledWorker]:
+    """Live workers of the workspace with the user whose token enrolled each one.
+
+    For the owner's review when a member leaves (issue #97): nothing is retired
+    automatically, the owner retires each worker with the existing soft-delete.
+    `display_name` is None if the user row no longer exists.
+    """
+    res = await db.execute(_SQL_ENROLLED_WORKERS, {"ws": workspace_id})
+    return [EnrolledWorker(**row) for row in res.mappings()]
