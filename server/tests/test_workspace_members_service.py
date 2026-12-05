@@ -149,7 +149,7 @@ async def test_remove_refuses_self(db_session, ws):
     )
 
 
-async def test_remove_refuses_last_enabled_owner(db_session, ws):
+async def test_disabled_owner_cannot_remove(db_session, ws):
     only_owner = await _member(db_session, ws, "owner")
     disabled_owner = await _member(db_session, ws, "owner")
     await db_session.execute(
@@ -162,7 +162,7 @@ async def test_remove_refuses_last_enabled_owner(db_session, ws):
     await db_session.commit()
 
     await _expect(
-        MemberError.LAST_OWNER,
+        MemberError.ACTOR_NOT_OWNER,
         remove_member(
             db_session, workspace_id=ws, user_id=only_owner, actor_user_id=disabled_owner
         ),
@@ -277,13 +277,13 @@ async def test_disable_refuses_self(db_session, ws):
     )
 
 
-async def test_disable_refuses_last_enabled_owner(db_session, ws):
+async def test_member_cannot_disable(db_session, ws):
     owner = await _member(db_session, ws, "owner")
     actor = await _member(db_session, ws, "member")
     await db_session.commit()
 
     await _expect(
-        MemberError.LAST_OWNER,
+        MemberError.ACTOR_NOT_OWNER,
         disable_member(db_session, workspace_id=ws, user_id=owner, actor_user_id=actor),
     )
 
@@ -308,7 +308,7 @@ async def test_enable_clears_disable_and_revoked_pats_stay_revoked(db_session, w
     await disable_member(db_session, workspace_id=ws, user_id=member, actor_user_id=owner)
     await db_session.commit()
 
-    change = await enable_member(db_session, workspace_id=ws, user_id=member)
+    change = await enable_member(db_session, workspace_id=ws, user_id=member, actor_user_id=owner)
     await db_session.commit()
 
     assert change.changed is True
@@ -319,12 +319,14 @@ async def test_enable_clears_disable_and_revoked_pats_stay_revoked(db_session, w
 
 
 async def test_enable_target_of_another_workspace_is_not_found(db_session, ws):
+    owner = await _member(db_session, ws, "owner")
     other_ws = await _workspace(db_session, "other")
     stranger = await _member(db_session, other_ws)
     await db_session.commit()
 
     await _expect(
-        MemberError.NOT_FOUND, enable_member(db_session, workspace_id=ws, user_id=stranger)
+        MemberError.NOT_FOUND,
+        enable_member(db_session, workspace_id=ws, user_id=stranger, actor_user_id=owner),
     )
 
 
@@ -332,11 +334,13 @@ async def test_enable_target_of_another_workspace_is_not_found(db_session, ws):
 
 
 async def test_promote_member_to_owner(db_session, ws):
-    await _member(db_session, ws, "owner")
+    owner = await _member(db_session, ws, "owner")
     member = await _member(db_session, ws)
     await db_session.commit()
 
-    change = await change_member_role(db_session, workspace_id=ws, user_id=member, role="owner")
+    change = await change_member_role(
+        db_session, workspace_id=ws, user_id=member, role="owner", actor_user_id=owner
+    )
     await db_session.commit()
 
     assert change.previous_role == "member"
@@ -345,11 +349,13 @@ async def test_promote_member_to_owner(db_session, ws):
 
 
 async def test_demote_owner_when_another_enabled_owner_remains(db_session, ws):
-    await _member(db_session, ws, "owner")
+    owner = await _member(db_session, ws, "owner")
     other_owner = await _member(db_session, ws, "owner")
     await db_session.commit()
 
-    await change_member_role(db_session, workspace_id=ws, user_id=other_owner, role="member")
+    await change_member_role(
+        db_session, workspace_id=ws, user_id=other_owner, role="member", actor_user_id=owner
+    )
     await db_session.commit()
 
     assert (await _row(db_session, ws, other_owner)).role == "member"
@@ -360,7 +366,9 @@ async def test_self_demote_allowed_when_another_enabled_owner_remains(db_session
     await _member(db_session, ws, "owner")
     await db_session.commit()
 
-    await change_member_role(db_session, workspace_id=ws, user_id=owner, role="member")
+    await change_member_role(
+        db_session, workspace_id=ws, user_id=owner, role="member", actor_user_id=owner
+    )
     await db_session.commit()
 
     assert (await _row(db_session, ws, owner)).role == "member"
@@ -372,7 +380,9 @@ async def test_self_demote_of_last_enabled_owner_refused(db_session, ws):
 
     await _expect(
         MemberError.LAST_OWNER,
-        change_member_role(db_session, workspace_id=ws, user_id=owner, role="member"),
+        change_member_role(
+            db_session, workspace_id=ws, user_id=owner, role="member", actor_user_id=owner
+        ),
     )
 
 
@@ -385,7 +395,9 @@ async def test_disabled_owner_does_not_count_for_the_demote_guard(db_session, ws
 
     await _expect(
         MemberError.LAST_OWNER,
-        change_member_role(db_session, workspace_id=ws, user_id=owner, role="member"),
+        change_member_role(
+            db_session, workspace_id=ws, user_id=owner, role="member", actor_user_id=owner
+        ),
     )
 
 
@@ -396,7 +408,9 @@ async def test_role_of_disabled_member_can_change(db_session, ws):
     await disable_member(db_session, workspace_id=ws, user_id=member, actor_user_id=owner)
     await db_session.commit()
 
-    await change_member_role(db_session, workspace_id=ws, user_id=member, role="owner")
+    await change_member_role(
+        db_session, workspace_id=ws, user_id=member, role="owner", actor_user_id=owner
+    )
     await db_session.commit()
 
     row = await _row(db_session, ws, member)
@@ -406,25 +420,29 @@ async def test_role_of_disabled_member_can_change(db_session, ws):
 
 
 async def test_change_role_rejects_unknown_role(db_session, ws):
-    await _member(db_session, ws, "owner")
+    owner = await _member(db_session, ws, "owner")
     member = await _member(db_session, ws)
     await db_session.commit()
 
     await _expect(
         MemberError.INVALID_ROLE,
-        change_member_role(db_session, workspace_id=ws, user_id=member, role="admin"),
+        change_member_role(
+            db_session, workspace_id=ws, user_id=member, role="admin", actor_user_id=owner
+        ),
     )
 
 
 async def test_change_role_target_of_another_workspace_is_not_found(db_session, ws):
-    await _member(db_session, ws, "owner")
+    owner = await _member(db_session, ws, "owner")
     other_ws = await _workspace(db_session, "other")
     stranger = await _member(db_session, other_ws)
     await db_session.commit()
 
     await _expect(
         MemberError.NOT_FOUND,
-        change_member_role(db_session, workspace_id=ws, user_id=stranger, role="owner"),
+        change_member_role(
+            db_session, workspace_id=ws, user_id=stranger, role="owner", actor_user_id=owner
+        ),
     )
 
 
@@ -435,8 +453,8 @@ async def test_concurrent_mutual_removal_keeps_one_owner(db_session, ws):
     """Two owners remove each other at the same time: one wins, the other is refused.
 
     The first transaction holds the per-workspace lock until it commits; the
-    second one blocks on it and, once released, sees the committed state and
-    refuses to remove the last enabled owner.
+    second one blocks on it and, once released, re-checks its actor under the
+    lock: B is no longer a member, so B cannot remove anyone.
     """
     owner_a = await _member(db_session, ws, "owner", "A")
     owner_b = await _member(db_session, ws, "owner", "B")
@@ -455,10 +473,37 @@ async def test_concurrent_mutual_removal_keeps_one_owner(db_session, ws):
         await first.commit()
         with pytest.raises(MemberActionError) as exc:
             await blocked
-        assert exc.value.code is MemberError.LAST_OWNER
+        assert exc.value.code is MemberError.ACTOR_NOT_OWNER
         await second.rollback()
 
     assert await count_enabled_owners(db_session, ws) == 1
+
+
+async def test_actor_disabled_concurrently_loses_authority(db_session, ws):
+    """A disables B while B demotes C: B's action waits and is then refused."""
+    owner_a = await _member(db_session, ws, "owner", "A")
+    owner_b = await _member(db_session, ws, "owner", "B")
+    owner_c = await _member(db_session, ws, "owner", "C")
+    await db_session.commit()
+
+    maker = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    async with maker() as first, maker() as second:
+        await disable_member(first, workspace_id=ws, user_id=owner_b, actor_user_id=owner_a)
+        blocked = asyncio.create_task(
+            change_member_role(
+                second, workspace_id=ws, user_id=owner_c, role="member", actor_user_id=owner_b
+            )
+        )
+        await asyncio.sleep(0.3)
+        assert not blocked.done()
+
+        await first.commit()
+        with pytest.raises(MemberActionError) as exc:
+            await blocked
+        assert exc.value.code is MemberError.ACTOR_NOT_OWNER
+        await second.rollback()
+
+    assert (await _row(db_session, ws, owner_c)).role == "owner"
 
 
 # --- queries that skip disabled memberships ----------------------------------

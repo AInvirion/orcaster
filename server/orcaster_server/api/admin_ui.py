@@ -1685,6 +1685,10 @@ async def _member_refused(
     """
     if exc.code is MemberError.NOT_FOUND:
         raise HTTPException(status_code=404, detail="member not found") from exc
+    if exc.code is MemberError.ACTOR_NOT_OWNER:
+        # The actor lost the owner role (or the membership) while this request
+        # waited for the workspace lock.
+        raise HTTPException(status_code=403, detail="owner role required") from exc
     status_code = 400 if exc.code is MemberError.INVALID_ROLE else 409
     ctx_data = await _workspaces_context(session, ctx, error=_MEMBER_ERROR_MESSAGES[exc.code])
     return templates.TemplateResponse(request, "workspaces.html", ctx_data, status_code=status_code)
@@ -1766,7 +1770,9 @@ async def admin_workspace_member_enable(
     _require_owner(ctx)
     user_id = _member_user_id(user_id)
     try:
-        change = await enable_member(session, workspace_id=ctx.workspace_id, user_id=user_id)
+        change = await enable_member(
+            session, workspace_id=ctx.workspace_id, user_id=user_id, actor_user_id=ctx.user.id
+        )
     except MemberActionError as exc:
         return await _member_refused(request, session, ctx, exc)
     if change.changed:
@@ -1795,7 +1801,11 @@ async def admin_workspace_member_role(
     user_id = _member_user_id(user_id)
     try:
         change = await change_member_role(
-            session, workspace_id=ctx.workspace_id, user_id=user_id, role=role
+            session,
+            workspace_id=ctx.workspace_id,
+            user_id=user_id,
+            role=role,
+            actor_user_id=ctx.user.id,
         )
     except MemberActionError as exc:
         return await _member_refused(request, session, ctx, exc)

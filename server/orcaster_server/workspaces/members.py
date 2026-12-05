@@ -20,7 +20,10 @@ Policy (issue #97):
 Concurrency: every mutation first locks the workspace row (`SELECT ... FOR
 UPDATE`), a per-workspace mutex. Two owners removing or demoting each other at
 the same time are serialized, and the second one sees the committed state, so
-the count of enabled owners cannot reach zero.
+the count of enabled owners cannot reach zero. The owner actions also re-check
+the actor under the lock (`ACTOR_NOT_OWNER`): the role that `require_workspace`
+resolved before the lock may be stale if another owner removed, disabled or
+demoted the actor in the meantime.
 
 No function commits; the caller does (after writing the audit row). A target
 that is not a member of `workspace_id` is `NOT_FOUND`, which the HTTP layer maps
@@ -47,6 +50,7 @@ class MemberError(enum.Enum):
     LAST_OWNER = "last_owner"
     SELF_ACTION = "self_action"
     INVALID_ROLE = "invalid_role"
+    ACTOR_NOT_OWNER = "actor_not_owner"
 
 
 class MemberActionError(Exception):
@@ -141,8 +145,18 @@ async def _delete_membership(db: AsyncSession, member: WorkspaceMember) -> Membe
     return MemberChange(previous_role=role, revoked_pats=revoked)
 
 
-async def _locked_member(db: AsyncSession, workspace_id: str, user_id: str) -> WorkspaceMember:
+async def _locked_member(
+    db: AsyncSession, workspace_id: str, user_id: str, *, actor_user_id: str | None = None
+) -> WorkspaceMember:
+    """Takes the workspace lock, re-checks the actor (owner actions) and loads the target."""
     await _lock_workspace(db, workspace_id)
+    if actor_user_id is not None:
+        try:
+            actor = await _load_member(db, workspace_id, actor_user_id)
+        except MemberActionError:
+            raise MemberActionError(MemberError.ACTOR_NOT_OWNER) from None
+        if actor.role != "owner" or actor.disabled_at is not None:
+            raise MemberActionError(MemberError.ACTOR_NOT_OWNER)
     return await _load_member(db, workspace_id, user_id)
 
 
@@ -152,7 +166,7 @@ async def remove_member(
     """An owner removes another member (or owner) of the workspace."""
     if user_id == actor_user_id:
         raise MemberActionError(MemberError.SELF_ACTION)
-    member = await _locked_member(db, workspace_id, user_id)
+    member = await _locked_member(db, workspace_id, user_id, actor_user_id=actor_user_id)
     await _guard_last_owner(db, member)
     return await _delete_membership(db, member)
 
@@ -170,7 +184,7 @@ async def disable_member(
     """Disables a membership in this workspace only. Idempotent (`changed=False`)."""
     if user_id == actor_user_id:
         raise MemberActionError(MemberError.SELF_ACTION)
-    member = await _locked_member(db, workspace_id, user_id)
+    member = await _locked_member(db, workspace_id, user_id, actor_user_id=actor_user_id)
     if member.disabled_at is not None:
         return MemberChange(previous_role=member.role, changed=False)
     await _guard_last_owner(db, member)
@@ -186,9 +200,11 @@ async def disable_member(
     return MemberChange(previous_role=member.role, revoked_pats=revoked)
 
 
-async def enable_member(db: AsyncSession, *, workspace_id: str, user_id: str) -> MemberChange:
+async def enable_member(
+    db: AsyncSession, *, workspace_id: str, user_id: str, actor_user_id: str
+) -> MemberChange:
     """Re-enables a membership. Revoked PATs stay revoked. Idempotent."""
-    member = await _locked_member(db, workspace_id, user_id)
+    member = await _locked_member(db, workspace_id, user_id, actor_user_id=actor_user_id)
     if member.disabled_at is None:
         return MemberChange(previous_role=member.role, changed=False)
     await db.execute(
@@ -208,6 +224,7 @@ async def change_member_role(
     workspace_id: str,
     user_id: str,
     role: str,
+    actor_user_id: str,
 ) -> MemberChange:
     """Changes the role between `owner` and `member`. Idempotent (`changed=False`).
 
@@ -215,7 +232,7 @@ async def change_member_role(
     """
     if role not in ROLES:
         raise MemberActionError(MemberError.INVALID_ROLE)
-    member = await _locked_member(db, workspace_id, user_id)
+    member = await _locked_member(db, workspace_id, user_id, actor_user_id=actor_user_id)
     if member.role == role:
         return MemberChange(previous_role=role, changed=False)
     if role == "member":
