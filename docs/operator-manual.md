@@ -152,6 +152,8 @@ workspace the user belongs to; a `disable_user` row also records how many
 enrollment tokens and invitations of that workspace were revoked. A user
 without workspaces is only logged.
 
+Invitations minted from the server host (`bootstrap`, `dev_invite`) have no issuer and stay valid, because the host is trusted; only invitations issued by a workspace owner are refused once that owner is no longer an enabled owner.
+
 ---
 
 ## 3. Enqueue tasks
