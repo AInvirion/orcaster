@@ -8,7 +8,8 @@ only once, when issued.
 `resolve_pat` resolves the role **dynamically** against `workspace_members`: the
 PAT does not freeze the role, so a membership change is reflected immediately.
 The invalidation logic (revoked/expired/disabled user) and the non-membership
-case are modelled with `PatState`; the caller (`require_pat_workspace`)
+case (including a membership disabled in the PAT's workspace) are modelled
+with `PatState`; the caller (`require_pat_workspace`)
 translates them to 401/403.
 
 list/revoke/delete mirror the role-asymmetric policy of the enrollment tokens:
@@ -189,12 +190,14 @@ async def resolve_pat(db: AsyncSession, token: str) -> PatResolution:
         _disabled_warning.hit(str(pat.id), pat.user_id, pat.id)
         return PatResolution(PatState.INVALID)
 
-    # Dynamic role against workspace_members: it is not frozen in the token.
+    # Dynamic role against workspace_members: it is not frozen in the token. A
+    # membership disabled in this workspace (migration 0062) is a non-membership.
     role = (
         await db.execute(
             select(WorkspaceMember.role).where(
                 WorkspaceMember.workspace_id == pat.workspace_id,
                 WorkspaceMember.user_id == pat.user_id,
+                WorkspaceMember.disabled_at.is_(None),
             )
         )
     ).scalar_one_or_none()

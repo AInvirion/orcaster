@@ -1373,10 +1373,7 @@ async def _workspaces_context(
     return {
         **header,
         "is_owner": ctx.role == "owner",
-        "members": [
-            {"display_name": name, "role": role, "created_at": created_at}
-            for (name, role, created_at) in members
-        ],
+        "members": members,
         "tokens": tokens,
         "invite_url": invite_url,
         "enrollment_token": enrollment_token,

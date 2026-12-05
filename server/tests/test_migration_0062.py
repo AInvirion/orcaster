@@ -78,8 +78,8 @@ async def test_migration_0062_up_and_down(migrated_db_url: str) -> None:
     url = migrated_db_url
 
     assert await _column_nullable(url) == "YES"
-    assert _NEW_ACTIONS <= await _check_values(url, "admin_actions_action_check")
-    assert _NEW_TARGET_KINDS <= await _check_values(url, "admin_actions_target_kind_check")
+    assert await _check_values(url, "admin_actions_action_check") >= _NEW_ACTIONS
+    assert await _check_values(url, "admin_actions_target_kind_check") >= _NEW_TARGET_KINDS
 
     down = _alembic(["downgrade", _PREV], url)
     assert down.returncode == 0, down.stderr
