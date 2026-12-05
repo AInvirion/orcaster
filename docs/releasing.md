@@ -86,11 +86,32 @@ the end it prints the release title, the asset list and the path of the notes.
       worker and CLI";
    8. write a GitHub artifact attestation for every asset (skipped while the
       repository is private).
-   9. check that the published release body equals the notes of step 4
-      (`check-release-body.sh`); the job fails otherwise. GoReleaser publishes
-      an empty body, and still succeeds, when `changelog.disable: true` is set
-      in `orcaster/.goreleaser.yaml`, so that setting must not be added (a bats
-      test guards it). Trailing newlines are ignored in the comparison.
+   9. check that the release is published (not a draft) and that its body
+      equals the notes of step 4 (`check-release-body.sh`); the job fails
+      otherwise. GoReleaser publishes an empty body, and still succeeds, when
+      the changelog is disabled (`changelog.disable: true`, in any spelling) in
+      `orcaster/.goreleaser.yaml`. So the file must have no top-level
+      `changelog` section (`check-goreleaser-config.sh`, run by a bats test).
+      Trailing newlines are ignored in the comparison.
+
+## If the release body check fails
+
+The release is already published and users can download it. Only the body is
+wrong. Running the workflow again does not fix it: GoReleaser keeps a body that
+is not empty.
+
+Fix the body by hand. Use the real version for `vX.Y.Z`:
+
+```sh
+ops/release/release-body.sh vX.Y.Z CHANGELOG.md > notes.md
+gh release edit vX.Y.Z -R AInvirion/orcaster --notes-file notes.md
+ops/release/check-release-body.sh vX.Y.Z notes.md AInvirion/orcaster
+```
+
+If the check says the release is a draft, publish or delete the draft.
+
+`release-body.sh` also fails when the notes pass 125000 bytes (GitHub shortens
+longer bodies). Shorten the `CHANGELOG.md` section first.
 
 ## What the workflow checks
 
