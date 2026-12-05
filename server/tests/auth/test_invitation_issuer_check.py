@@ -179,3 +179,69 @@ async def test_global_disable_of_the_issuer_revokes_the_invitation_for_registrat
     assert res.status_code == 410
     assert res.json() == {"ok": False, "reason": "revoked"}
     assert await _accepted_at(token) is None
+
+
+# --- Public accept page (GET /auth/accept/{token}) ---------------------------
+# Same issuer rule as join and register: the page must not name the workspace
+# or the role of an invitation that can no longer be consumed.
+
+
+async def _named_workspace_with_issuer() -> tuple[str, str]:
+    ws, issuer = await _workspace_with_issuer()
+    await _exec("UPDATE workspaces SET name = 'Zebra Holdings' WHERE id = :w", w=ws)
+    return ws, issuer
+
+
+async def _owner_invite(ws: str, issuer: str | None) -> str:
+    async with _sm()() as s:
+        token = await create_invitation(
+            s,
+            CFG,
+            payload={"workspace_id": ws, "role": "owner"},
+            label="x",
+            created_by_user_id=issuer,
+        )
+        await s.commit()
+        return token
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss", sorted(_ISSUER_LOSES))
+async def test_accept_page_is_generic_410_when_the_issuer_is_no_longer_an_enabled_owner(
+    app_client, loss
+):
+    ws, issuer = await _named_workspace_with_issuer()
+    token = await _owner_invite(ws, issuer)
+    await _exec(_ISSUER_LOSES[loss], w=ws, u=issuer)
+
+    res = await app_client.get(f"/auth/accept/{token}")
+
+    assert res.status_code == 410
+    assert "This invite is no longer valid" in res.text
+    assert "Zebra Holdings" not in res.text
+    assert "owner" not in res.text
+
+
+@pytest.mark.asyncio
+async def test_accept_page_of_an_enabled_owner_invitation_still_names_the_workspace(app_client):
+    ws, issuer = await _named_workspace_with_issuer()
+    token = await _owner_invite(ws, issuer)
+
+    res = await app_client.get(f"/auth/accept/{token}")
+
+    assert res.status_code == 200
+    assert "Zebra Holdings" in res.text
+
+
+@pytest.mark.asyncio
+async def test_host_issued_invitation_without_issuer_stays_valid_on_every_path(app_client):
+    """Pins decision 1: `created_by_user_id` NULL means host-issued and trusted."""
+    ws, _ = await _named_workspace_with_issuer()
+    token = await _owner_invite(ws, None)
+
+    page = await app_client.get(f"/auth/accept/{token}")
+    begin = await app_client.post(f"/auth/accept/{token}/register/begin")
+
+    assert page.status_code == 200
+    assert "Zebra Holdings" in page.text
+    assert begin.status_code == 200

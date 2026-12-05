@@ -118,6 +118,13 @@ def build_router(
             db, inv
         )
 
+    async def _issuer_invalid(db: AsyncSession, inv: Invitation) -> bool:
+        """True if the host says the issuer no longer vouches for the invitation."""
+        return (
+            config.is_invitation_issuer_invalid is not None
+            and await config.is_invitation_issuer_invalid(db, inv)
+        )
+
     def _set_session_cookie(resp: Response, token: str) -> None:
         resp.set_cookie(
             config.cookie_name,
@@ -206,7 +213,14 @@ def build_router(
         user: Annotated[User | None, Depends(require_session_optional)],
     ):
         inv = await inv_service.peek_invitation(db, token)
-        if inv is None or inv.revoked_at is not None or inv.accepted_at is not None:
+        # An issuer that is no longer an enabled owner gets the same generic page
+        # as a revoked invitation: it names no workspace and no role.
+        if (
+            inv is None
+            or inv.revoked_at is not None
+            or inv.accepted_at is not None
+            or await _issuer_invalid(db, inv)
+        ):
             return _TEMPLATES.TemplateResponse(
                 request,
                 "accept_invite.html",

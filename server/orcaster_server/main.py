@@ -54,6 +54,7 @@ from orcaster_server.task_secrets import keyring as task_secrets_keyring
 from orcaster_server.workspaces import models as _workspaces_models  # noqa: F401
 from orcaster_server.workspaces.seam import (
     describe_invitation,
+    is_invitation_issuer_invalid,
     is_invitation_refused,
     on_invitation_accepted,
 )
@@ -336,6 +337,7 @@ _auth = make_auth(
         on_invitation_accepted=on_invitation_accepted,
         describe_invitation=describe_invitation,
         is_invitation_refused=is_invitation_refused,
+        is_invitation_issuer_invalid=is_invitation_issuer_invalid,
     ),
 )
 
