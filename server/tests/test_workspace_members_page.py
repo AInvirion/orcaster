@@ -464,3 +464,66 @@ async def test_reinvite_of_disabled_member_keeps_it_disabled_and_not_active(
     assert row.disabled_at is not None
     assert row.role == "member"
     assert active == other_ws
+
+
+# --- credential sweep in the audit payload ----------------------------------
+
+
+async def _mint_token_and_invite(user_id: str) -> None:
+    from orcaster_server.auth.config import AuthConfig
+    from orcaster_server.auth.service.invitation import create_invitation
+    from orcaster_server.workspaces.enrollment import mint_enrollment_token
+
+    async with _sm()() as s:
+        await mint_enrollment_token(s, workspace_id=WS, created_by_user_id=user_id)
+        await create_invitation(
+            s,
+            AuthConfig(rp_id="test", rp_name="Test", origin="http://test"),
+            payload={"workspace_id": WS, "role": "member"},
+            label="x",
+            created_by_user_id=user_id,
+        )
+        await s.commit()
+
+
+async def test_remove_and_disable_audit_the_revoked_credentials(
+    authed_admin_client: AsyncClient,
+) -> None:
+    for action in ("disable", "remove"):
+        client, member_id = await _client_for(name=f"Bob-{action}")
+        await client.aclose()
+        await _mint_token_and_invite(member_id)
+
+        resp = await authed_admin_client.post(f"/admin/workspaces/members/{member_id}/{action}")
+        assert resp.status_code == 303
+
+        rows = await _audit(f"{action}_member")
+        assert rows[-1]["payload"] == {
+            "role": "member",
+            "revoked_pats": 0,
+            "revoked_enrollment_tokens": 1,
+            "revoked_invitations": 1,
+        }
+
+
+async def test_demote_audits_the_revoked_invitations(authed_admin_client: AsyncClient) -> None:
+    client, member_id = await _client_for(name="Bob")
+    await client.aclose()
+    async with _sm()() as s:
+        await s.execute(
+            text(
+                "UPDATE workspace_members SET role = 'owner' "
+                "WHERE workspace_id = :w AND user_id = :u"
+            ),
+            {"w": WS, "u": member_id},
+        )
+        await s.commit()
+    await _mint_token_and_invite(member_id)
+
+    resp = await authed_admin_client.post(
+        f"/admin/workspaces/members/{member_id}/role", data={"role": "member"}
+    )
+
+    assert resp.status_code == 303
+    rows = await _audit("change_member_role")
+    assert rows[0]["payload"] == {"from": "owner", "to": "member", "revoked_invitations": 1}

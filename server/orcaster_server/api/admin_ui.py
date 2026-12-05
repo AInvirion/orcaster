@@ -1731,7 +1731,7 @@ async def admin_workspace_member_remove(
         ctx,
         action="remove_member",
         user_id=user_id,
-        payload={"role": change.previous_role, "revoked_pats": change.revoked_pats},
+        payload={"role": change.previous_role, **change.audit_counts()},
     )
     await session.commit()
     return RedirectResponse(url="/admin/workspaces", status_code=303)
@@ -1756,7 +1756,7 @@ async def admin_workspace_member_disable(
             ctx,
             action="disable_member",
             user_id=user_id,
-            payload={"role": change.previous_role, "revoked_pats": change.revoked_pats},
+            payload={"role": change.previous_role, **change.audit_counts()},
         )
         await session.commit()
     return RedirectResponse(url="/admin/workspaces", status_code=303)
@@ -1815,7 +1815,10 @@ async def admin_workspace_member_role(
             ctx,
             action="change_member_role",
             user_id=user_id,
-            payload={"from": change.previous_role, "to": role},
+            payload=(
+                {"from": change.previous_role, "to": role}
+                | ({"revoked_invitations": change.revoked_invitations} if role == "member" else {})
+            ),
         )
         await session.commit()
     return RedirectResponse(url="/admin/workspaces", status_code=303)
@@ -1836,7 +1839,7 @@ async def admin_workspace_leave(
         ctx,
         action="leave_workspace",
         user_id=ctx.user.id,
-        payload={"role": change.previous_role, "revoked_pats": change.revoked_pats},
+        payload={"role": change.previous_role, **change.audit_counts()},
     )
     await session.commit()
     # `/admin/` resolves the next enabled membership, or 403 without any.

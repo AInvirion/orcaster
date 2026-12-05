@@ -9,13 +9,15 @@ Policy (issue #97):
   and the history stay, and the member is a non-member of that workspace for
   sessions, PATs and the switcher. It never touches `users.disabled_at`, the
   instance-wide lock that only the host CLI sets.
-- Remove, leave and disable revoke the user's live PATs of that workspace, so
-  they do not come back with a re-invite or a re-enable (revoked is terminal).
-  Remove and leave also drop `user_active_workspace` if it points to the
-  workspace.
+- Remove, leave and disable revoke, in the same transaction, the user's live
+  credentials of that workspace: PATs, worker enrollment tokens they minted
+  (unexpired, uses left) and pending invitations they issued. They do not come
+  back with a re-invite or a re-enable (revoked is terminal). Remove and leave
+  also drop `user_active_workspace` if it points to the workspace.
 - Role changes between `owner` and `member`; demoting the last enabled owner is
-  refused (self-demote included). A disabled member's role can change; a
-  disabled owner never counts as an enabled owner.
+  refused (self-demote included). A demote also revokes the pending invitations
+  the demoted owner issued for the workspace. A disabled member's role can
+  change; a disabled owner never counts as an enabled owner.
 
 Concurrency: every mutation first locks the workspace row (`SELECT ... FOR
 UPDATE`), a per-workspace mutex. Two owners removing or demoting each other at
@@ -39,8 +41,14 @@ from datetime import UTC, datetime
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orcaster_server.auth.models import Invitation
 from orcaster_server.pats.models import PersonalAccessToken
-from orcaster_server.workspaces.models import UserActiveWorkspace, Workspace, WorkspaceMember
+from orcaster_server.workspaces.models import (
+    UserActiveWorkspace,
+    WorkerEnrollmentToken,
+    Workspace,
+    WorkspaceMember,
+)
 
 ROLES = ("owner", "member")
 
@@ -68,6 +76,16 @@ class MemberChange:
     previous_role: str
     changed: bool = True
     revoked_pats: int = 0
+    revoked_enrollment_tokens: int = 0
+    revoked_invitations: int = 0
+
+    def audit_counts(self) -> dict[str, int]:
+        """Revocation counts for the audit payload."""
+        return {
+            "revoked_pats": self.revoked_pats,
+            "revoked_enrollment_tokens": self.revoked_enrollment_tokens,
+            "revoked_invitations": self.revoked_invitations,
+        }
 
 
 async def count_enabled_owners(db: AsyncSession, workspace_id: str) -> int:
@@ -127,6 +145,67 @@ async def _revoke_pats(db: AsyncSession, workspace_id: str, user_id: str) -> int
     return len(res.all())
 
 
+async def revoke_enrollment_tokens(
+    db: AsyncSession, *, user_id: str, workspace_id: str | None = None
+) -> list[str]:
+    """Revokes the live enrollment tokens minted by the user.
+
+    Live: not revoked, not expired and with uses left (a partly used multi-use
+    token included). Scoped to `workspace_id`, or every workspace when None
+    (host CLI global disable). Returns the workspace id of each revoked token.
+    """
+    conditions = [
+        WorkerEnrollmentToken.created_by_user_id == user_id,
+        WorkerEnrollmentToken.revoked_at.is_(None),
+        WorkerEnrollmentToken.expires_at > func.now(),
+        WorkerEnrollmentToken.use_count < WorkerEnrollmentToken.max_uses,
+    ]
+    if workspace_id is not None:
+        conditions.append(WorkerEnrollmentToken.workspace_id == workspace_id)
+    res = await db.execute(
+        update(WorkerEnrollmentToken)
+        .where(*conditions)
+        .values(revoked_at=datetime.now(UTC))
+        .returning(WorkerEnrollmentToken.workspace_id)
+    )
+    return [str(w) for w in res.scalars()]
+
+
+async def revoke_invitations(
+    db: AsyncSession, *, user_id: str, workspace_id: str | None = None
+) -> list[str]:
+    """Revokes the pending invitations issued by the user.
+
+    Pending: not accepted, not revoked and not expired. The target workspace
+    lives in the payload (`payload.workspace_id`). Scoped to `workspace_id`, or
+    every workspace when None. Returns the payload workspace id of each revoked
+    invitation.
+    """
+    target = Invitation.payload["workspace_id"].astext
+    conditions = [
+        Invitation.created_by_user_id == user_id,
+        Invitation.accepted_at.is_(None),
+        Invitation.revoked_at.is_(None),
+        Invitation.expires_at > func.now(),
+    ]
+    if workspace_id is not None:
+        conditions.append(target == workspace_id)
+    res = await db.execute(
+        update(Invitation).where(*conditions).values(revoked_at=datetime.now(UTC)).returning(target)
+    )
+    return [str(w) for w in res.scalars()]
+
+
+async def _revoke_workspace_credentials(
+    db: AsyncSession, workspace_id: str, user_id: str
+) -> tuple[int, int, int]:
+    """PATs, enrollment tokens and invitations of the user in the workspace."""
+    pats = await _revoke_pats(db, workspace_id, user_id)
+    tokens = await revoke_enrollment_tokens(db, user_id=user_id, workspace_id=workspace_id)
+    invitations = await revoke_invitations(db, user_id=user_id, workspace_id=workspace_id)
+    return pats, len(tokens), len(invitations)
+
+
 async def _delete_membership(db: AsyncSession, member: WorkspaceMember) -> MemberChange:
     workspace_id, user_id, role = member.workspace_id, member.user_id, member.role
     await db.execute(
@@ -135,14 +214,19 @@ async def _delete_membership(db: AsyncSession, member: WorkspaceMember) -> Membe
             WorkspaceMember.user_id == user_id,
         )
     )
-    revoked = await _revoke_pats(db, workspace_id, user_id)
+    pats, tokens, invitations = await _revoke_workspace_credentials(db, workspace_id, user_id)
     await db.execute(
         delete(UserActiveWorkspace).where(
             UserActiveWorkspace.user_id == user_id,
             UserActiveWorkspace.workspace_id == workspace_id,
         )
     )
-    return MemberChange(previous_role=role, revoked_pats=revoked)
+    return MemberChange(
+        previous_role=role,
+        revoked_pats=pats,
+        revoked_enrollment_tokens=tokens,
+        revoked_invitations=invitations,
+    )
 
 
 async def _locked_member(
@@ -196,8 +280,13 @@ async def disable_member(
         )
         .values(disabled_at=datetime.now(UTC))
     )
-    revoked = await _revoke_pats(db, workspace_id, user_id)
-    return MemberChange(previous_role=member.role, revoked_pats=revoked)
+    pats, tokens, invitations = await _revoke_workspace_credentials(db, workspace_id, user_id)
+    return MemberChange(
+        previous_role=member.role,
+        revoked_pats=pats,
+        revoked_enrollment_tokens=tokens,
+        revoked_invitations=invitations,
+    )
 
 
 async def enable_member(
@@ -228,7 +317,8 @@ async def change_member_role(
 ) -> MemberChange:
     """Changes the role between `owner` and `member`. Idempotent (`changed=False`).
 
-    Self-demote follows the same last-owner guard as any other demote.
+    Self-demote follows the same last-owner guard as any other demote. A demote
+    revokes the pending invitations the user issued for the workspace.
     """
     if role not in ROLES:
         raise MemberActionError(MemberError.INVALID_ROLE)
@@ -246,4 +336,10 @@ async def change_member_role(
         )
         .values(role=role)
     )
-    return MemberChange(previous_role=previous)
+    revoked_invitations = 0
+    if role == "member":
+        # A member cannot invite: the invitations issued as owner go too.
+        revoked_invitations = len(
+            await revoke_invitations(db, user_id=user_id, workspace_id=workspace_id)
+        )
+    return MemberChange(previous_role=previous, revoked_invitations=revoked_invitations)

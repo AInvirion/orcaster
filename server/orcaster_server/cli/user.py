@@ -6,8 +6,11 @@ Usage:
 
 `disable` sets `users.disabled_at`. The existing checks then block the user in
 every workspace: `resolve_session` (cookie sessions), the passkey login and
-`resolve_pat` (every PAT). `enable` clears it and those credentials work again;
-nothing is revoked, so the lock is reversible. There is no UI for this on
+`resolve_pat` (every PAT). `disable` also revokes, in every workspace, the
+user's live worker enrollment tokens and the pending invitations they issued
+(issue #97), so neither can admit a worker or a person after the lock. `enable`
+clears the lock: sessions, passkeys and PATs work again, while the revoked
+enrollment tokens and invitations stay revoked (revoked is terminal). There is no UI for this on
 purpose: a workspace owner controls only `workspace_members.disabled_at` of
 their own workspace, never the account.
 
@@ -16,10 +19,12 @@ two accounts with the same email are refused as ambiguous, use the id).
 
 Audit: one `admin_actions` row (`disable_user` / `enable_user`, target kind
 `user`, actor `host-cli`) in each workspace where the user is a member, so
-every owner sees it in /admin/actions. Without memberships there is no
-workspace to scope the row to (`admin_actions.workspace_id` is NOT NULL), so
-only a structured log line is written. A call that changes nothing (already
-disabled or enabled) is not audited.
+every owner sees it in /admin/actions. A `disable_user` row carries in its
+payload how many enrollment tokens and invitations of that workspace it
+revoked. Without memberships there is no workspace to scope the row to
+(`admin_actions.workspace_id` is NOT NULL), so only a structured log line is
+written. A call that changes nothing (already disabled or enabled) is not
+audited.
 
 The server reads `users.disabled_at` on every request: the change takes effect
 without a restart.
@@ -31,6 +36,7 @@ import argparse
 import asyncio
 import logging
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 
 from sqlalchemy import func, select, update
@@ -39,6 +45,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from orcaster_server.audit import record_admin_action
 from orcaster_server.auth.models import User
 from orcaster_server.config import settings
+from orcaster_server.workspaces.members import revoke_enrollment_tokens, revoke_invitations
 from orcaster_server.workspaces.models import WorkspaceMember
 
 logger = logging.getLogger(__name__)
@@ -56,6 +63,8 @@ class UserLockResult:
     display_name: str
     changed: bool
     workspace_ids: list[str] = field(default_factory=list)
+    revoked_enrollment_tokens: int = 0
+    revoked_invitations: int = 0
 
 
 def _canonical_uuid(ref: str) -> str | None:
@@ -94,6 +103,11 @@ async def set_user_lock(db: AsyncSession, ref: str, *, disabled: bool) -> UserLo
         update(User).where(User.id == user.id).values(disabled_at=func.now() if disabled else None)
     )
     action = "disable_user" if disabled else "enable_user"
+    tokens: Counter[str] = Counter()
+    invitations: Counter[str] = Counter()
+    if disabled:
+        tokens.update(await revoke_enrollment_tokens(db, user_id=user.id))
+        invitations.update(await revoke_invitations(db, user_id=user.id))
     workspace_ids = [
         str(w)
         for w in (
@@ -112,6 +126,14 @@ async def set_user_lock(db: AsyncSession, ref: str, *, disabled: bool) -> UserLo
             target_kind="user",
             target_id=user.id,
             actor=CLI_ACTOR,
+            payload=(
+                {
+                    "revoked_enrollment_tokens": tokens[workspace_id],
+                    "revoked_invitations": invitations[workspace_id],
+                }
+                if disabled
+                else None
+            ),
         )
     if not workspace_ids:
         logger.info(
@@ -125,6 +147,8 @@ async def set_user_lock(db: AsyncSession, ref: str, *, disabled: bool) -> UserLo
         display_name=user.display_name,
         changed=True,
         workspace_ids=workspace_ids,
+        revoked_enrollment_tokens=sum(tokens.values()),
+        revoked_invitations=sum(invitations.values()),
     )
 
 
@@ -164,6 +188,11 @@ async def amain(argv: list[str] | None = None) -> None:
         print(f"{result.display_name} ({result.user_id}) is already {state}; nothing changed")
         return
     print(f"{result.display_name} ({result.user_id}) {state}")
+    if args.command == "disable":
+        print(
+            f"revoked {result.revoked_enrollment_tokens} enrollment token(s) and "
+            f"{result.revoked_invitations} invitation(s)"
+        )
     if result.workspace_ids:
         print(f"audited in {len(result.workspace_ids)} workspace(s)")
 
