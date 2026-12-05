@@ -9,6 +9,8 @@ It assumes the server and its workers are already running.
 - Installing or running the server and the workers, and the full reference of
   the dashboard and workspace administration, are in the
   [User manual](user-manual.md).
+- To run a server from a GitHub release wheel, see
+  [Install the server wheel](releasing.md#install-the-server-wheel).
 - The complete flag reference of the CLI is in the
   [CLI guide](../orcaster/README.md).
 

@@ -4,7 +4,7 @@
 #
 # Steps (the same as .github/workflows/release.yml, minus the tag check, the
 # publish and the attestation):
-#   1. ops/release/build-components.sh: server and worker bundles, worker wheel;
+#   1. ops/release/build-components.sh: server and worker bundles and wheels;
 #   2. ops/release/release-body.sh: the release notes;
 #   3. goreleaser release --snapshot: CLI archives, SBOMs, checksums file;
 #   4. ops/release/check-archives.sh: names, contents and checksums.

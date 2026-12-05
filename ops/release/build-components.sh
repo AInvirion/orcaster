@@ -11,9 +11,8 @@
 #                                            package that
 #                                            ops/release/install-release.sh
 #                                            installs on a worker host;
+#   orcaster_server-X.Y.Z-py3-none-any.whl   server wheel, built from that tree
 #   orcaster_worker-X.Y.Z-py3-none-any.whl   worker wheel, built from that tree
-#                                            (pip name, PEP 427: it cannot
-#                                            carry the orcaster-worker- prefix).
 # Both bundles come from one ops/release/make-release.sh run, so they hold the
 # same bytes; each has its own name so a download says which component it is.
 #
@@ -38,7 +37,7 @@ usage() { echo "usage: build-components.sh vX.Y.Z OUT_DIR [--ref REF]" >&2; exit
 while [ $# -gt 0 ]; do
     case "$1" in
         --ref) REF="${2:?--ref needs a value}"; shift ;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
         -*) echo "ERROR: unknown argument: $1 (see --help)" >&2; exit 1 ;;
         *)
             if [ -z "$TAG" ]; then TAG="$1"
@@ -73,7 +72,7 @@ for pyproject in server/pyproject.toml client/pyproject.toml; do
 done
 [ "$status" -eq 0 ] || exit 1
 
-command -v uv >/dev/null 2>&1 || { echo "ERROR: uv is missing from PATH (it builds the worker wheel)." >&2; exit 1; }
+command -v uv >/dev/null 2>&1 || { echo "ERROR: uv is missing from PATH (it builds the wheels)." >&2; exit 1; }
 
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
@@ -90,16 +89,21 @@ bundle="$("$REPO_ROOT/ops/release/make-release.sh" --ref "$REF" --out "$WORK/bun
 cp "$bundle" "$OUT/orcaster-server-$VERSION.tar.gz"
 cp "$bundle" "$OUT/orcaster-worker-$VERSION.tar.gz"
 
-# Wheel: built from the bundle's own tree, never from the working tree.
+# Wheels: built from the bundle's own tree, never from the working tree.
 mkdir "$WORK/tree"
 tar -xzf "$bundle" -C "$WORK/tree"
-uv build --quiet --wheel --out-dir "$WORK/wheel" "$WORK/tree/orcaster/client" >&2
-wheel="orcaster_worker-$VERSION-py3-none-any.whl"
-[ -f "$WORK/wheel/$wheel" ] || {
-    echo "ERROR: uv build did not write $wheel; it wrote: $(ls "$WORK/wheel")" >&2
-    exit 1
+
+build_wheel() {
+    local project="$1" wheel="orcaster_$2-$VERSION-py3-none-any.whl"
+    uv build --quiet --wheel --out-dir "$WORK/wheel" "$WORK/tree/orcaster/$project" >&2
+    if [ ! -f "$WORK/wheel/$wheel" ]; then
+        echo "ERROR: uv build did not write $wheel; wheels built so far: $(ls "$WORK/wheel")" >&2
+        exit 1
+    fi
+    cp "$WORK/wheel/$wheel" "$OUT/$wheel"
 }
-cp "$WORK/wheel/$wheel" "$OUT/$wheel"
+build_wheel server server
+build_wheel client worker
 
 echo "OK  components of $TAG in $OUT:" >&2
 ls -1 "$OUT" >&2

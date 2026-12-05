@@ -233,6 +233,11 @@ can skip it.
 <a id="starting-the-orchestrator-server"></a>
 ## Starting the Orchestrator Server
 
+For a manual installation, download the server wheel from the GitHub release
+and follow [Install the server wheel](releasing.md#install-the-server-wheel).
+The Debian 13 installer uses the server tarball. The quick start below uses
+a source checkout.
+
 ### Prerequisites
 
 | Component | Minimum version | Notes |
