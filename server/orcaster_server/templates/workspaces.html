@@ -114,20 +114,25 @@ ORCH_WORKER_NAME=</code></pre>
   <li>
     <a href="/admin/workers/{{ w.worker_id }}">{{ label }}</a>
     <span class="badge badge-{{ w.status }}">{{ w.status }}</span>
-    <button type="button" class="btn-row-action danger"
-            data-confirm
-            data-confirm-action="delete"
-            data-confirm-tone="danger"
-            data-confirm-title="Retire worker {{ label }}?"
-            {% if w.status == "offline" %}
-            data-confirm-message="The worker is removed from this workspace and its key stops working. Re-enroll the host with a new token if you keep it. This cannot be undone."
-            data-confirm-url="/admin/workers/{{ w.worker_id }}"
-            {% else %}
-            data-confirm-message="The worker is {{ w.status }}: retiring it cancels its active executions, removes it from this workspace and its key stops working. This cannot be undone."
-            data-confirm-url="/admin/workers/{{ w.worker_id }}?force=true"
-            {% endif %}
-            data-confirm-ok-label="Retire worker"
-            data-confirm-after="reload">Retire</button>
+    {# Baseline: a plain form POST (works without JS); the JS confirm takes over. #}
+    <form method="post" action="/admin/workers/{{ w.worker_id }}/retire" class="ws-inline-form">
+      <input type="hidden" name="next" value="/admin/workspaces">
+      {% if w.status != "offline" %}<input type="hidden" name="force" value="true">{% endif %}
+      <button type="submit" class="btn-row-action danger"
+              data-confirm
+              data-confirm-action="delete"
+              data-confirm-tone="danger"
+              data-confirm-title="Retire worker {{ label }}?"
+              {% if w.status == "offline" %}
+              data-confirm-message="The worker is removed from this workspace and its key stops working. Re-enroll the host with a new token if you keep it. This cannot be undone."
+              data-confirm-url="/admin/workers/{{ w.worker_id }}"
+              {% else %}
+              data-confirm-message="The worker is {{ w.status }}: retiring it cancels its active executions, removes it from this workspace and its key stops working. This cannot be undone."
+              data-confirm-url="/admin/workers/{{ w.worker_id }}?force=true"
+              {% endif %}
+              data-confirm-ok-label="Retire worker"
+              data-confirm-after="reload">Retire</button>
+    </form>
   </li>
   {% endfor %}
 </ul>
