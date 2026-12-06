@@ -24,7 +24,8 @@ import asyncio
 import json
 import math
 import zipfile
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
@@ -36,6 +37,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response, Streamin
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
 from orcaster_server import package_version, signing, storage
 from orcaster_server.api.admin_tasks import (
@@ -70,6 +72,7 @@ from orcaster_server.status.tokens import (
     revoke_share_token,
     rotate_share_token,
 )
+from orcaster_server.stream_access import StreamAccessCheck, session_stream_access
 from orcaster_server.task_outcomes import OUTCOME_NAME_RE, legacy_status_aliases
 from orcaster_server.task_secrets import blocked as task_secrets_blocked
 from orcaster_server.task_secrets import keyring as task_secrets_keyring
@@ -4259,6 +4262,7 @@ async def admin_execution_output_by_uuid(
 # auth: gated by require_workspace (session + membership); role-based authz (owner/member) TODO
 @router.get("/executions/{execution_id}/output/download")
 async def admin_execution_output_download(
+    request: Request,
     execution_id: str,
     session: SessionDep,
     ctx: WorkspaceDep,
@@ -4278,9 +4282,10 @@ async def admin_execution_output_download(
     execution_id = await resolve_execution_in_workspace(
         session, workspace_id=ctx.workspace_id, execution_id=execution_id
     )
+    check_access = session_stream_access(request, ctx)
     # Release the request connection now: the generator uses its own short sessions.
     await session.rollback()
-    return stream_output_gzip(execution_id, format)
+    return stream_output_gzip(execution_id, format, check_access=check_access)
 
 
 # --- Artifact download ---------------------------------------
@@ -4358,9 +4363,19 @@ def _collected_detail(collected_at: datetime) -> str:
     )
 
 
+async def _read_artifact_chunk(
+    chunks: Iterator[bytes], check_access: StreamAccessCheck
+) -> bytes | None:
+    """Read the next chunk. None means access ended; empty bytes mean EOF."""
+    if not await check_access():
+        return None
+    return await run_in_threadpool(next, chunks, b"")
+
+
 # auth: gated by require_workspace (session + membership)
 @router.get("/executions/{execution_id}/artifacts/{artifact_id}/download")
 async def admin_execution_artifact_download(
+    request: Request,
     execution_id: str,
     artifact_id: int,
     session: SessionDep,
@@ -4410,8 +4425,16 @@ async def admin_execution_artifact_download(
     disposition = (
         f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(raw_name, safe='')}"
     )
+    check_access = session_stream_access(request, ctx)
+    await session.rollback()
+
+    async def _generate() -> AsyncIterator[bytes]:
+        with closing(iter_artifact_bytes(abs_path)) as chunks:
+            while chunk := await _read_artifact_chunk(chunks, check_access):
+                yield chunk
+
     return StreamingResponse(
-        iter_artifact_bytes(abs_path),
+        _generate(),
         media_type=row["content_type"] or "application/octet-stream",
         headers={
             "Content-Disposition": disposition,
@@ -4443,15 +4466,16 @@ class _StreamingZipSink:
     def flush(self) -> None:  # ZipFile.close() calls it
         pass
 
-    def drain(self) -> Iterator[bytes]:
-        if self._buf:
-            yield bytes(self._buf)
-            self._buf.clear()
+    def drain(self) -> bytes:
+        data = bytes(self._buf)
+        self._buf.clear()
+        return data
 
 
 # auth: gated by require_workspace (session + membership)
 @router.get("/executions/{execution_id}/artifacts.zip")
 async def admin_execution_artifacts_zip(
+    request: Request,
     execution_id: str,
     session: SessionDep,
     ctx: WorkspaceDep,
@@ -4494,19 +4518,27 @@ async def admin_execution_artifacts_zip(
         if not abs_path.is_file():
             raise HTTPException(status_code=404, detail=f"artifact bytes missing: {rel_path!r}")
 
-    def _generate() -> Iterator[bytes]:
-        # Non-seekable sink: `ZipFile` keeps its own offset counter
-        # (`zf.start_dir`/`fp.tell()` proxied) when the stream is not seekable,
-        # so draining (`drain`) what has been written so far does not break the offsets
-        # of the central directory. Draining after each `write` bounds the memory
-        # peak to one artifact. ZIP_STORED: no recompression (the bytes are already
-        # on disk; the network already negotiates gzip separately if applicable).
+    check_access = session_stream_access(request, ctx)
+    await session.rollback()
+
+    async def _generate() -> AsyncIterator[bytes]:
+        # The non-seekable sink keeps ZIP offsets valid as each chunk is drained.
         sink = _StreamingZipSink()
         with zipfile.ZipFile(sink, "w", zipfile.ZIP_STORED) as zf:
             for abs_path, rel_path in paths:
-                zf.write(abs_path, arcname=rel_path)
-                yield from sink.drain()
-        yield from sink.drain()
+                info = zipfile.ZipInfo.from_file(abs_path, arcname=rel_path)
+                with zf.open(info, "w") as entry, closing(iter_artifact_bytes(abs_path)) as chunks:
+                    while True:
+                        chunk = await _read_artifact_chunk(chunks, check_access)
+                        if chunk is None:
+                            return
+                        if not chunk:
+                            break
+                        entry.write(chunk)
+                        yield sink.drain()
+                yield sink.drain()
+        if await check_access():
+            yield sink.drain()
 
     return StreamingResponse(
         _generate(),
@@ -4537,7 +4569,7 @@ def format_sse(message: SseMessage) -> str:
 
 
 @router.get("/events")
-async def admin_events(request: Request, ctx: WorkspaceDep):
+async def admin_events(request: Request, ctx: WorkspaceDep, session: SessionDep):
     """Dashboard SSE stream for the operator's active workspace.
 
     One connection per operator, multiplexed: it emits events named by
@@ -4560,7 +4592,9 @@ async def admin_events(request: Request, ctx: WorkspaceDep):
         topics = frozenset(parsed) if parsed else None
 
     workspace_id = str(ctx.workspace_id)
-    queue = sse_bus_instance.subscribe(workspace_id, topics=topics)
+    check_access = session_stream_access(request, ctx)
+    # Return the connection used by the initial membership read before streaming.
+    await session.rollback()
     heartbeat = max(1, int(settings.sse_heartbeat_interval_seconds))
 
     async def _generate():
@@ -4568,15 +4602,22 @@ async def admin_events(request: Request, ctx: WorkspaceDep):
         # client disconnects it cancels the generator, which raises CancelledError in the
         # await and runs the finally block (unsubscribe). That is why an
         # explicit request.is_disconnected() check is not needed.
+        queue = sse_bus_instance.subscribe(workspace_id, topics=topics)
         try:
+            if not await check_access():
+                return
             yield ": connected\n\n"
             while True:
                 try:
                     message = await asyncio.wait_for(queue.get(), timeout=heartbeat)
-                    yield format_sse(message)
                 except TimeoutError:
-                    # Cloudflare anti-524 keepalive.
+                    message = None
+                if not await check_access():
+                    return
+                if message is None:
                     yield ": ping\n\n"
+                else:
+                    yield format_sse(message)
         finally:
             sse_bus_instance.unsubscribe(workspace_id, queue)
 

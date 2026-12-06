@@ -29,6 +29,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orcaster_server.db import get_sessionmaker
+from orcaster_server.stream_access import StreamAccessCheck
 
 _DOWNLOAD_BATCH_SIZE = 1000
 
@@ -97,6 +98,8 @@ _SQL_DOWNLOAD_OUTPUT_EVENTS = text(
 def stream_output_gzip(
     execution_id: str,
     fmt: Literal["text", "jsonl"],
+    *,
+    check_access: StreamAccessCheck,
 ) -> StreamingResponse:
     """Gzip `StreamingResponse` of the output of an already authorized execution.
 
@@ -121,6 +124,8 @@ def stream_output_gzip(
             ).scalar_one()
         after = 0
         while after < max_seq:
+            if not await check_access():
+                return
             async with sessionmaker() as s:
                 rows = (
                     (
@@ -162,6 +167,8 @@ def stream_output_gzip(
                 chunk = compressor.compress(piece.encode("utf-8"))
                 if chunk:
                     yield chunk
+            # Send all approved bytes before checking access for the next batch.
+            yield compressor.flush(zlib.Z_SYNC_FLUSH)
         yield compressor.flush()
 
     ext = "log" if fmt == "text" else "jsonl"

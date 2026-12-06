@@ -12,7 +12,7 @@ import json
 from datetime import UTC, datetime
 from typing import Annotated, Literal, NamedTuple
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import TextClause, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -71,6 +71,7 @@ from orcaster_server.schemas.tasks import (
     BulkDeleteTasksResponse,
     build_admin_request,
 )
+from orcaster_server.stream_access import pat_stream_access
 from orcaster_server.task_outcomes import legacy_status_aliases
 from orcaster_server.task_secrets import keyring as task_secrets_keyring
 from orcaster_server.task_secrets import service as task_secrets
@@ -573,6 +574,7 @@ async def list_task_children(
 
 @router.get("/tasks/{task_id}/output")
 async def get_task_output(
+    request: Request,
     task_id: int,
     ctx: PatContext = Depends(require_pat_workspace),  # noqa: B008
     db: AsyncSession = Depends(get_session),  # noqa: B008
@@ -611,8 +613,9 @@ async def get_task_output(
     # sessions. Without this, a large/slow download holds an idle pool
     # connection for the whole stream (same pattern as the admin output
     # download handler).
+    check_access = pat_stream_access(request, ctx)
     await db.rollback()
-    return stream_output_gzip(exec_id, format)
+    return stream_output_gzip(exec_id, format, check_access=check_access)
 
 
 @router.post("/tasks/{task_id}/cancel")
@@ -684,6 +687,7 @@ async def fork_task(
 
 @router.get("/executions/{execution_id}/output")
 async def get_execution_output(
+    request: Request,
     execution_id: str,
     ctx: PatContext = Depends(require_pat_workspace),  # noqa: B008
     db: AsyncSession = Depends(get_session),  # noqa: B008
@@ -698,9 +702,10 @@ async def get_execution_output(
     execution_id = await resolve_execution_in_workspace(
         db, workspace_id=ctx.workspace_id, execution_id=execution_id
     )
+    check_access = pat_stream_access(request, ctx)
     # Release the request connection: the gzip generator uses its own short sessions.
     await db.rollback()
-    return stream_output_gzip(execution_id, format)
+    return stream_output_gzip(execution_id, format, check_access=check_access)
 
 
 class InsightsWindow(NamedTuple):
