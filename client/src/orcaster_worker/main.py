@@ -1333,6 +1333,7 @@ async def _run_external(
         # governed the dispatch. It goes INSIDE the try so the `finally` below
         # closes the window on every setup failure path.
         _apply_task_egress(settings.egress_allow_file, egress_allowlist, settings.egress_key_bytes)
+        uid_venv = {"uid_cache_root": cache_root} if isolate_uid else {}
         async with ephemeral_venv(
             execution_id=str(task.task_id),
             requirements=requirements,
@@ -1341,7 +1342,7 @@ async def _run_external(
             task_env=task_env,
             secrets=task.secrets,
             abandon_event=busy.abandon_event,
-            uid_cache_root=cache_root if isolate_uid else None,
+            **uid_venv,
         ) as venv:
             if busy.abandon_event.is_set() or stop.is_set():
                 # Close the egress window BEFORE reporting to the server and
@@ -1650,15 +1651,16 @@ async def _run_external(
     # After /complete the execution is terminal and the endpoint would return 409.
     artifacts_ok = True
     if artifacts_spec.enabled and artifacts_dir is not None:
+        uid_artifacts = {"task_owned": True} if isolate_uid else {}
         artifacts_ok = await _upload_artifacts(
             api,
             task_id=task.task_id,
             lease_token=task.lease_token,
             artifacts_dir=artifacts_dir,
-            task_owned=isolate_uid,
             spec=artifacts_spec,
             max_request_bytes=settings.artifact_request_max_bytes,
             upload_timeout=settings.artifact_upload_timeout,
+            **uid_artifacts,
         )
         if not artifacts_ok and artifacts_spec.required:
             await _emit_synthetic_output(
@@ -2300,6 +2302,7 @@ async def _upload_artifacts(
         len(files),
         len(batches),
     )
+    uid_upload = {"task_owned": True} if task_owned else {}
     for batch in batches:
         payload = [(f.rel_path, f.abs_path, _guess_content_type(f.rel_path)) for f in batch]
         attempt = 0
@@ -2310,7 +2313,7 @@ async def _upload_artifacts(
                     lease_token=lease_token,
                     files=payload,
                     timeout=upload_timeout,
-                    task_owned=task_owned,
+                    **uid_upload,
                 )
                 break
             except LeaseLostError:

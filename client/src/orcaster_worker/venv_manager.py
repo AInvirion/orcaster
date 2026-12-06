@@ -219,13 +219,14 @@ async def ephemeral_venv(
                     directory.mkdir(mode=0o700)
                     task_dirs[name] = str(directory)
             extra_env.update(task_dirs)
+        uid_spawn = {"task_scratch": task_scratch} if task_scratch is not None else {}
         rc, out, err = await _spawn_uv(
             [uv_bin, "venv", str(venv_path)],
             abandon_event=abandon_event,
             extra_env=extra_env,
             task_env=task_env,
             secrets=secrets,
-            task_scratch=task_scratch,
+            **uid_spawn,
         )
         if rc != 0:
             raise VenvCreationError(f"uv venv failed (exit={rc}): {err.strip() or out.strip()}")
@@ -249,7 +250,7 @@ async def ephemeral_venv(
                 extra_env=extra_env,
                 task_env=task_env,
                 secrets=secrets,
-                task_scratch=task_scratch,
+                **uid_spawn,
             )
             if rc != 0:
                 raise VenvInstallError(
