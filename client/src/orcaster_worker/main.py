@@ -706,11 +706,11 @@ def _warn_if_memory_cap_missing() -> None:
         )
 
 
-_INSECURE_SECRETS_RISK = (
+_CLEARTEXT_DELIVERY_RISK = (
     "ORCH_BASE_URL uses http to a host that is not loopback: task secrets delivered by "
     "the server travel in cleartext and anyone on the network path can read them"
 )
-_INSECURE_SECRETS_FIX = (
+_CLEARTEXT_DELIVERY_FIX = (
     "Use an https:// ORCH_BASE_URL. A later release will fail tasks that carry secrets "
     "over such a URL unless ORCH_ALLOW_INSECURE_SECRETS=true"
 )
@@ -728,10 +728,10 @@ def _warn_if_secrets_in_cleartext(settings: Settings) -> None:
         return
     if settings.allow_insecure_secrets:
         log.info(
-            "startup: %s; accepted with ORCH_ALLOW_INSECURE_SECRETS=true", _INSECURE_SECRETS_RISK
+            "startup: %s; accepted with ORCH_ALLOW_INSECURE_SECRETS=true", _CLEARTEXT_DELIVERY_RISK
         )
         return
-    log.warning("startup: %s. %s.", _INSECURE_SECRETS_RISK, _INSECURE_SECRETS_FIX)
+    log.warning("startup: %s. %s.", _CLEARTEXT_DELIVERY_RISK, _CLEARTEXT_DELIVERY_FIX)
 
 
 def _warn_if_task_secrets_in_cleartext(settings: Settings, task: PollTaskPayload) -> None:
@@ -748,8 +748,8 @@ def _warn_if_task_secrets_in_cleartext(settings: Settings, task: PollTaskPayload
         "task_id=%s received %d secret(s) in cleartext: %s. %s.",
         task.task_id,
         len(task.secrets),
-        _INSECURE_SECRETS_RISK,
-        _INSECURE_SECRETS_FIX,
+        _CLEARTEXT_DELIVERY_RISK,
+        _CLEARTEXT_DELIVERY_FIX,
     )
 
 
