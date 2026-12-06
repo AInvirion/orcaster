@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from orcaster_worker.task_user import open_task_artifact
+
 
 @dataclass(frozen=True)
 class ArtifactsSpec:
@@ -80,10 +82,10 @@ def _matches(rel_path: str, patterns: list[str]) -> bool:
     return False
 
 
-def _sha256_and_size(path: Path) -> tuple[str, int]:
+def _sha256_and_size(path: Path, *, task_owned: bool) -> tuple[str, int]:
     hasher = hashlib.sha256()
     size = 0
-    with path.open("rb") as f:
+    with open_task_artifact(path) if task_owned else path.open("rb") as f:
         while chunk := f.read(_HASH_CHUNK):
             hasher.update(chunk)
             size += len(chunk)
@@ -95,6 +97,7 @@ def collect_artifacts(
     *,
     include: list[str],
     exclude: list[str],
+    task_owned: bool = False,
 ) -> list[ArtifactFile]:
     """Collect the files under ``artifacts_dir`` that match include and not
     exclude (exclude wins). Paths are POSIX-relative; subdirectories are
@@ -115,7 +118,14 @@ def collect_artifacts(
             continue
         if exclude and _matches(rel_str, exclude):
             continue
-        sha256, size = _sha256_and_size(abs_path)
+        # Isolated tasks can replace a path while it is being collected.
+        # Treat paths rejected by the UID-scoped opener as absent.
+        try:
+            sha256, size = _sha256_and_size(abs_path, task_owned=task_owned)
+        except OSError:
+            if task_owned:
+                continue
+            raise
         out.append(
             ArtifactFile(rel_path=rel_str, abs_path=abs_path, size_bytes=size, sha256=sha256)
         )

@@ -6,12 +6,8 @@ were removed from the contract.
 
 Trust model
 -----------
-``run_batch`` commands run as the **current worker user**, with no sandbox or
-privilege separation. The attack surface is mitigated by the mandatory Ed25519
-signature of the server operator (see ``_process_push_command`` in
-``orcaster_worker.main``). If isolation (containers, a dedicated user,
-namespaces) is required in the future, it will be done separately, without
-changing the dispatcher contract.
+``run_batch`` commands run as the worker user by default. A worker with
+``ORCH_TASK_ISOLATION=uid`` launches them under the dedicated Linux task user.
 
 Payload shape
 -------------
@@ -62,6 +58,7 @@ from typing import Any, Protocol
 
 from orcaster_worker.config import Settings
 from orcaster_worker.runner import kill_process_group
+from orcaster_worker.task_user import start_task, stop_task
 
 log = logging.getLogger("orcaster.worker.dispatcher")
 
@@ -125,6 +122,7 @@ async def _run_single(
     abandon_event: asyncio.Event | None = None,
     on_output: OnOutput | None = None,
     kill_grace_seconds: float = 0.5,
+    isolate_uid: bool = False,
 ) -> tuple[int, bool, bool]:
     """Run a command with a timeout window of ``timeout_seconds`` seconds.
 
@@ -152,13 +150,16 @@ async def _run_single(
     if cwd is not None:
         popen_kwargs["cwd"] = cwd
 
-    proc = await asyncio.create_subprocess_exec(
-        program,
-        *argv,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        **popen_kwargs,
-    )
+    if isolate_uid:
+        proc = await start_task(program, *argv, env=env, cwd=cwd)
+    else:
+        proc = await asyncio.create_subprocess_exec(
+            program,
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **popen_kwargs,
+        )
 
     timed_out = False
     abandoned = False
@@ -204,7 +205,10 @@ async def _run_single(
         timed_out = True
 
     if timed_out or abandoned:
-        await asyncio.to_thread(kill_process_group, proc, kill_grace_seconds)
+        if isolate_uid:
+            await stop_task(proc, kill_grace_seconds)
+        else:
+            await asyncio.to_thread(kill_process_group, proc, kill_grace_seconds)
 
     # Cancel the abandon waiter if it is still alive.
     if abandon_task is not None and not abandon_task.done():
@@ -299,6 +303,7 @@ async def dispatch_run_batch(
             abandon_event=abandon_event,
             on_output=on_output,
             kill_grace_seconds=float(settings.cancel_grace_seconds),
+            isolate_uid=settings.task_isolation == "uid",
         )
         if abandoned:
             was_abandoned = True

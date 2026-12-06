@@ -51,6 +51,35 @@ mk() { make -C "$REPO_ROOT" "$@" 2>&1; }
     assert_out "$output" "--env-file $HOST/env "
 }
 
+@test "worker-config: default and explicit off retain the existing container flags and volumes" {
+    : > "$HOST/server-ed25519.pub"
+    for config in '' 'ORCH_TASK_ISOLATION=off'; do
+        printf '%s\n' "$config" > "$HOST/env.1"
+        run mk -n up client N=1 "${HOSTARGS[@]}"
+        [ "$status" -eq 0 ]
+        assert_out "$output" "--cap-drop=ALL"
+        assert_out "$output" "--security-opt=no-new-privileges"
+        refute_out "$output" "--cap-add"
+        assert_out "$output" "-v orcaster-data-1:/var/lib/orcaster "
+        assert_out "$output" "-v orcaster-cache-1:/var/cache/orcaster "
+        refute_out "$output" "orcaster-cache-1-uid"
+    done
+}
+
+@test "worker-config: UID mode adds only SETUID and SETGID and migrates the existing data volume" {
+    : > "$HOST/server-ed25519.pub"
+    printf 'ORCH_TASK_ISOLATION=uid\n' > "$HOST/env.1"
+    run mk -n up client N=1 "${HOSTARGS[@]}"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "--cap-drop=ALL"
+    assert_out "$output" "--security-opt=no-new-privileges"
+    assert_out "$output" "--cap-add=SETUID --cap-add=SETGID"
+    refute_out "$output" "--cap-add=KILL"
+    assert_out "$output" "-v orcaster-data-1:/var/lib/orcaster:U "
+    assert_out "$output" "-v orcaster-cache-1-uid:/var/cache/orcaster-task "
+    refute_out "$output" "-v orcaster-cache-1:/var/cache/orcaster "
+}
+
 @test "worker-config: ORCH_HOST comes from the same env file as --env-file" {
     printf 'ORCH_BASE_URL=https://orch.example:8443/x\n' > "$HOST/env.1"
     : > "$HOST/server-ed25519.pub"

@@ -484,6 +484,27 @@ EOF
     refute_out "$out" "wid-secret"
 }
 
+@test "run-fleet: UID isolation uses the existing private enrollment state" {
+    empty_token_setup_env
+    printf "EXTRA_ENV='ORCH_TASK_ISOLATION=uid'\n" >> "$ENV_FILE_OVERRIDE"
+    unset ENROLL_CHECK
+    export ENROLL_WAIT=0
+    state_podman_mock
+    for i in 1 2 3; do
+        write_state "$i" "existing-id-$i" "existing-key-$i"
+        chmod 600 "$FLEET_VOLS/orcaster-data-$i/_data/state.json"
+    done
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "2/2"
+    refute_out "$output" "existing-key"
+    for i in 1 2 3; do
+        grep -qx 'ORCH_TASK_ISOLATION=uid' "$CONFIG_DIR/env.$i"
+        grep -qx 'ORCH_ENROLLMENT_TOKEN=' "$CONFIG_DIR/env.$i"
+        grep -q "podman unshare grep .*orcaster-data-$i/_data/state.json" "$CALLS"
+    done
+}
+
 @test "run-fleet: state.json with an empty api_key aborts as without credentials" {
     # state.load discards a state.json without api_key and the worker would ask
     # for the token again: the probe must require both keys with a value.

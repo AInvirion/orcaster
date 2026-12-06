@@ -28,6 +28,7 @@ from typing import Any
 import httpx
 
 from orcaster_worker.poll import PollRequest, PollResponse
+from orcaster_worker.task_user import open_task_artifact
 
 log = logging.getLogger("orcaster.worker.api")
 
@@ -370,6 +371,7 @@ class OrchestratorAPI:
         lease_token: str,
         files: list[tuple[str, Path, str]],
         timeout: float | None = None,
+        task_owned: bool = False,
     ) -> None:
         """Upload a batch of artifacts via multipart/form-data.
 
@@ -385,7 +387,7 @@ class OrchestratorAPI:
         try:
             multipart: list[tuple[str, Any]] = []
             for rel_path, abs_path, content_type in files:
-                fh = open(abs_path, "rb")  # noqa: SIM115
+                fh = open_task_artifact(abs_path) if task_owned else abs_path.open("rb")
                 opened.append(fh)
                 multipart.append(("files", (rel_path, fh, content_type)))
             r = await self._client.post(

@@ -68,7 +68,7 @@ ENV PATH="/app/.venv/bin:${PATH}"
 RUN echo 'APT::Cache-Start "100000000";' > /etc/apt/apt.conf.d/99-cache-size \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-         ca-certificates curl coreutils git g++ \
+         ca-certificates curl coreutils git g++ util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 # Create unprivileged user.
@@ -76,7 +76,9 @@ RUN echo 'APT::Cache-Start "100000000";' > /etc/apt/apt.conf.d/99-cache-size \
 # `~` (pip -> ~/.cache/pip, uv, poetry, npm, etc.) fail with
 # `PermissionError: /home/orcaster` when running user tasks.
 RUN groupadd -r orcaster -g 1000 \
-    && useradd -r -m -d /home/orcaster -g orcaster -u 1000 orcaster
+    && useradd -r -m -d /home/orcaster -g orcaster -u 1000 orcaster \
+    && groupadd -r orcaster-task -g 1001 \
+    && useradd -r -M -g orcaster-task -u 1001 orcaster-task
 
 ENV ORCASTER_HOME=/var/lib/orcaster
 
@@ -89,8 +91,9 @@ COPY --from=builder --chown=orcaster:orcaster /build/.venv /app/.venv
 # right ownership on first attach (rootless Podman/Docker mount over an empty
 # dir; without this, the mountpoint is root:root and the worker cannot write
 # state.json — see worker.state.save).
-RUN mkdir -p /var/lib/orcaster /var/cache/orcaster \
-    && chown orcaster:orcaster /var/lib/orcaster /var/cache/orcaster
+RUN mkdir -p /var/lib/orcaster /var/cache/orcaster /var/cache/orcaster-task \
+    && chown orcaster:orcaster /var/lib/orcaster /var/cache/orcaster \
+    && chown orcaster-task:orcaster-task /var/cache/orcaster-task
 
 USER orcaster
 
