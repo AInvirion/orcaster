@@ -129,6 +129,15 @@ workspace where your membership is disabled, but that was not revoked (for
 example, a membership disabled directly in the database), answers `403`
 (`not a workspace member`). Tokens of your other workspaces are not affected.
 
+Open downloads verify the original session or PAT and workspace access before
+each log batch or artifact chunk. If a check fails, the response ends and the
+download may be incomplete. Dashboard SSE verifies the session and workspace
+access before sending an event or idle heartbeat and closes when a check fails.
+
+Share links stay active when an owner loses access. Rotate the affected URLs
+from [Share links](operator-manual-ui.md#7-share-links) and send the replacements
+to the current recipients.
+
 ### Account lock (server host)
 
 The server administrator can lock an account in every workspace at once from

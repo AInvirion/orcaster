@@ -1866,6 +1866,8 @@ error or cancellation), the live updates stop.
 the full output: **Download log** as plain text; **JSONL** with one event
 per line (useful for processing it). Both are available even while the
 execution is still alive (they download what was captured up to that moment).
+If you lose workspace access or your session ends, any log or artifact
+download in progress stops. The dashboard also closes its live connection.
 
 To go back, use the **← Task #N** link.
 
@@ -3692,12 +3694,12 @@ last time was. The tooltip of both columns shows the exact value in UTC (see
 | **expired** | It expired by reaching its expiration date. |
 | **revoked** | Cancelled manually; it can no longer be used. |
 
-If your user is disabled, your tokens stop working (the API responds `401`)
-even if they remain **active**; the block applies to every request that
-arrives after the disabling, and a request already in progress may finish. They
-are not revoked: if the user is re-enabled, the same tokens work again, except
-those that are **expired** or **revoked** (they remain unusable) and those of a
-user who is no longer a member of the workspace (the API responds `403`).
+If your account is disabled, new API requests return `401` even if the tokens
+remain **active**. An open log download stops before the next batch. Other
+requests already in progress may finish. If the account is re-enabled, active
+tokens work again for workspaces where you still have access. Expired or revoked
+tokens stay unusable. The API returns `403` for a valid token without workspace
+membership.
 Whoever operates the server sees the rejection in the log as a warning
 (WARNING) per token at most every 5 minutes (per server process), with the
 count of rejected requests; the warning names the user and the token by its id
@@ -4038,8 +4040,8 @@ follow progress without being given access to the dashboard. Only an **owner**
 can manage them. To open the page, click **Share links** in the top bar.
 
 Under the title you will see the legend *A share link gives a client a
-read-only public status page for this workspace, with no login. Revoke a link
-to cut access immediately.*
+read-only public status page for this workspace, with no login. Rotate a
+link to replace its URL, or revoke it to remove access.*
 
 ### Creating a share link
 
@@ -4059,10 +4061,11 @@ to cut access immediately.*
 
 ### Managing links
 
-The table lists the links with their **Label**, their **URL**, creation date
-(**Created**), the last time someone opened it (**Last seen**, or **never**)
-and their **Status** (**active** or **revoked**). Dates are shown in your local
-zone (UTC in the tooltip; see [Dates and times](#dates-and-times)).
+The table lists each link's **Label**, **URL**, **Created by**, **Created**
+date, **Last seen** date and **Status** (**active** or **revoked**).
+**Created by** shows **Unknown** when no creator is recorded. **Last seen**
+shows **never** until someone opens the link. Dates are shown in your local
+zone with UTC in the tooltip. See [Dates and times](#dates-and-times).
 
 In the **URL** column, an active link shows its address with a button to copy
 it. A revoked link never shows the URL. In the other cases you will see:
@@ -4073,9 +4076,16 @@ it. A revoked link never shows the URL. In the other cases you will see:
 | *URL not recoverable: encryption keys are not configured on this server* | The link was stored encrypted, but the server no longer has `TASK_SECRETS_KEYS_PATH` configured. |
 | *URL not decryptable with the configured keys; mint a new link* | No key in the file decrypts the stored URL (for example, the key it was created with was removed). The link still works. |
 
-To cut off access, click **Revoke** on the link's row and confirm (**Revoke
-share link?**). The client loses access immediately and the stored URL is
-deleted. This action cannot be undone.
+Share links have no expiry and remain active when a member leaves or loses
+access. To replace a link after offboarding an owner, use **Rotate** on each
+active link the former owner could access.
+
+1. Click **Rotate** on the link's row and confirm with **Rotate link**.
+2. Copy the replacement URL and send it to the current recipients. The old
+   URL stops working immediately and the replacement keeps the same label.
+
+To remove a link, click **Revoke** on its row and confirm with **Revoke link**.
+The client loses access immediately and the stored URL is deleted.
 
 ### What the person opening the link sees
 
@@ -4096,12 +4106,13 @@ link (or an invalid token) shows a generic not-found page.
 <details>
 <summary>Technical Information</summary>
 
-- Management page (**owner-only**): `GET /admin/share-links`; create:
-  `POST /admin/share-links`; revoke: `POST /admin/share-links/{id}/revoke`.
-- Public page (no auth): `GET /status/{token}`; the summary is refreshed with
-  `GET /status/{token}/summary` (10 s polling). Both routes respond
-  `Cache-Control: public, max-age=10`; the rest of the `/status/*` plane is
-  `no-store` by default.
+- Owners manage links at `GET /admin/share-links` and create them with
+  `POST /admin/share-links`. They revoke and rotate links with
+  `POST /admin/share-links/{id}/revoke` and `POST /admin/share-links/{id}/rotate`.
+- The public page is at `GET /status/{token}` and polls
+  `GET /status/{token}/summary` every 10 seconds. Both routes use
+  `Cache-Control: no-cache` on successful content to require revalidation.
+  The default for other `/status/*` responses is `no-store`.
 - Behind those two routes there is also a server cache with a configurable TTL
   (`STATUS_SNAPSHOT_CACHE_TTL_S`, 10 s by default): a real change in the data
   can take up to ~20 s to show on the page. The link resolution is outside that
@@ -4158,9 +4169,9 @@ and personal access tokens) is recorded in the Audit log.
 itself when enrolling with the token, not by an operator from the dashboard, so
 that row has no Actor.
 
-Minting and revoking a status page share link is also recorded, with the
-affected token as Target: these are the **mint_share_token** and
-**revoke_share_token** actions.
+The Audit log records **mint_share_token** and **revoke_share_token** with
+the affected token as Target. A rotation records both actions and links the
+original token to its replacement.
 
 If there are no records, the table shows **No admin actions recorded yet.**
 
@@ -5153,26 +5164,24 @@ In the dashboard itself, these indicators anticipate problems:
 - The status badge of each worker: **online**, **paused**, **offline**
   (see [Worker states](#worker-states)).
 
-If the server domain goes through Cloudflare, configuring the cache and rate
-limiting rules on `/status/*` is a security precondition, not an option:
-without them, every anonymous visit to a public status page runs a heavy
-query against PostgreSQL. Configure two rules on
-`URI Path starts with "/status/"`:
+If the server domain goes through Cloudflare, configure `/status/*` to honor
+the origin's cache policy and rate limit visits. Match the rules on
+`URI Path starts with "/status/"`.
 
 - **Cache Rule**: *Eligible for cache*, with Edge TTL *Use cache-control
-  header if present, bypass cache if not* (the origin emits
-  `Cache-Control: public, max-age=10` only on the `200` responses of the page
-  and the summary; the rest goes out `no-store`). In *Caching →
-  Configuration*, set Browser Cache TTL to **Respect Existing Headers**: the
-  zone default (4 hours) rewrites the `Cache-Control` the browser receives
-  and freezes the page refresh. Do not enable *Ignore query string*: the
-  summary changes with `?variant=`.
+  header if present, bypass cache if not*. The origin sends
+  `Cache-Control: no-cache` on the successful page and summary responses.
+  In *Caching → Configuration*, set Browser Cache TTL to **Respect Existing
+  Headers**. Keep the query string in the cache key because the summary
+  changes with `?variant=`.
 - **Rate Limiting Rule**: 20 requests every 10 seconds per IP; action
   *Block* for 10 s (or the minimum the plan allows). A legitimate visitor
   makes one request every 10 s.
 
-Revoking a share token cuts access at the origin instantly, but the edge may
-keep serving the last cached response for up to 10 seconds.
+With revalidation enabled, the next request for a revoked link is refused.
+The origin still uses a server-side snapshot cache for valid links.
+Cached responses from before the upgrade can retain their earlier TTL until
+they expire or the cache is cleared.
 
 Signs that something is wrong:
 

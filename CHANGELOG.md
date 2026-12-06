@@ -9,6 +9,9 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ### Added
 
+- Workspace owners can see who created each share link and rotate active
+  links from **Share links**. Rotation revokes the old URL, creates a
+  replacement, and records both actions in the audit log (#98).
 - Workspace owners manage members from the **Members** section of
   `/admin/workspaces`: change role (`owner`/`member`), disable and enable a
   member in that workspace only, and remove a member. Any member can leave a
@@ -42,6 +45,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ### Security
 
+- Status pages and their summaries require HTTP cache revalidation. The
+  server-side snapshot cache still serves status data for valid links (#98).
+- Open log and artifact downloads stop at the next batch or chunk when the
+  original session, PAT or workspace access is revoked. Dashboard SSE also
+  closes on revocation before its next event or idle heartbeat (#98).
 - Consuming an invitation (signed-in join or new account registration) answers
   `410` when its issuer is no longer an enabled owner of the workspace or their
   account is locked (#97).
