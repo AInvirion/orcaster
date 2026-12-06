@@ -424,6 +424,13 @@ before snapshotting.
   `ISOLATION_REQUIRED_ENV` plus the `ORCH_ENFORCE_ISOLATION` of `setup.env`
   itself; a malformed list aborts the deployment before the swap. A malformed name aborts in `load_env` and in
   `cloud-init-worker.sh`; declaring it inside `EXTRA_ENV` also aborts.
+- **Worker credential isolation (`ORCH_TASK_ISOLATION=uid`):** Add this
+  unquoted assignment to `EXTRA_ENV` in `setup.env`, set
+  `ORCH_ENFORCE_ISOLATION=true`, and rerun `run-fleet.sh`. This preserves the
+  identity in each worker's data volume and starts a separate task cache.
+  To revert, set the value to `off` or remove the line, then rerun the script.
+  See [worker credential isolation](../../README.md#opt-in-worker-credential-isolation)
+  for rootless Podman requirements.
 - **Two-step deployment (1/2 and 2/2):** `run-fleet.sh` reports `1/2` when the
   containers are started and only declares `2/2` (and the script,
   complete) when **every** worker has credentials issued by the

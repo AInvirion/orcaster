@@ -60,9 +60,27 @@ This section states the trust model and the known limits of the current release.
 
 ### Task isolation on the worker
 
-- **A task and the worker that runs it share one uid inside the worker container.** Strict isolation limits what a task receives, but task code can read whatever that uid can read inside the container, including the worker's own files and its credential file `state.json` (the worker identifier and API key). The container boundary, not the uid, separates task code from the host. Any `podman exec` into the worker container, by an operator or by fleet tooling, runs with the full container environment, and a task running at that moment can read it; pass only the variables the command needs (`env -i ...`).
+- **Tasks share the worker UID by default.** With `ORCH_TASK_ISOLATION=off`,
+  task code can read files accessible to the worker UID, including
+  `state.json` (the worker identifier and API key). A task can also read the
+  environment of a concurrent `podman exec` running under that UID.
+- **UID isolation protects the worker credential when enabled.**
+  `ORCH_TASK_ISOLATION=uid` runs task commands and dependency installations
+  as UID/GID 1001 with supplementary groups and active capabilities cleared.
+  The worker keeps UID 1000 and `state.json` mode `0600` under a private
+  directory. `make up client` retains `--cap-drop=ALL` and
+  `--security-opt=no-new-privileges` and adds only `SETUID` and `SETGID`
+  in this mode. Tasks on one worker still share the task UID and network.
+  The worker requires strict environment isolation in UID mode.
+  See [worker credential isolation](README.md#opt-in-worker-credential-isolation)
+  for the upgrade and rollback steps.
 - **Without strict isolation, a task inherits the worker environment.** Workers start with strict isolation: the setting defaults to `true` in code, and the worker installer and `client/.env.example` set `ORCH_ENFORCE_ISOLATION=true` explicitly. A worker that sets it to `false` runs in the legacy mode and logs a warning at start; re-running the installer on an existing host keeps an `ORCH_ENFORCE_ISOLATION` line already in its env file; an existing env file without the line gets an explicit `false`, so its behaviour does not change; a value set in `setup.env` takes precedence. In the legacy mode, when a task declares no task environment, the worker passes its own environment to the task process, including any credentials the worker holds. Keep `ORCH_ENFORCE_ISOLATION=true` on every worker that runs code you do not fully trust, and recreate the worker with `make up client` after changing it.
-- **The egress allowlist is signed; egress isolation is still not a full boundary.** The per-task egress allowlist is declared by the task author. The worker signs it with HMAC-SHA256 under a per-worker key (a Podman secret that task code cannot read except through a concurrent `podman exec`, see above), and the egress proxy ignores the per-task entries of a list without a valid signature, so a task cannot add a host to its own allowlist. A task can still delete or corrupt its own list, which only removes its own egress, and can replay a signed list of an earlier task on the same worker: the signature covers the list of hosts, not the task, so a replayed list gives the current task the hosts that the earlier task declared, even if the current task did not declare them. A proxy started without the key accepts an unsigned list and logs a warning; `make up client` creates the key. Because of the shared uid above, a task can also read the worker credential in `state.json` and use it against the server.
+- **The egress allowlist is signed.** The worker signs the task's allowlist
+  with a per-worker HMAC-SHA256 key, and a proxy configured with that key
+  ignores per-task entries with an invalid signature. With the shared UID,
+  a task can delete or corrupt its list and replay an earlier signed list on
+  the same worker. The signature covers the hosts. A proxy started without a
+  key accepts an unsigned list and logs a warning. `make up client` creates the key.
 
 ### Server deployment
 
