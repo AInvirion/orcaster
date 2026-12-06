@@ -68,6 +68,7 @@ from orcaster_server.status.tokens import (
     create_share_token,
     list_share_tokens,
     revoke_share_token,
+    rotate_share_token,
 )
 from orcaster_server.task_outcomes import OUTCOME_NAME_RE, legacy_status_aliases
 from orcaster_server.task_secrets import blocked as task_secrets_blocked
@@ -2200,9 +2201,7 @@ async def admin_share_links_page(
 ) -> Response:
     _require_owner(ctx)
     raw_flash = request.cookies.get(_SHARE_SECRET_FLASH_COOKIE)
-    share_token = None
-    if raw_flash:
-        share_token = parse_qs(raw_flash).get("share_token", [None])[0]
+    flash = parse_qs(raw_flash or "")
     # With a keyring, the URL of each active link is decrypted to display it;
     # without a keyring it is minted as before (URL shown only once) and the page says so.
     # A configured but broken keys file raises `KeyringError` (explicit
@@ -2216,13 +2215,33 @@ async def admin_share_links_page(
         "share_links.html",
         {
             "tokens": tokens,
-            "share_token": share_token,
+            "share_token": flash.get("share_token", [None])[0],
+            "share_token_rotated": flash.get("rotated") == ["1"],
             "urls_recoverable": keyring is not None,
             "base_url": settings.public_base_url.rstrip("/"),
         },
     )
     if raw_flash:
         response.delete_cookie(_SHARE_SECRET_FLASH_COOKIE, path=_SHARE_SECRET_FLASH_PATH)
+    return response
+
+
+def _share_link_redirect(token: str, *, rotated: bool = False) -> RedirectResponse:
+    # Reveal the URL on the GET after the POST. Without a keyring, that is the
+    # only opportunity to copy it.
+    flash = {"share_token": token}
+    if rotated:
+        flash["rotated"] = "1"
+    response = RedirectResponse(url="/admin/share-links", status_code=303)
+    response.set_cookie(
+        _SHARE_SECRET_FLASH_COOKIE,
+        urlencode(flash),
+        max_age=_SECRET_FLASH_MAX_AGE,
+        path=_SHARE_SECRET_FLASH_PATH,
+        httponly=True,
+        secure=settings.session_cookie_secure,
+        samesite="lax",
+    )
     return response
 
 
@@ -2241,6 +2260,7 @@ async def admin_share_link_mint(
         session,
         workspace_id=ctx.workspace_id,
         label=clean_label,
+        created_by_user_id=ctx.user.id,
         # Re-reads the file if it changed on disk; the URL is encrypted with the
         # current primary key, not the one this process loaded at startup.
         keyring=task_secrets_keyring.get_keyring_fresh(),
@@ -2260,20 +2280,14 @@ async def admin_share_link_mint(
         payload={"label": clean_label},
     )
     await session.commit()
-    # PRG: the secret travels via the flash cookie and is revealed after the redirect (GET),
-    # not in POST state (an F5 would not issue another token). Without a keyring it is the
-    # only time it is shown.
-    resp = RedirectResponse(url="/admin/share-links", status_code=303)
-    resp.set_cookie(
-        _SHARE_SECRET_FLASH_COOKIE,
-        f"share_token={token}",
-        max_age=_SECRET_FLASH_MAX_AGE,
-        path=_SHARE_SECRET_FLASH_PATH,
-        httponly=True,
-        secure=settings.session_cookie_secure,
-        samesite="lax",
-    )
-    return resp
+    return _share_link_redirect(token)
+
+
+def _share_link_id(token_id: str) -> str:
+    try:
+        return str(UUID(token_id))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=404, detail="token not found") from exc
 
 
 # auth: gated by require_workspace; owner-only (members get 403). The origin is
@@ -2286,11 +2300,7 @@ async def admin_share_link_revoke(
     token_id: str,
 ) -> RedirectResponse:
     _require_owner(ctx)
-    # Malformed UUID → 404 (not a 500 from a pg parse error). Same criterion as PATs.
-    try:
-        token_id = str(UUID(token_id))
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=404, detail="token not found") from exc
+    token_id = _share_link_id(token_id)
     ok = await revoke_share_token(session, token_id=token_id, workspace_id=ctx.workspace_id)
     if not ok:
         raise HTTPException(status_code=404, detail="token not found")
@@ -2305,6 +2315,47 @@ async def admin_share_link_revoke(
     )
     await session.commit()
     return RedirectResponse(url="/admin/share-links", status_code=303)
+
+
+# auth: owner-only; require_session validates the origin, as for mint and revoke.
+@router.post("/share-links/{token_id}/rotate")
+async def admin_share_link_rotate(
+    session: SessionDep,
+    ctx: WorkspaceDep,
+    token_id: str,
+) -> RedirectResponse:
+    _require_owner(ctx)
+    token_id = _share_link_id(token_id)
+    replacement = await rotate_share_token(
+        session,
+        token_id=token_id,
+        workspace_id=ctx.workspace_id,
+        created_by_user_id=ctx.user.id,
+        keyring=task_secrets_keyring.get_keyring_fresh(),
+    )
+    if replacement is None:
+        raise HTTPException(status_code=404, detail="token not found")
+    token, replacement_id, label = replacement
+    await record_admin_action(
+        session,
+        workspace_id=ctx.workspace_id,
+        action="revoke_share_token",
+        target_kind="share_token",
+        target_id=token_id,
+        actor=ctx.user.id,
+        payload={"replacement_token_id": replacement_id},
+    )
+    await record_admin_action(
+        session,
+        workspace_id=ctx.workspace_id,
+        action="mint_share_token",
+        target_kind="share_token",
+        target_id=replacement_id,
+        actor=ctx.user.id,
+        payload={"label": label, "replaces_token_id": token_id},
+    )
+    await session.commit()
+    return _share_link_redirect(token, rotated=True)
 
 
 # --- Task secrets -----------------------------------

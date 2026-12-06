@@ -404,8 +404,7 @@ app.include_router(status_ui_router)
 #   - Content-Security-Policy       -> restricts which origins the anonymous plane
 #     may load resources from. See `_STATUS_CSP` for the detail of each directive.
 #
-# The `Cache-Control: public, max-age=10` of the `/summary` endpoint does NOT live
-# here: it is handler logic (cacheability of that partial), not plane logic.
+# The status handlers require HTTP cache revalidation for successful content.
 #
 # CSP of the public /status/* plane.
 #
@@ -464,12 +463,8 @@ class StatusSecurityHeadersMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if path == "/status" or path.startswith("/status/"):
             response.headers.update(_STATUS_SECURITY_HEADERS)
-            # Default no-store for the whole public plane. Only the responses that
-            # handlers explicitly bless with `public, max-age=10` are cacheable by
-            # the edge (the Cloudflare Cache Rule respects the origin). It covers
-            # the 404 for an invalid token, the 200+HX-Redirect for a revoked token
-            # and any future error route, without touching each handler (mirroring
-            # the _admin_cache_control pattern below).
+            # Default no-store covers invalid tokens, revoked-token redirects,
+            # and errors. The status handlers set no-cache for successful content.
             if "cache-control" not in response.headers:
                 response.headers["Cache-Control"] = "no-store"
         return response
