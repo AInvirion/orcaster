@@ -327,6 +327,9 @@ jobs:
       - name: setup-scripts/debian13-worker
         run: bats setup-scripts/debian13-worker/tests
 
+      - name: CLA auto-sign script
+        run: bats .github/scripts/cla-auto-sign.bats
+
       - name: setup-scripts/debian13
         run: bats setup-scripts/debian13/tests
 
