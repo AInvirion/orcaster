@@ -11,7 +11,7 @@
 # this stage. Bumping the version is a reviewed change (Dependabot `docker`
 # proposes the version+digest pair); `client/tests/test_dockerfile_pins.py`
 # requires the format `:<X.Y.Z>@sha256:<digest>` and a single reference.
-FROM ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb AS uv
+FROM ghcr.io/astral-sh/uv:0.13.14@sha256:c27ad011934a5ce853963fef628d402706dac38f6621bf9ccdae416e8fb225e8 AS uv
 
 # ---------------------------------------------------------------------------
 # Builder

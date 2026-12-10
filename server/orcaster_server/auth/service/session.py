@@ -38,7 +38,7 @@ async def create_session(
     return token
 
 
-async def resolve_session(db: AsyncSession, token: str) -> User | None:
+async def resolve_session(db: AsyncSession, token: str, *, record_use: bool = True) -> User | None:
     """Returns the User of a live session (not revoked, not expired), or None."""
     if not token:
         return None
@@ -55,7 +55,7 @@ async def resolve_session(db: AsyncSession, token: str) -> User | None:
         )
     )
     user = row.scalar_one_or_none()
-    if user is not None:
+    if user is not None and record_use:
         await db.execute(update(Session).where(Session.id == sid).values(last_seen_at=now))
     return user
 

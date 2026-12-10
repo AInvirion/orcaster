@@ -642,7 +642,7 @@ class TaskArtifact(Base):
 class WorkspaceShareToken(Base):
     """Opaque revocable token for the public status page.
 
-    Documentary: the real DDL lives in migrations 0044 and 0058. The secret is
+    Documentary: the real DDL lives in migrations 0044, 0058 and 0063. The secret is
     NEVER persisted in clear: the lookup uses its `sha256` hex in `token_hash`
     (UNIQUE, O(1)) and `token_ciphertext` (0058) stores it encrypted with the task
     secrets keyring only to show the URL again in /admin; NULL on earlier rows,
@@ -665,6 +665,9 @@ class WorkspaceShareToken(Base):
     )
     token_hash: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     token_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
+    created_by_user_id: Mapped[str | None] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="SET NULL")
+    )
     label: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

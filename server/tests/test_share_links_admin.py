@@ -59,8 +59,8 @@ def keys_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     task_secrets_keyring.reset_keyring_cache()
 
 
-async def _make_member_client() -> AsyncClient:
-    """AsyncClient authenticated as a `member` of the Default workspace."""
+async def _make_workspace_client(role: str, display_name: str) -> tuple[AsyncClient, str]:
+    """Return a client and user ID for a new member of the Default workspace."""
     from orcaster_server import db as app_db
     from orcaster_server.auth.config import AuthConfig
     from orcaster_server.auth.service.session import create_session
@@ -72,10 +72,10 @@ async def _make_member_client() -> AsyncClient:
     async with sm() as s:
         row = await s.execute(
             text("INSERT INTO users (display_name) VALUES (:n) RETURNING id"),
-            {"n": "MemberShareLinks"},
+            {"n": display_name},
         )
         user_id = str(row.scalar_one())
-        await add_member(s, workspace_id=DEFAULT_WORKSPACE_ID, user_id=user_id, role="member")
+        await add_member(s, workspace_id=DEFAULT_WORKSPACE_ID, user_id=user_id, role=role)
         token = await create_session(s, cfg, user_id=user_id, user_agent=None, ip=None)
         await s.commit()
 
@@ -86,7 +86,7 @@ async def _make_member_client() -> AsyncClient:
         headers={"HX-Request": "true"},
     )
     client.cookies.set("session", token)
-    return client
+    return client, user_id
 
 
 def _extract_token(html: str) -> str:
@@ -197,7 +197,7 @@ async def test_share_links_requires_auth(app_client) -> None:
 @pytest.mark.asyncio
 async def test_member_share_links_403(app_client) -> None:
     """A member (non-owner) gets 403 on every share-links endpoint."""
-    client = await _make_member_client()
+    client, _ = await _make_workspace_client("member", "MemberShareLinks")
     try:
         get_resp = await client.get(
             "/admin/share-links",
@@ -219,6 +219,12 @@ async def test_member_share_links_403(app_client) -> None:
             follow_redirects=False,
         )
         assert revoke_resp.status_code == 403, revoke_resp.text
+        rotate_resp = await client.post(
+            f"/admin/share-links/{uuid.uuid4()}/rotate",
+            headers={"HX-Request": "false", **_SAME_ORIGIN},
+            follow_redirects=False,
+        )
+        assert rotate_resp.status_code == 403
     finally:
         await client.aclose()
 
@@ -302,6 +308,134 @@ async def test_revoke_missing_share_link_not_audited(authed_admin_client) -> Non
     assert resp.status_code == 404
 
     assert await _audit_rows("revoke_share_token") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keyring_fixture", ["no_keys", "keys_file"])
+async def test_owner_rotates_link_after_creator_is_disabled(
+    authed_admin_client, keyring_fixture, request
+) -> None:
+    request.getfixturevalue(keyring_fixture)
+    owner = authed_admin_client
+    creator, creator_id = await _make_workspace_client("owner", "Departing link creator")
+    async with creator:
+        minted = await creator.post(
+            "/admin/share-links",
+            data={"label": "Customer status"},
+            headers=_SAME_ORIGIN,
+            follow_redirects=True,
+        )
+        old_url = f"/status/{_extract_token(minted.text)}"
+        old_id = await _only_share_token_id()
+
+        disabled = await owner.post(
+            f"/admin/workspaces/members/{creator_id}/disable",
+            data={"workspace_id": DEFAULT_WORKSPACE_ID},
+            headers=_SAME_ORIGIN,
+            follow_redirects=False,
+        )
+        assert disabled.status_code == 303
+        assert (await creator.get("/admin/share-links")).status_code == 403
+        # Existing public links stay active until an owner rotates or revokes them.
+        assert (await owner.get(old_url)).status_code == 200
+
+    page = await owner.get("/admin/share-links")
+    rotate_path = f"/admin/share-links/{old_id}/rotate"
+    assert f'action="{rotate_path}"' in page.text
+    rotated = await owner.post(rotate_path, headers=_SAME_ORIGIN, follow_redirects=True)
+    assert rotated.status_code == 200
+    new_url = f"/status/{_extract_token(rotated.text)}"
+    assert new_url != old_url
+    assert (await owner.get(old_url)).status_code == 404
+    assert (await owner.get(f"{old_url}/summary")).headers["hx-redirect"] == old_url
+    assert (await owner.get(new_url)).status_code == 200
+    assert (await owner.post(rotate_path, headers=_SAME_ORIGIN)).status_code == 404
+    assert f'action="{rotate_path}"' not in rotated.text
+    assert old_url not in rotated.text
+    page = await owner.get("/admin/share-links")
+    assert (new_url in page.text) == (keyring_fixture == "keys_file")
+
+    original, replacement = await _audit_rows("mint_share_token")
+    assert original["actor"] == creator_id
+    assert replacement["target_id"] != old_id
+    assert replacement["payload"] == {"label": "Customer status", "replaces_token_id": old_id}
+    (revocation,) = await _audit_rows("revoke_share_token")
+    assert revocation["target_id"] == old_id
+    assert revocation["actor"] == replacement["actor"]
+    assert revocation["payload"] == {"replacement_token_id": replacement["target_id"]}
+    assert replacement["actor"] != creator_id
+
+
+@pytest.mark.asyncio
+async def test_rotated_link_is_refused_with_warm_snapshot_cache(
+    authed_admin_client, monkeypatch
+) -> None:
+    """The token is resolved before the snapshot cache: a rotated link stops
+    resolving even while the cached snapshot of its workspace is still valid."""
+    from orcaster_server.api import status_ui
+    from orcaster_server.config import settings
+
+    owner = authed_admin_client
+    minted = await owner.post(
+        "/admin/share-links",
+        data={"label": "Customer status"},
+        headers=_SAME_ORIGIN,
+        follow_redirects=True,
+    )
+    old_url = f"/status/{_extract_token(minted.text)}"
+    old_id = await _only_share_token_id()
+
+    monkeypatch.setattr(settings, "status_snapshot_cache_ttl_s", 10.0)
+    builds = 0
+    real_build = status_ui.build_status_snapshot
+
+    async def counting_build(session, workspace_id, variant_param=""):
+        nonlocal builds
+        builds += 1
+        return await real_build(session, workspace_id, variant_param)
+
+    monkeypatch.setattr(status_ui, "build_status_snapshot", counting_build)
+
+    assert (await owner.get(old_url)).status_code == 200
+    assert (await owner.get(f"{old_url}/summary")).status_code == 200
+    assert builds == 1
+
+    rotated = await owner.post(
+        f"/admin/share-links/{old_id}/rotate", headers=_SAME_ORIGIN, follow_redirects=True
+    )
+    assert rotated.status_code == 200
+    new_url = f"/status/{_extract_token(rotated.text)}"
+
+    assert (await owner.get(old_url)).status_code == 404
+    assert (await owner.get(f"{old_url}/summary")).headers["hx-redirect"] == old_url
+    # The replacement is served from the same cached snapshot: the cache was
+    # warm for the whole exchange, and only the token decided the answers.
+    assert (await owner.get(new_url)).status_code == 200
+    assert builds == 1
+
+
+@pytest.mark.asyncio
+async def test_share_link_has_creator_provenance(authed_admin_client) -> None:
+    creator, creator_id = await _make_workspace_client("owner", "Customer Link Owner")
+    async with creator:
+        minted = await creator.post(
+            "/admin/share-links",
+            data={"label": "External dashboard"},
+            headers=_SAME_ORIGIN,
+            follow_redirects=False,
+        )
+        assert minted.status_code == 303
+
+    page = await authed_admin_client.get("/admin/share-links")
+    assert "<th>Created by</th>" in page.text
+    assert "Customer Link Owner" in page.text
+    assert f"({creator_id[:8]})" in page.text
+    sm = app_db.get_sessionmaker()
+    async with sm() as s:
+        recorded_creator = (
+            await s.execute(text("SELECT created_by_user_id::text FROM workspace_share_token"))
+        ).scalar_one()
+    assert recorded_creator == creator_id
 
 
 # === URL recoverable with the secrets keyring ============================
@@ -554,7 +688,9 @@ async def test_task_secret_ciphertext_in_share_row_not_shown(
     ],
     ids=["foreign-origin", "cross-site", "no-headers"],
 )
-async def test_mint_and_revoke_refuse_cross_origin(authed_admin_client, keys_file, headers) -> None:
+async def test_share_link_writes_refuse_cross_origin(
+    authed_admin_client, keys_file, headers
+) -> None:
     client = authed_admin_client
     # Without HTMX, like the page form (same as test_secrets_page).
     headers = {"HX-Request": "false", **headers}
@@ -575,6 +711,10 @@ async def test_mint_and_revoke_refuse_cross_origin(authed_admin_client, keys_fil
         f"/admin/share-links/{token_id}/revoke", headers=headers, follow_redirects=False
     )
     assert revoke.status_code == 403
+    rotate = await client.post(
+        f"/admin/share-links/{token_id}/rotate", headers=headers, follow_redirects=False
+    )
+    assert rotate.status_code == 403
     async with sm() as s:
         revoked_at = (
             await s.execute(

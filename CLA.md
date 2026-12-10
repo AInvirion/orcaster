@@ -10,7 +10,7 @@ Open a pull request against `AInvirion/orcaster`. The CLA bot asks you to sign. 
 
 > I have read the Contributor License Agreement and I hereby accept the terms.
 
-Your GitHub login is then recorded in `.clabot`. You accept this Agreement once; it covers all your later Contributions. If you contribute on behalf of an employer, read section 4 before you accept.
+Post it from the GitHub account that authored or committed at least one commit of that pull request. A maintainer then records your GitHub login in `.clabot` through a separate pull request. You accept this Agreement once; it covers all your later Contributions. If you contribute on behalf of an employer, read section 4 before you accept.
 
 ## Terms
 

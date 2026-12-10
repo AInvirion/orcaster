@@ -5,18 +5,32 @@ Note on test strategy:
   response before returning it (`await self.app(scope, receive, send)` in
   handle_async_request). This makes `client.stream()` hang on an infinite SSE
   response.
-- Therefore the streaming tests exercise the generator directly (without httpx),
-  mocking `Request` and `WorkspaceContext`. The 404 test does use the client because
-  the endpoint returns immediately (no generator).
+- The generator tests mock `Request` and `WorkspaceContext`. The HTTP
+  revocation tests intercept the first ASGI body frame and expect the server
+  to finish the response after access changes.
 """
 
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from sqlalchemy import text
 
 from orcaster_server.api.admin_ui import format_sse
-from orcaster_server.sse_bus import SseMessage
+from orcaster_server.auth.config import hash_token
+from orcaster_server.sse_bus import SseBus, SseMessage
+from orcaster_server.workspaces.service import create_workspace
+from tests.conftest import _mint_session_for_workspace
+
+
+@pytest.fixture
+def stream_session(monkeypatch):
+    monkeypatch.setattr(
+        "orcaster_server.api.admin_ui.session_stream_access",
+        MagicMock(return_value=AsyncMock(return_value=True)),
+    )
+    return AsyncMock()
 
 
 def test_format_sse_with_data():
@@ -42,7 +56,7 @@ def test_format_sse_normalizes_crlf_and_cr():
 
 
 @pytest.mark.asyncio
-async def test_events_endpoint_streams_published_message(monkeypatch):
+async def test_events_endpoint_streams_published_message(monkeypatch, stream_session):
     """The SSE generator emits the message published in the right workspace."""
     from orcaster_server import main as main_module
     from orcaster_server.api.admin_ui import admin_events
@@ -70,7 +84,7 @@ async def test_events_endpoint_streams_published_message(monkeypatch):
     asyncio.create_task(publish_soon())
 
     # Invoke the handler and consume the generator until the expected event arrives.
-    streaming_resp = await admin_events(mock_request, mock_ctx)
+    streaming_resp = await admin_events(mock_request, mock_ctx, stream_session)
     assert streaming_resp.media_type == "text/event-stream"
 
     received = b""
@@ -96,7 +110,7 @@ async def test_events_endpoint_streams_published_message(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_events_endpoint_passes_topics_filter_to_subscribe(monkeypatch):
+async def test_events_endpoint_passes_topics_filter_to_subscribe(monkeypatch, stream_session):
     """`?topics=output` is translated to the right frozenset passed to subscribe."""
     from orcaster_server import main as main_module
     from orcaster_server.api.admin_ui import admin_events
@@ -126,7 +140,7 @@ async def test_events_endpoint_passes_topics_filter_to_subscribe(monkeypatch):
 
     monkeypatch.setattr(main_module.sse_bus_instance, "subscribe", spy_subscribe)
 
-    streaming_resp = await admin_events(mock_request, mock_ctx)
+    streaming_resp = await admin_events(mock_request, mock_ctx, stream_session)
     # Start the generator (first chunk `: connected`) so the finally with
     # unsubscribe runs on close.
     await streaming_resp.body_iterator.__anext__()
@@ -140,7 +154,7 @@ async def test_events_endpoint_passes_topics_filter_to_subscribe(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_events_endpoint_no_topics_param_subscribes_all(monkeypatch):
+async def test_events_endpoint_no_topics_param_subscribes_all(monkeypatch, stream_session):
     """Without the `topics` query param, subscribe is called with topics=None."""
     from orcaster_server import main as main_module
     from orcaster_server.api.admin_ui import admin_events
@@ -167,7 +181,7 @@ async def test_events_endpoint_no_topics_param_subscribes_all(monkeypatch):
 
     monkeypatch.setattr(main_module.sse_bus_instance, "subscribe", spy_subscribe)
 
-    streaming_resp = await admin_events(mock_request, mock_ctx)
+    streaming_resp = await admin_events(mock_request, mock_ctx, stream_session)
     await streaming_resp.body_iterator.__anext__()
     await streaming_resp.body_iterator.aclose()
 
@@ -176,7 +190,7 @@ async def test_events_endpoint_no_topics_param_subscribes_all(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_events_endpoint_omits_hop_by_hop_connection_header(monkeypatch):
+async def test_events_endpoint_omits_hop_by_hop_connection_header(monkeypatch, stream_session):
     """Does not emit the hop-by-hop `Connection` header (invalid under HTTP/2)."""
     from orcaster_server.api.admin_ui import admin_events
     from orcaster_server.config import settings
@@ -191,7 +205,7 @@ async def test_events_endpoint_omits_hop_by_hop_connection_header(monkeypatch):
     mock_ctx = MagicMock()
     mock_ctx.workspace_id = "ws-test-headers"
 
-    streaming_resp = await admin_events(mock_request, mock_ctx)
+    streaming_resp = await admin_events(mock_request, mock_ctx, stream_session)
     # Start and close the generator so the finally (unsubscribe) runs.
     await streaming_resp.body_iterator.__anext__()
     await streaming_resp.body_iterator.aclose()
@@ -210,7 +224,90 @@ async def test_events_endpoint_404_when_disabled(authed_admin_client, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_events_isolation_cross_workspace(monkeypatch):
+@pytest.mark.parametrize(
+    ("revoke_sql", "publish_event"),
+    [
+        pytest.param(
+            "UPDATE workspace_members SET disabled_at = now() "
+            "WHERE workspace_id = :workspace AND user_id = :user",
+            True,
+            id="membership-before-delivery",
+        ),
+        pytest.param(
+            "UPDATE users SET disabled_at = now() WHERE id = :user",
+            True,
+            id="account-before-delivery",
+        ),
+        pytest.param(
+            "UPDATE sessions SET revoked_at = now() WHERE id = :session",
+            False,
+            id="session-on-heartbeat",
+        ),
+        pytest.param(
+            "UPDATE workspaces SET disabled_at = now() WHERE id = :workspace",
+            False,
+            id="workspace-on-heartbeat",
+        ),
+    ],
+)
+async def test_events_endpoint_closes_after_revocation(
+    app_client, monkeypatch, revoke_sql, publish_event
+):
+    from orcaster_server import db, main
+    from orcaster_server.config import settings
+
+    monkeypatch.setattr(settings, "sse_enabled", True)
+    monkeypatch.setattr(settings, "sse_heartbeat_interval_seconds", 30 if publish_event else 1)
+    bus = SseBus()
+    monkeypatch.setattr(main, "sse_bus_instance", bus)
+    sessionmaker = db.get_sessionmaker()
+    assert sessionmaker is not None
+    engine = db.get_engine()
+    assert engine is not None
+    async with sessionmaker() as session:
+        workspace = await create_workspace(session, name="SSE test", slug="sse-test")
+        await session.commit()
+    token = await _mint_session_for_workspace(workspace)
+    session_id = hash_token(token)
+
+    async def revoke_after_connect(scope, receive, send):
+        connected = False
+
+        async def send_with_revocation(message):
+            nonlocal connected
+            if message["type"] == "http.response.body" and message.get("body"):
+                assert not connected, "The revoked stream sent another frame"
+                assert message["body"] == b": connected\n\n"
+                assert engine.pool.checkedout() == 0
+                connected = True
+                async with sessionmaker() as session:
+                    user_id = await session.scalar(
+                        text("SELECT user_id FROM sessions WHERE id = :id"), {"id": session_id}
+                    )
+                    await session.execute(
+                        text(revoke_sql),
+                        {"workspace": workspace, "user": user_id, "session": session_id},
+                    )
+                    await session.commit()
+                if publish_event:
+                    bus.publish(workspace, SseMessage(event="task-42"))
+            await send(message)
+
+        await main.app(scope, receive, send_with_revocation)
+
+    transport = httpx.ASGITransport(app=revoke_after_connect)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test", cookies={"session": token}
+    ) as client:
+        response = await asyncio.wait_for(client.get("/admin/events"), timeout=5)
+
+    assert response.status_code == 200
+    assert response.content == b": connected\n\n"
+    assert bus.subscriber_count(workspace) == 0
+
+
+@pytest.mark.asyncio
+async def test_events_isolation_cross_workspace(monkeypatch, stream_session):
     """Messages published in another workspace do not reach the subscribed client."""
     from orcaster_server import main as main_module
     from orcaster_server.api.admin_ui import admin_events
@@ -235,7 +332,7 @@ async def test_events_isolation_cross_workspace(monkeypatch):
 
     asyncio.create_task(publish_other())
 
-    streaming_resp = await admin_events(mock_request, mock_ctx)
+    streaming_resp = await admin_events(mock_request, mock_ctx, stream_session)
 
     received = b""
 
@@ -259,7 +356,7 @@ async def test_events_isolation_cross_workspace(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_events_endpoint_sends_keepalive(monkeypatch):
+async def test_events_endpoint_sends_keepalive(monkeypatch, stream_session):
     """The generator emits `: ping` when there are no messages after the heartbeat."""
     from orcaster_server import main as main_module  # noqa: F401
     from orcaster_server.api.admin_ui import admin_events
@@ -278,7 +375,7 @@ async def test_events_endpoint_sends_keepalive(monkeypatch):
     mock_ctx.workspace_id = workspace_id
 
     # Publish nothing: after 1s the keepalive ping must arrive.
-    streaming_resp = await admin_events(mock_request, mock_ctx)
+    streaming_resp = await admin_events(mock_request, mock_ctx, stream_session)
 
     received = b""
 
