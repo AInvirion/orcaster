@@ -18,10 +18,11 @@ teardown() {
 # make_tgz NAME FILE... / make_zip NAME FILE...: archive FILEs from the stage dir.
 make_tgz() { local n="$1"; shift; tar -czf "$DIST/$n" -C "$T/stage" "$@"; }
 make_zip() { local n="$1"; shift; (cd "$T/stage" && zip -q "$DIST/$n" "$@"); }
-# make_components: the three component files of 1.2.3.
+# make_components: both bundles and wheels for 1.2.3.
 make_components() {
     local n
-    for n in orcaster-server-1.2.3.tar.gz orcaster-worker-1.2.3.tar.gz orcaster_worker-1.2.3-py3-none-any.whl; do
+    for n in orcaster-server-1.2.3.tar.gz orcaster-worker-1.2.3.tar.gz \
+        orcaster_server-1.2.3-py3-none-any.whl orcaster_worker-1.2.3-py3-none-any.whl; do
         printf 'content of %s\n' "$n" >"$COMP/$n"
     done
 }
@@ -169,6 +170,27 @@ drop_from_sums() {
     run bash "$SCRIPT" "$DIST" 1.2.3 "$COMP"
     [ "$status" -eq 1 ]
     [[ "$output" == *"orcaster_worker-1.2.3-py3-none-any.whl is not listed"* ]]
+}
+
+@test "check-archives: a missing server wheel fails" {
+    good_release
+    rm "$COMP/orcaster_server-1.2.3-py3-none-any.whl"
+    run bash "$SCRIPT" "$DIST" 1.2.3 "$COMP"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"missing $COMP/orcaster_server-1.2.3-py3-none-any.whl"* ]]
+}
+
+@test "check-archives: the server wheel must match its checksum" {
+    good_release
+    drop_from_sums 'orcaster_server-'
+    run bash "$SCRIPT" "$DIST" 1.2.3 "$COMP"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"orcaster_server-1.2.3-py3-none-any.whl is not listed"* ]] || return 1
+    sums
+    printf 'changed\n' >"$COMP/orcaster_server-1.2.3-py3-none-any.whl"
+    run bash "$SCRIPT" "$DIST" 1.2.3 "$COMP"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"checksum of orcaster_server-1.2.3-py3-none-any.whl does not match"* ]]
 }
 
 @test "check-archives: a wrong checksum of a component fails" {

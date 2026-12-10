@@ -62,9 +62,12 @@ BASE_ENV_PASSTHROUGH: tuple[str, ...] = (
     "PYTHONUNBUFFERED",
 )
 
-# Egress proxy names. With egress isolation the worker environment carries the proxy
-# in the uppercase names; a strict task gets all six names (both cases) injected from
-# those uppercase values, declared or not. ALL_PROXY and GIT_* are never injected.
+# Egress proxy names. With egress isolation (`make up client` sets
+# ORCH_EGRESS_ISOLATION=1) the worker environment carries the sidecar proxy in the
+# uppercase names; a strict task gets all six names (both cases) injected from those
+# uppercase values, declared or not. Without that marker an ordinary proxy of the
+# worker (possibly with credentials) reaches a strict task only when declared.
+# ALL_PROXY and GIT_* are never injected.
 PROXY_ENV_NAMES: tuple[str, ...] = ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY")
 PROXY_ENV_NAMES_LOWER: tuple[str, ...] = tuple(n.lower() for n in PROXY_ENV_NAMES)
 _PROXY_NAMES_ALL = frozenset(PROXY_ENV_NAMES + PROXY_ENV_NAMES_LOWER)
@@ -294,14 +297,16 @@ def is_reserved_env_name(name: str) -> bool:
 
 
 def egress_proxy_active(src: Mapping[str, str]) -> bool:
-    """True when the worker environment carries a proxy (egress isolation on)."""
-    return bool(src.get("HTTPS_PROXY") or src.get("HTTP_PROXY"))
+    """The launcher enabled the sidecar and supplied a routing proxy."""
+    return src.get("ORCH_EGRESS_ISOLATION") == "1" and bool(
+        src.get("HTTPS_PROXY") or src.get("HTTP_PROXY")
+    )
 
 
 def proxy_env(src: Mapping[str, str]) -> dict[str, str]:
     """Proxy variables injected into every strict task, both cases.
 
-    Empty without a proxy in ``src``. The lowercase values come from the
+    Empty without the sidecar marker and a proxy in ``src``. The lowercase values come from the
     uppercase worker values, never from a lowercase name in ``src``: on a host with
     several workers each has its own proxy while ``EXTRA_ENV`` is shared, so a
     lowercase value could point a task to the proxy (and allowlist) of another worker."""
@@ -327,13 +332,15 @@ def warn_lowercase_proxy_mismatch(*, source: Mapping[str, str] | None = None) ->
     src = os.environ if source is None else source
     differing = [n for n in PROXY_ENV_NAMES_LOWER if n in src and src[n] != src.get(n.upper())]
     for name in differing:
+        if egress_proxy_active(src) and name.upper() in src:
+            behavior = f"strict tasks use {name.upper()} unless they declare {name}"
+        else:
+            behavior = f"strict tasks receive {name} only if they declare it"
         log.warning(
-            "startup: %s differs from %s in the worker environment; tasks get the "
-            "lowercase proxy names from the uppercase values (not injected from %s "
-            "unless a task declares it)",
+            "startup: %s differs from %s in the worker environment. %s",
             name,
             name.upper(),
-            name,
+            behavior,
         )
     return differing
 
@@ -352,8 +359,7 @@ def warn_undeclared_proxy(
     if _PROXY_NAMES_ALL.intersection(declared):
         return False
     log.warning(
-        "task_id=%s task_env declares none of the egress proxy variables; the worker "
-        "injects them anyway, the declaration can be dropped or kept",
+        "task_id=%s the worker supplied the undeclared egress proxy variables",
         task_id,
     )
     return True

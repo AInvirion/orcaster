@@ -98,7 +98,9 @@ async def test_set_list_delete_per_scope_and_audit(db_session: AsyncSession) -> 
     m1b = await _set(db_session, ring, "GH", "w1-value-2", uid, worker_id=w1)
     await db_session.commit()
     assert m1b.created_at == m1.created_at
-    assert m1b.fingerprint == ring.fingerprint("w1-value-2")
+    assert m1b.fingerprint == ring.fingerprint(
+        "w1-value-2", workspace_id=DEFAULT_WORKSPACE_ID, name="GH"
+    )
     rows = (
         await db_session.execute(text("SELECT count(*) FROM task_secrets WHERE name = 'GH'"))
     ).scalar_one()
@@ -112,7 +114,9 @@ async def test_set_list_delete_per_scope_and_audit(db_session: AsyncSession) -> 
         ("GH", "worker-a"),
         ("GH", "worker-b"),
     ]
-    assert listed[1].fingerprint == ring.fingerprint("wide-value")
+    assert listed[1].fingerprint == ring.fingerprint(
+        "wide-value", workspace_id=DEFAULT_WORKSPACE_ID, name="GH"
+    )
 
     # Deleting without a worker deletes only the workspace row; with a worker, only its own.
     assert await service.delete_secret(

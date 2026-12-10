@@ -1123,6 +1123,7 @@ def test_describe_env_sources_render_keeps_the_server_token_unbounded_and_unchan
 # --- egress proxy injection (#68) ---
 
 PROXY_SRC = {
+    "ORCH_EGRESS_ISOLATION": "1",
     "PATH": "/usr/bin",
     "HTTPS_PROXY": "http://proxy-a:3128",
     "HTTP_PROXY": "http://proxy-a:3128",
@@ -1136,6 +1137,21 @@ SIX = {
     "http_proxy": "http://proxy-a:3128",
     "no_proxy": "localhost,10.0.0.1",
 }
+
+
+@pytest.mark.parametrize("marker", [None, "0"])
+def test_ordinary_worker_proxy_requires_explicit_declaration(marker, caplog):
+    src = {"HTTPS_PROXY": "http://user:example@corporate.test"}
+    if marker is not None:
+        src["ORCH_EGRESS_ISOLATION"] = marker
+    assert build_scrubbed_base_env([], source=src) == {}
+    assert describe_env_sources([], source=src).worker_env == ()
+    assert not warn_undeclared_proxy([], task_id="t", source=src)
+    assert not caplog.records
+    assert build_scrubbed_base_env(["HTTPS_PROXY"], source=src) == {
+        "HTTPS_PROXY": src["HTTPS_PROXY"]
+    }
+    assert missing_declared_names(["https_proxy"], source=src) == (["https_proxy"], 0)
 
 
 def test_strict_task_without_declaration_gets_all_six_proxy_names():
@@ -1212,6 +1228,21 @@ def test_warn_lowercase_proxy_mismatch_names_variable_not_value(caplog):
     assert len(caplog.records) == 1
     text = caplog.text
     assert "http_proxy" in text and "secret-b" not in text
+    assert caplog.records[0].getMessage() == (
+        "startup: http_proxy differs from HTTP_PROXY in the worker environment. "
+        "strict tasks use HTTP_PROXY unless they declare http_proxy"
+    )
+
+
+def test_warn_lowercase_proxy_mismatch_without_uppercase_promises_no_injection(caplog):
+    src = {"ORCH_EGRESS_ISOLATION": "1", "http_proxy": "http://secret-b:3128"}
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert warn_lowercase_proxy_mismatch(source=src) == ["http_proxy"]
+    assert [r.getMessage() for r in caplog.records] == [
+        "startup: http_proxy differs from HTTP_PROXY in the worker environment. "
+        "strict tasks receive http_proxy only if they declare it"
+    ]
+    assert build_scrubbed_base_env([], source=src) == {}
 
 
 def test_warn_lowercase_proxy_mismatch_silent_when_equal(caplog):
