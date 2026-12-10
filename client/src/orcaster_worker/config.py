@@ -15,7 +15,7 @@ import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import dotenv_values
 from pydantic import Field, HttpUrl, SecretStr, field_validator, model_validator
@@ -29,6 +29,7 @@ from orcaster_worker.egress import parse_egress_key
 # (= /var/lib/orcaster/cache). Consistent with `uv_cache_dir`, which lives
 # under `/var/cache/orcaster/uv`.
 _DEFAULT_CACHE_ROOT = Path("/var/cache/orcaster")
+_TASK_UID_CACHE_ROOT = Path("/var/cache/orcaster-task")
 
 # Capability name usable in an `eligibility` requirement. Copy of
 # `CAPABILITY_NAME_PATTERN` in `server/orcaster_server/eligibility.py`: the client does not
@@ -142,6 +143,8 @@ class Settings(BaseSettings):
         # `--config-path`) leaves it in the container log.
         hide_input_in_errors=True,
     )
+
+    task_isolation: Literal["off", "uid"] = "off"
 
     # Server
     server_url: HttpUrl = Field(
@@ -558,7 +561,9 @@ class Settings(BaseSettings):
         (the dedicated cache volume, NOT the data volume
         ``<state_dir>/cache``).
         """
-        return self.cache_root if self.cache_root is not None else _DEFAULT_CACHE_ROOT
+        if self.cache_root is not None:
+            return self.cache_root
+        return _TASK_UID_CACHE_ROOT if self.task_isolation == "uid" else _DEFAULT_CACHE_ROOT
 
     @property
     def resolved_claim_min_free_fraction(self) -> float:

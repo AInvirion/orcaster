@@ -358,7 +358,7 @@ EOF
 @test "purge-client also deletes the worker's allowlist volume" {
     run make -n purge-client
     [ "$status" -eq 0 ]
-    assert_contains "$output" "for v in orcaster-data orcaster-cache orcaster-egress-vol;"
+    assert_contains "$output" "for v in orcaster-data orcaster-cache orcaster-cache-uid orcaster-egress-vol;"
 }
 
 @test "purge-client does not delete the egress networks, which are shared" {
@@ -375,7 +375,7 @@ EOF
     run make -n purge-client N=2
     [ "$status" -eq 0 ]
     assert_contains "$output" "^(orcaster-worker-2|orcaster-proxy-2)$"
-    assert_contains "$output" "for v in orcaster-data-2 orcaster-cache-2 orcaster-egress-vol-2;"
+    assert_contains "$output" "for v in orcaster-data-2 orcaster-cache-2 orcaster-cache-2-uid orcaster-egress-vol-2;"
     # Deliberately WITHOUT the `(-[0-9]+)?` of down-client ALL=1: purge is
     # destructive and its volumes are per-N, so sweeping the containers of all
     # the workers while deleting only one's volumes would leave the rest's data

@@ -51,6 +51,160 @@ mk() { make -C "$REPO_ROOT" "$@" 2>&1; }
     assert_out "$output" "--env-file $HOST/env "
 }
 
+@test "worker-config: default and explicit off retain the existing container flags and volumes" {
+    : > "$HOST/server-ed25519.pub"
+    for config in '' 'ORCH_TASK_ISOLATION=off'; do
+        printf '%s\n' "$config" > "$HOST/env.1"
+        run mk -n up client N=1 "${HOSTARGS[@]}"
+        [ "$status" -eq 0 ]
+        assert_out "$output" "--cap-drop=ALL"
+        assert_out "$output" "--security-opt=no-new-privileges"
+        refute_out "$output" "--cap-add"
+        assert_out "$output" "-v orcaster-data-1:/var/lib/orcaster "
+        assert_out "$output" "-v orcaster-cache-1:/var/cache/orcaster "
+        refute_out "$output" "orcaster-cache-1-uid"
+    done
+}
+
+@test "worker-config: UID mode adds only SETUID and SETGID and migrates the existing data volume" {
+    : > "$HOST/server-ed25519.pub"
+    printf 'ORCH_TASK_ISOLATION=uid\n' > "$HOST/env.1"
+    run mk -n up client N=1 "${HOSTARGS[@]}"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "--cap-drop=ALL"
+    assert_out "$output" "--security-opt=no-new-privileges"
+    assert_out "$output" "--cap-add=SETUID --cap-add=SETGID"
+    refute_out "$output" "--cap-add=KILL"
+    assert_out "$output" "-v orcaster-data-1:/var/lib/orcaster:U "
+    assert_out "$output" "-v orcaster-cache-1-uid:/var/cache/orcaster-task "
+    refute_out "$output" "-v orcaster-cache-1:/var/cache/orcaster "
+}
+
+# The root filesystem is read-only and UID mode does not mount
+# /var/cache/orcaster, so the worker's own TMPDIR cannot stay there: startup
+# creates the directory and would die with EROFS before loading credentials.
+# In UID mode it lives in the worker's private $HOME tmpfs (mode 0700, worker
+# uid), which the task UID cannot traverse.
+@test "worker-config: TMPDIR is writable in each mode (cache volume by default, private tmpfs in UID mode)" {
+    : > "$HOST/server-ed25519.pub"
+    printf 'ORCH_TASK_ISOLATION=off\n' > "$HOST/env.1"
+    run mk -n up client N=1 "${HOSTARGS[@]}"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "-e TMPDIR=/var/cache/orcaster/tmp "
+    refute_out "$output" "TMPDIR=/home/orcaster/tmp"
+
+    printf 'ORCH_TASK_ISOLATION=uid\n' > "$HOST/env.1"
+    run mk -n up client N=1 "${HOSTARGS[@]}"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "-e TMPDIR=/home/orcaster/tmp "
+    refute_out "$output" "TMPDIR=/var/cache/orcaster"
+    assert_out "$output" "--mount type=tmpfs,dst=/home/orcaster,tmpfs-size=256m,tmpfs-mode=0700,U=true"
+}
+
+# Make must select the same mode that the worker receives through
+# `podman run --env-file`. Podman trims the leading whitespace of each line,
+# drops a trailing CR, skips comments, keeps the value verbatim and applies the
+# LAST assignment. A bare name (or a `PREFIX*` glob) imports the value from the
+# environment of the caller. Each case below was measured against
+# `podman run --env-file` (podman 6.0.2).
+uid_flags() {
+    assert_out "$1" "--cap-add=SETUID --cap-add=SETGID"
+    assert_out "$1" "-v orcaster-data-1:/var/lib/orcaster:U "
+    assert_out "$1" "-v orcaster-cache-1-uid:/var/cache/orcaster-task "
+}
+
+off_flags() {
+    refute_out "$1" "--cap-add"
+    refute_out "$1" "ORCH_TASK_ISOLATION=uid"
+    assert_out "$1" "-v orcaster-data-1:/var/lib/orcaster "
+    assert_out "$1" "-v orcaster-cache-1:/var/cache/orcaster "
+    refute_out "$1" "orcaster-cache-1-uid"
+}
+
+@test "worker-config: an indented UID assignment selects UID mode, as Podman reads it" {
+    : > "$HOST/server-ed25519.pub"
+    for config in '  ORCH_TASK_ISOLATION=uid\n' '\tORCH_TASK_ISOLATION=uid\n'; do
+        # shellcheck disable=SC2059
+        printf "$config" > "$HOST/env.1"
+        run mk -n up client N=1 "${HOSTARGS[@]}"
+        [ "$status" -eq 0 ]
+        uid_flags "$output"
+    done
+}
+
+@test "worker-config: a CRLF env file selects the same mode as Podman" {
+    : > "$HOST/server-ed25519.pub"
+    printf 'ORCH_TASK_ISOLATION=uid\r\n' > "$HOST/env.1"
+    run mk -n up client N=1 "${HOSTARGS[@]}"
+    [ "$status" -eq 0 ]
+    uid_flags "$output"
+
+    printf 'ORCH_TASK_ISOLATION=uid\r\nORCH_TASK_ISOLATION=off\r\n' > "$HOST/env.1"
+    run mk -n up client N=1 "${HOSTARGS[@]}"
+    [ "$status" -eq 0 ]
+    off_flags "$output"
+}
+
+@test "worker-config: the last assignment wins, including an indented rollback to off" {
+    : > "$HOST/server-ed25519.pub"
+    printf 'ORCH_TASK_ISOLATION=uid\n  ORCH_TASK_ISOLATION=off\n' > "$HOST/env.1"
+    run mk -n up client N=1 "${HOSTARGS[@]}"
+    [ "$status" -eq 0 ]
+    off_flags "$output"
+
+    printf 'ORCH_TASK_ISOLATION=off\n\tORCH_TASK_ISOLATION=uid\n' > "$HOST/env.1"
+    run mk -n up client N=1 "${HOSTARGS[@]}"
+    [ "$status" -eq 0 ]
+    uid_flags "$output"
+
+    printf 'ORCH_TASK_ISOLATION=uid\nORCH_TASK_ISOLATION=\n' > "$HOST/env.1"
+    run mk -n up client N=1 "${HOSTARGS[@]}"
+    [ "$status" -eq 0 ]
+    off_flags "$output"
+}
+
+@test "worker-config: comments and values that Podman does not deliver as 'uid' keep the default flags" {
+    : > "$HOST/server-ed25519.pub"
+    for config in \
+        '#ORCH_TASK_ISOLATION=uid\n' \
+        '  # ORCH_TASK_ISOLATION=uid\n' \
+        'ORCH_TASK_ISOLATION="uid"\n' \
+        'ORCH_TASK_ISOLATION=uid  \n' \
+        'ORCH_TASK_ISOLATION= uid\n' \
+        'ORCH_TASK_ISOLATION =uid\n' \
+        'export ORCH_TASK_ISOLATION=uid\n' \
+        'XORCH_TASK_ISOLATION=uid\n'; do
+        # shellcheck disable=SC2059
+        printf "$config" > "$HOST/env.1"
+        run mk -n up client N=1 "${HOSTARGS[@]}"
+        [ "$status" -eq 0 ]
+        off_flags "$output"
+    done
+}
+
+@test "worker-config: a bare name or a glob takes the mode from the environment, as Podman does" {
+    : > "$HOST/server-ed25519.pub"
+    for line in 'ORCH_TASK_ISOLATION' 'ORCH_TASK_*' '*'; do
+        printf 'ORCH_TASK_ISOLATION=off\n%s\n' "$line" > "$HOST/env.1"
+        ORCH_TASK_ISOLATION=uid run mk -n up client N=1 "${HOSTARGS[@]}"
+        [ "$status" -eq 0 ]
+        uid_flags "$output"
+
+        printf 'ORCH_TASK_ISOLATION=uid\n%s\n' "$line" > "$HOST/env.1"
+        ORCH_TASK_ISOLATION=off run mk -n up client N=1 "${HOSTARGS[@]}"
+        [ "$status" -eq 0 ]
+        off_flags "$output"
+
+        # Not set in the environment: the earlier assignment stays.
+        (
+            unset ORCH_TASK_ISOLATION
+            run mk -n up client N=1 "${HOSTARGS[@]}"
+            [ "$status" -eq 0 ]
+            uid_flags "$output"
+        )
+    done
+}
+
 @test "worker-config: ORCH_HOST comes from the same env file as --env-file" {
     printf 'ORCH_BASE_URL=https://orch.example:8443/x\n' > "$HOST/env.1"
     : > "$HOST/server-ed25519.pub"

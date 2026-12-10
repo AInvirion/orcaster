@@ -85,6 +85,12 @@ This project versions the system as a whole (server + client + CLI) under a sing
   access check itself fails (for example, a database error), the open response
   is aborted, so a client sees a failed transfer and not a complete-looking
   partial log (#98).
+- Workers can opt in to `ORCH_TASK_ISOLATION=uid` to separate task processes
+  from the worker credential in `state.json`. Keep
+  `ORCH_ENFORCE_ISOLATION=true` and recreate the worker with `make up client`
+  (or rerun `run-fleet.sh` after setting it in `EXTRA_ENV`). Recreation
+  reapplies ownership to the existing data volume and preserves enrollment.
+  The setting defaults to `off` (#88).
 - Consuming an invitation (signed-in join or new account registration) answers
   `410` when its issuer is no longer an enabled owner of the workspace or their
   account is locked (#97).

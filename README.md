@@ -455,13 +455,36 @@ and aborts otherwise. For a private plugin repository on GitHub,
 `PLUGIN_GIT_TOKEN_FILE` names a root-only file with a read-only token; see
 `setup-scripts/debian13/setup.env.example`.
 
+## Opt-in worker credential isolation
+
+Set `ORCH_TASK_ISOLATION=uid` to run task commands and dependency builds as
+UID 1001. The worker stays on UID 1000 and keeps `state.json` private.
+This setting defaults to `off` and requires `ORCH_ENFORCE_ISOLATION=true`.
+The rootless Podman user namespace must map UIDs and GIDs 1000 and 1001.
+
+- For a standalone worker, add the unquoted setting to its worker env file and
+  recreate the container with `make up client`.
+- For a fleet, add the setting to `EXTRA_ENV` in the host's `setup.env`,
+  set `ORCH_ENFORCE_ISOLATION=true`, and rerun `run-fleet.sh`.
+
+Recreating the worker reapplies ownership to its existing data volume and
+preserves enrollment. Tasks use a separate `-uid` cache volume, so caches
+start empty in UID mode. The worker's own temporary directory moves to its
+private home tmpfs, which the task UID cannot enter. `make up client` reads
+the setting the way Podman reads the env file: leading whitespace is ignored
+and the last assignment wins. Point explicit cache overrides at a directory owned
+by the task UID and keep the uv cache under that root. To revert, remove the
+setting or set it to `off` and recreate the worker using the same procedure.
+The worker resumes using its previous cache volume.
+
 ## Known limitations
 
 - **Egress isolation is not a full boundary.** The worker signs each task's
   egress allowlist with a per-worker key, so a task cannot add a host to it;
   a task can still delete its own list, or replay a signed list of an earlier
-  task on the same worker and reach the hosts that task declared. Task code runs with the worker's uid, so it can read
-  the worker credential in `state.json`.
+  task on the same worker and reach the hosts that task declared.
+- **Workers share their UID with tasks by default.** A task on a worker with
+  `ORCH_TASK_ISOLATION=off` can read the worker credential in `state.json`.
 - **Strict isolation is the default.** The code default of
   `ORCH_ENFORCE_ISOLATION` is `true`, and `client/.env.example` and the worker
   installer set it explicitly. A worker with `ORCH_ENFORCE_ISOLATION=false` runs

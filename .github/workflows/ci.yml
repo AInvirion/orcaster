@@ -285,6 +285,34 @@ jobs:
       - name: Tests (pytest)
         run: uv run pytest
 
+  # The unit tests call worker helpers directly, so they cannot see a container
+  # that fails to start or a task that can read the worker credential. This job
+  # recreates a real worker from the default mode to ORCH_TASK_ISOLATION=uid
+  # with `make up client` (generated flags, image entrypoint, same data volume)
+  # in the runner's rootless Podman, against a stub server.
+  worker-task-uid:
+    name: worker (task UID upgrade, rootless Podman)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: client/uv.lock
+          python-version: "3.13"
+
+      - name: Podman version
+        run: |
+          podman --version
+          podman info --format 'rootless={{.Host.Security.Rootless}}'
+
+      - name: Upgrade a worker to UID isolation
+        run: client/scripts/task-uid-upgrade-smoke.sh
+
   bats:
     name: bats (shell tests)
     runs-on: ubuntu-latest

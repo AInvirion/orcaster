@@ -982,6 +982,24 @@ Environment variables recognized by the script:
 | `SKIP_SERVER` | — | If defined, skips migrations and server startup (assumes it is already running). |
 | `WORKER_NETWORK_MODE` | — | If `host`, the worker is started with `--network host` (useful in CI). |
 
+### Task UID upgrade smoke test
+
+The `scripts/task-uid-upgrade-smoke.sh` script upgrades a worker from the
+default mode to `ORCH_TASK_ISOLATION=uid` the way an operator does. It creates
+the container twice with `make up client` on the same data volume, against a
+stub server that signs tasks. It checks that the upgraded worker starts through
+its normal entrypoint, keeps its enrollment, runs the task as UID 1001, denies
+it `state.json` with a permission error and uploads a required artifact. CI
+runs it in rootless Podman.
+
+```bash
+# From the repository root; needs rootless Podman, make and uv
+client/scripts/task-uid-upgrade-smoke.sh
+```
+
+It runs with `EGRESS_ISOLATION=0`, because the stub server speaks plain http
+and the egress sidecar only tunnels https.
+
 ---
 
 ## Known limitations
