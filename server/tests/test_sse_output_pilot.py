@@ -16,6 +16,7 @@ from httpx import AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from orcaster_server.schemas.tasks import TaskCompleteRequest
 from tests.conftest import mint_token_via_app
 
 # ---------------------------------------------------------------------------
@@ -234,11 +235,10 @@ async def test_task_complete_handler_emits_execution_notify(monkeypatch):
     session.commit = AsyncMock()
 
     worker = SimpleNamespace(id="w-1", workspace_id="ws-A")
-    body = SimpleNamespace(
-        lease_token="lease-xyz",
+    body = TaskCompleteRequest(
+        lease_token="11111111-1111-1111-1111-111111111111",
         status="failed",
         exit_code=1,
-        cancelled_reason=None,
     )
 
     await tasks_module.task_complete(task_id=7, body=body, worker=worker, session=session)
@@ -282,11 +282,10 @@ async def test_task_complete_handler_emits_execution_notify_on_auto_retry(monkey
     session.commit = AsyncMock()
 
     worker = SimpleNamespace(id="w-1", workspace_id="ws-A")
-    body = SimpleNamespace(
-        lease_token="lease-xyz",
+    body = TaskCompleteRequest(
+        lease_token="11111111-1111-1111-1111-111111111111",
         status="failed",
         exit_code=1,
-        cancelled_reason=None,
     )
 
     await tasks_module.task_complete(task_id=7, body=body, worker=worker, session=session)

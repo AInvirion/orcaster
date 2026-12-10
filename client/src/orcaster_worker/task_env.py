@@ -220,6 +220,29 @@ RESERVED_ENV_PREFIXES: tuple[str, ...] = (
 )
 RESERVED_ENV_SUFFIXES: tuple[str, ...] = ("_CA_BUNDLE",)
 
+# Names the worker removes from, or sets itself in, the command environment after
+# the required-names preflight: ``_build_env`` always removes ``PYTHONHOME``, and
+# ``main._prepare_cache_env`` overwrites the cache and artifacts names or drops
+# them when the cache directory cannot be prepared. A task cannot require them.
+# The server rejects them at write time; a parity test requires the list to be
+# identical to ``WORKER_REMOVABLE_ENV_NAMES`` in
+# ``server/orcaster_server/env_names.py``. The worker checks it again for rows
+# stored before that rule.
+WORKER_REMOVABLE_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "PYTHONHOME",
+        "ORCASTER_CACHE_DIR",
+        "TASKORCH_CACHE_DIR",
+        "HF_HOME",
+        "PIP_CACHE_DIR",
+        "XDG_CACHE_HOME",
+        "ORCASTER_ARTIFACTS_DIR",
+        "TASKORCH_ARTIFACTS_DIR",
+    }
+)
+# Names ``_build_env`` sets for every batch. A required one is always satisfied.
+WORKER_GENERATED_ENV_NAMES: frozenset[str] = frozenset({"PATH", "VIRTUAL_ENV"})
+
 
 def _denylisted(name: str) -> bool:
     return any(name.startswith(p) for p in ENV_DENYLIST_PREFIXES)
@@ -457,6 +480,8 @@ def missing_declared_names(
 
     - denylisted names are excluded first (they already have their own warning);
     - the empty string is skipped without being counted;
+    - ``WORKER_GENERATED_ENV_NAMES`` are skipped: ``_build_env`` sets them for
+      every batch, so they are never missing from the command environment;
     - a name that is injected (from the server or the worker) is not reported,
       whether or not it is a valid variable name;
     - what is not a valid variable name (the ENTIRE ``[A-Za-z_][A-Za-z0-9_]*``,
@@ -478,7 +503,7 @@ def missing_declared_names(
     seen: set[str] = set()
     invalid = 0
     for name in declared:
-        if _denylisted(name) or name == "":
+        if _denylisted(name) or name == "" or name in WORKER_GENERATED_ENV_NAMES:
             continue
         if _value_origin(name, src, server) is not None:
             continue
@@ -490,6 +515,38 @@ def missing_declared_names(
         seen.add(name)
         missing.append(name)
     return missing, invalid
+
+
+def required_env_names(payload: Mapping[str, object]) -> list[str] | None:
+    """Return the required names the preflight must find, or ``None`` if invalid.
+
+    Absent ``task_env_required`` returns ``[]``. The server validates the field at
+    write time, but rows stored before that rule are still delivered as-is, so the
+    worker applies the same rule: a list of strings, ``task_env`` a list of strings
+    too, and each entry a listable name (``_listable_name``: valid, without a token
+    prefix), outside the ``ORCH_*`` denylist and ``WORKER_REMOVABLE_ENV_NAMES``,
+    and declared in ``task_env``. Strict mode only injects declared names, so an
+    undeclared requirement would pass the preflight and still be absent from the
+    batch. ``WORKER_GENERATED_ENV_NAMES`` are accepted: ``missing_declared_names``
+    never reports them. The caller reports ``None`` without echoing any entry."""
+    if "task_env_required" not in payload:
+        return []
+    required = payload["task_env_required"]
+    declared = payload.get("task_env")
+    if not isinstance(required, list) or not isinstance(declared, list):
+        return None
+    if not all(isinstance(name, str) for name in [*required, *declared]):
+        return None
+    declared_set = set(declared)
+    for name in required:
+        if (
+            _listable_name(name) != name
+            or _denylisted(name)
+            or name in WORKER_REMOVABLE_ENV_NAMES
+            or name not in declared_set
+        ):
+            return None
+    return list(required)
 
 
 def warn_missing_declared(

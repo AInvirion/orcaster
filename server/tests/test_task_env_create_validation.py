@@ -98,7 +98,10 @@ async def _create_valid(client: AsyncClient, **body: Any) -> int:
 
 async def _submit(client: AsyncClient, route: str, task_env: Any) -> Response:
     """Sends `task_env` through the given route (the fork starts from a valid parent)."""
-    payload = {"commands": ["echo hi"], "task_env": task_env}
+    return await _submit_payload(client, route, {"commands": ["echo hi"], "task_env": task_env})
+
+
+async def _submit_payload(client: AsyncClient, route: str, payload: dict) -> Response:
     if route == "admin_create":
         return await client.post("/admin/tasks", json={"target": "1", "payload": payload})
     token, _ = await mint_pat_via_app()
@@ -126,6 +129,120 @@ def _assert_no_echo(resp: Response, *fragments: str) -> None:
         assert "ctx" not in err, err
     for fragment in fragments:
         assert fragment not in resp.text
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        (
+            {"task_env": ["OK"], "task_env_required": ["OK", MARK]},
+            "payload.task_env_required[1] must also be declared in payload.task_env",
+        ),
+        (
+            {"task_env": ["OK"], "task_env_required": ["OK", f"TOKEN={MARK}"]},
+            "payload.task_env_required[1] is not a valid environment variable name",
+        ),
+        (
+            {"task_env_required": [MARK]},
+            "payload.task_env_required[0] requires payload.task_env",
+        ),
+        (
+            {"task_env": None, "task_env_required": []},
+            "payload.task_env_required requires payload.task_env",
+        ),
+        (
+            {"task_env": ["OK"], "task_env_required": None},
+            "payload.task_env_required must be a list of strings",
+        ),
+        (
+            {"task_env": ["OK", "PYTHONHOME"], "task_env_required": ["OK", "PYTHONHOME"]},
+            "payload.task_env_required[1] may not require a variable the worker can remove",
+        ),
+        (
+            {"task_env": ["HF_HOME"], "task_env_required": ["HF_HOME"]},
+            "payload.task_env_required[0] may not require a variable the worker can remove",
+        ),
+    ],
+    ids=[
+        "not-declared",
+        "invalid-name",
+        "no-task-env",
+        "null-task-env",
+        "null-required",
+        "pythonhome",
+        "cache",
+    ],
+)
+async def test_task_env_required_rejected_without_echo(
+    authed_admin_client: AsyncClient, route: str, fields: dict, message: str
+) -> None:
+    resp = await _submit_payload(authed_admin_client, route, {"commands": ["echo hi"], **fields})
+    _assert_no_echo(resp, MARK)
+    assert message in resp.json()["detail"][0]["msg"]
+    if "the worker can remove" in message:
+        assert fields["task_env_required"][-1] not in resp.text
+
+
+@pytest.mark.parametrize("required", [[], ["API_TOKEN"], ["PATH", "VIRTUAL_ENV"]])
+async def test_task_env_required_is_stored(
+    authed_admin_client: AsyncClient, required: list[str]
+) -> None:
+    task_id = await _create_valid(
+        authed_admin_client,
+        payload={
+            "commands": ["echo hi"],
+            "task_env": ["API_TOKEN", "MODEL_PROVIDER", "PATH", "VIRTUAL_ENV"],
+            "task_env_required": required,
+        },
+    )
+    assert (await _stored_payload(task_id))["task_env_required"] == required
+
+
+@pytest.mark.parametrize(
+    ("completion_fields", "expected_status"),
+    [({"missing_required_env": True}, "failed"), ({}, "completed")],
+    ids=["preflight-failure", "command-outcome"],
+)
+async def test_only_command_exit_code_is_classified_as_outcome(
+    authed_admin_client: AsyncClient, completion_fields: dict, expected_status: str
+) -> None:
+    task_id = await _create_valid(
+        authed_admin_client,
+        payload={
+            "commands": ["echo hi"],
+            "task_env": ["MODEL_PROVIDER"],
+            "task_env_required": ["MODEL_PROVIDER"],
+            "outcomes": {"exit_codes": {"2": {"name": "no_result", "closes_as": "completed"}}},
+        },
+    )
+    reg = await authed_admin_client.post(
+        "/v1/workers/register", json={**REGISTER, "enrollment_token": await mint_token_via_app()}
+    )
+    assert reg.status_code == 200, reg.text
+    headers = {"X-API-Key": reg.json()["api_key"]}
+    worker_id = reg.json()["worker_id"]
+    poll = await authed_admin_client.post(
+        f"/v1/workers/{worker_id}/poll", headers=headers, json={"status": "idle"}
+    )
+    assert poll.status_code == 200, poll.text
+    lease = poll.json()["task"]
+    assert lease["task_id"] == task_id
+    result = await authed_admin_client.post(
+        f"/v1/tasks/{task_id}/complete",
+        headers=headers,
+        json={
+            "lease_token": lease["lease_token"],
+            "status": "failed",
+            "exit_code": 2,
+            **completion_fields,
+        },
+    )
+    assert result.status_code == 200, result.text
+    status = await _scalar(
+        "SELECT status FROM task_executions WHERE task_id = :id", {"id": task_id}
+    )
+    assert status == expected_status
 
 
 # --- the four creation routes -----------------------------------------------

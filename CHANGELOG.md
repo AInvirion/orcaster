@@ -26,9 +26,14 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ### Added
 
+- Tasks can declare `task_env_required` as a subset of `task_env`. The worker
+  fails before virtual environment setup with exit code 2 if a required name
+  is unavailable. Missing optional names still generate a warning. The server
+  rejects required names the worker removes or sets itself (`PYTHONHOME`, the
+  cache and artifacts names) and the field on reserved commands; the worker
+  applies the same checks to tasks stored earlier (#28).
 - Build and smoke-test the server wheel in CI. Include it with the
   checksummed GitHub release assets and document manual installation (#77).
-
 - Workspace owners manage members from the **Members** section of
   `/admin/workspaces`: change role (`owner`/`member`), disable and enable a
   member in that workspace only, and remove a member. Any member can leave a
@@ -122,6 +127,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
   `workspace_members.disabled_at` and the audit actions `remove_member`,
   `leave_workspace`, `disable_member`, `enable_member`, `change_member_role`,
   `disable_user` and `enable_user` (target kinds `member` and `user`).
+- The server accepts `cryptography>=50,<52`. `TaskSecretsKeyring` now wraps a
+  `MultiFernet` instead of subclassing it: cryptography 51 reimplemented Fernet
+  in Rust and `MultiFernet` can no longer be subclassed, so the server failed
+  to import. Tokens are unchanged; stored task secrets and share-link URLs
+  still decrypt.
 
 ## [2.0.2] - 2026-12-05
 
