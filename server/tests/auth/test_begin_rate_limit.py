@@ -581,6 +581,52 @@ async def test_x_forwarded_for_from_trusted_proxy_keys_the_real_client(limiter):
 
 
 @pytest.mark.asyncio
+async def test_single_value_forwarded_by_caddy_is_the_request_client_host(limiter):
+    # Behind a CDN, Caddy is configured with trusted_proxies for the edge and
+    # `header_up X-Forwarded-For {client_ip}`: uvicorn receives exactly one value,
+    # the real client, from its only trusted peer (Caddy on loopback).
+    from orcaster_server.main import app
+
+    seen: list[str] = []
+
+    async def spy(scope, receive, send):
+        if scope["type"] == "http":
+            seen.append(scope["client"][0])
+        await app(scope, receive, send)
+
+    asgi = ProxyHeadersMiddleware(spy, trusted_hosts="127.0.0.1")
+    async with AsyncClient(
+        transport=ASGITransport(app=asgi, client=("127.0.0.1", 50000)),
+        base_url="http://test",
+        headers={"X-Forwarded-For": "203.0.113.9"},
+    ) as caddy:
+        assert (await caddy.post("/auth/login/begin")).status_code == 200
+    assert seen == ["203.0.113.9"]
+
+
+@pytest.mark.asyncio
+async def test_client_supplied_leftmost_forwarded_value_does_not_change_the_key(limiter):
+    # Header chain as an edge that appends the client address would send it:
+    # "<client-controlled>, <real client>". The key is the rightmost address that
+    # is not a trusted peer, so rotating the leftmost value gives no new bucket.
+    async with _client("127.0.0.1", trusted="127.0.0.1") as proxy:
+        for i in range(3):
+            res = await proxy.post(
+                "/auth/login/begin",
+                headers={"X-Forwarded-For": f"198.51.100.{i + 10}, 203.0.113.9"},
+            )
+            assert res.status_code == 200
+        res = await proxy.post(
+            "/auth/login/begin",
+            headers={"X-Forwarded-For": "198.51.100.99, 203.0.113.9"},
+        )
+        assert res.status_code == 429
+        # The address the client claimed on the left was never charged.
+        res = await proxy.post("/auth/login/begin", headers={"X-Forwarded-For": "198.51.100.10"})
+        assert res.status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_flood_does_not_evict_a_victims_pending_challenge(limiter, db_session):
     from orcaster_server.main import _auth
 

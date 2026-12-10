@@ -330,8 +330,43 @@ jobs:
       - name: CLA auto-sign script
         run: bats .github/scripts/cla-auto-sign.bats
 
+      # Real Caddy for the 06-caddy tests that validate and run the generated
+      # Caddyfile (#82): a recent release and 2.8, the minimum that
+      # TRUSTED_PROXY_RANGES needs. Pinned by version and by the SHA-512 of the
+      # release archive (caddy_<version>_checksums.txt of each release).
+      - name: Install Caddy 2.8.4 and 2.11.9
+        run: |
+          install_caddy() {
+            local v="$1" sum="$2" dir="$RUNNER_TEMP/caddy-$1"
+            mkdir -p "$dir"
+            curl -fsSL -o "$dir/caddy.tar.gz" \
+              "https://github.com/caddyserver/caddy/releases/download/v${v}/caddy_${v}_linux_amd64.tar.gz"
+            echo "${sum}  $dir/caddy.tar.gz" | sha512sum -c -
+            tar -xzf "$dir/caddy.tar.gz" -C "$dir" caddy
+            "$dir/caddy" version
+          }
+          install_caddy 2.8.4 b8bec15d14fb033562af9f207850027bcbaa1f891edc9efe00d38bf39e1bf9944f8b6b8eba041ddd4c171cd70c905174c704d705be2f23bc678fe1eaf37a2485
+          install_caddy 2.11.9 0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75
+
+      # The Caddy integration tests run a probe app under uvicorn that imports
+      # the server's rate-limit key function.
+      - name: Sync server dependencies for the Caddy integration tests
+        working-directory: server
+        run: uv sync --frozen
+
       - name: setup-scripts/debian13
+        env:
+          REAL_CADDY: ${{ runner.temp }}/caddy-2.11.9/caddy
+          ORCASTER_REQUIRE_REAL_CADDY: "1"
+          ORCASTER_SERVER_PYTHON: ${{ github.workspace }}/server/.venv/bin/python
         run: bats setup-scripts/debian13/tests
+
+      - name: setup-scripts/debian13 (real Caddy 2.8.4, the minimum)
+        env:
+          REAL_CADDY: ${{ runner.temp }}/caddy-2.8.4/caddy
+          ORCASTER_REQUIRE_REAL_CADDY: "1"
+          ORCASTER_SERVER_PYTHON: ${{ github.workspace }}/server/.venv/bin/python
+        run: bats --filter 'real caddy' setup-scripts/debian13/tests/test_server_setup.bats
 
   actions-pinned:
     name: actions pinned by SHA
