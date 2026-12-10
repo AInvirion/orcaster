@@ -24,6 +24,15 @@ This project versions the system as a whole (server + client + CLI) under a sing
   names. No change without egress isolation or for tasks without `task_env`.
   (#68)
 
+- Invitation pages and accept routes (`GET /auth/accept/{token}`,
+  `POST /auth/accept/{token}/join`, and `register/complete`) no longer return
+  `500` when `invitations.expires_at` holds PostgreSQL `'infinity'` or
+  `'-infinity'` (decoded by asyncpg as naive `datetime.max` / `datetime.min`).
+  Centralizes the expiry check in `is_expired()` so naive timestamps are treated
+  as UTC before comparison (`'infinity'` never expires; `'-infinity'` is
+  expired and refused with `410` or minimal disclosure). Thanks to
+  @RAMKISHORMB for the fix. (#48, #116)
+
 ### Added
 
 - Tasks can declare `task_env_required` as a subset of `task_env`. The worker
@@ -150,16 +159,6 @@ This project versions the system as a whole (server + client + CLI) under a sing
   in Rust and `MultiFernet` can no longer be subclassed, so the server failed
   to import. Tokens are unchanged; stored task secrets and share-link URLs
   still decrypt.
-
-### Fixed
-
-- Invitation pages and accept routes (`GET /auth/accept/{token}`,
-  `POST /auth/accept/{token}/join`, and `register/complete`) no longer return
-  `500` when `invitations.expires_at` holds PostgreSQL `'infinity'` or
-  `'-infinity'` (decoded by asyncpg as naive `datetime.max` / `datetime.min`).
-  Centralizes the expiry check in `is_expired()` so naive timestamps are treated
-  as UTC before comparison (`'infinity'` never expires; `'-infinity'` is
-  expired and refused with `410` or minimal disclosure) (#48).
 
 ## [2.0.2] - 2026-12-05
 
