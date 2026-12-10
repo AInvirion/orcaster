@@ -1067,3 +1067,87 @@ async def test_accept_page_used_returns_410_without_workspace_data(
     assert "Used Corp" not in resp.text
     assert "used-label@example.com" not in resp.text
     assert "owner" not in resp.text
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL infinity / -infinity expires_at (issue #48)
+# ---------------------------------------------------------------------------
+
+
+async def _set_infinity_expiry(token: str, value: str) -> None:
+    from orcaster_server.auth.config import hash_token
+
+    sql = {
+        "infinity": (
+            "UPDATE invitations SET expires_at = 'infinity'::timestamptz WHERE token_hash = :h"
+        ),
+        "-infinity": (
+            "UPDATE invitations SET expires_at = '-infinity'::timestamptz WHERE token_hash = :h"
+        ),
+    }[value]
+    async with _sm()() as s:
+        await s.execute(text(sql), {"h": hash_token(token)})
+        await s.commit()
+
+
+@pytest.mark.asyncio
+async def test_accept_page_positive_infinity_renders_live_invitation(
+    app_client: AsyncClient,
+) -> None:
+    ws = await _create_workspace("Infinite Live Corp")
+    token = await _invite_with_label(ws, "live-inf@example.com", role="member")
+    await _set_infinity_expiry(token, "infinity")
+
+    resp = await app_client.get(f"/auth/accept/{token}")
+
+    assert resp.status_code == 200
+    assert (
+        _invite_target_text(resp.text) == "Invitation for: Workspace “Infinite Live Corp” as member"
+    )
+    assert _NEUTRAL_LINE not in resp.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("logged_in", [False, True], ids=["anonymous", "session"])
+async def test_accept_page_negative_infinity_hides_workspace_and_role(
+    app_client: AsyncClient, logged_in: bool
+) -> None:
+    ws = await _create_workspace("Negative Inf Corp")
+    token = await _invite_with_label(ws, "dead-inf@example.com", role="owner")
+    await _set_infinity_expiry(token, "-infinity")
+    headers = {}
+    if logged_in:
+        sess = await _mint_session_for_workspace(DEFAULT_WORKSPACE_ID)
+        headers = {"Cookie": f"session={sess}"}
+
+    resp = await app_client.get(f"/auth/accept/{token}", headers=headers)
+
+    assert resp.status_code == 200
+    _assert_nothing_disclosed(
+        resp.text, ws_name="Negative Inf Corp", label="dead-inf@example.com", role="owner"
+    )
+
+
+@pytest.mark.asyncio
+async def test_join_with_positive_and_negative_infinity_expiry(app_client: AsyncClient) -> None:
+    sess = await _mint_session_for_workspace(DEFAULT_WORKSPACE_ID)
+    user_id = await _user_id_of_session(sess)
+
+    # -infinity → 410 (expired), no membership added
+    ws_dead = await _create_workspace("Join Neg Inf")
+    dead_token = await _invite(ws_dead, role="member")
+    await _set_infinity_expiry(dead_token, "-infinity")
+    dead_resp = await _post_join(app_client, dead_token, sess)
+    assert dead_resp.status_code == 410
+    assert "no longer valid" in dead_resp.text
+    assert await _role(ws_dead, user_id) is None
+
+    # infinity → 303 accepted, membership added
+    ws_live = await _create_workspace("Join Pos Inf")
+    live_token = await _invite(ws_live, role="member")
+    await _set_infinity_expiry(live_token, "infinity")
+    live_resp = await _post_join(app_client, live_token, sess)
+    assert live_resp.status_code == 303
+    assert live_resp.headers["location"] == "/admin/"
+    assert await _role(ws_live, user_id) == "member"
+    assert await _accepted_by(live_token) == user_id

@@ -56,6 +56,19 @@ async def peek_invitation(db: AsyncSession, token: str) -> Invitation | None:
     return row.scalar_one_or_none()
 
 
+def _as_utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def is_expired(inv: Invitation, now: datetime | None = None) -> bool:
+    """True if `inv` has reached its expiry. Naive values (such as PostgreSQL
+    `infinity`/`-infinity`, decoded by asyncpg as naive `datetime.max`/`datetime.min`)
+    are treated as UTC before comparing.
+    """
+    ref = datetime.now(UTC) if now is None else _as_utc(now)
+    return _as_utc(inv.expires_at) <= ref
+
+
 def invitation_state(inv: Invitation | None, now: datetime | None = None) -> InvitationState:
     """State of the row: OK only if it exists and is not revoked, used or expired."""
     if inv is None:
@@ -64,7 +77,7 @@ def invitation_state(inv: Invitation | None, now: datetime | None = None) -> Inv
         return InvitationState.REVOKED
     if inv.accepted_at is not None:
         return InvitationState.ALREADY_ACCEPTED
-    if inv.expires_at <= (now or datetime.now(UTC)):
+    if is_expired(inv, now):
         return InvitationState.EXPIRED
     return InvitationState.OK
 
@@ -81,9 +94,12 @@ async def consume_invitation(
     if inv.accepted_at is not None:
         return InvitationState.ALREADY_ACCEPTED, inv
     now = datetime.now(UTC)
-    if inv.expires_at <= now:
+    if is_expired(inv, now):
         return InvitationState.EXPIRED, inv
     # Conditional UPDATE: it only wins if still not accepted/revoked/expired.
+    # synchronize_session=False avoids SQLAlchemy evaluating `expires_at > now`
+    # in Python against the cached `inv` when `expires_at` is naive `datetime.max`
+    # (`'infinity'`); `db.refresh(inv)` reloads the updated fields right below.
     res = await db.execute(
         update(Invitation)
         .where(
@@ -94,6 +110,7 @@ async def consume_invitation(
         )
         .values(accepted_at=now, accepted_by_user_id=user_id)
         .returning(Invitation.id)
+        .execution_options(synchronize_session=False)
     )
     if res.scalar_one_or_none() is None:
         return InvitationState.ALREADY_ACCEPTED, inv

@@ -64,6 +64,16 @@ This project versions the system as a whole (server + client + CLI) under a sing
   `leave_workspace`, `disable_member`, `enable_member`, `change_member_role`,
   `disable_user` and `enable_user` (target kinds `member` and `user`).
 
+### Fixed
+
+- Invitation pages and accept routes (`GET /auth/accept/{token}`,
+  `POST /auth/accept/{token}/join`, and `register/complete`) no longer return
+  `500` when `invitations.expires_at` holds PostgreSQL `'infinity'` or
+  `'-infinity'` (decoded by asyncpg as naive `datetime.max` / `datetime.min`).
+  Centralizes the expiry check in `is_expired()` so naive timestamps are treated
+  as UTC before comparison (`'infinity'` never expires; `'-infinity'` is
+  expired and refused with `410` or minimal disclosure) (#48).
+
 ## [2.0.2] - 2026-12-05
 
 ### Fixed
