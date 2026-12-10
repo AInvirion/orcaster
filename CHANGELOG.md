@@ -9,6 +9,9 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ### Added
 
+- Build and smoke-test the server wheel in CI. Include it with the
+  checksummed GitHub release assets and document manual installation (#77).
+
 - Workspace owners manage members from the **Members** section of
   `/admin/workspaces`: change role (`owner`/`member`), disable and enable a
   member in that workspace only, and remove a member. Any member can leave a

@@ -6,7 +6,8 @@
 #   orcaster-cli-X.Y.Z-<os>-<arch>.tar.gz|.zip   CLI (built here)
 #   orcaster-server-X.Y.Z.tar.gz                 server bundle    } built by
 #   orcaster-worker-X.Y.Z.tar.gz                 worker bundle    } ops/release/
-#   orcaster_worker-X.Y.Z-py3-none-any.whl       worker wheel     } build-components.sh
+#   orcaster_server-X.Y.Z-py3-none-any.whl       server wheel     } build-components.sh
+#   orcaster_worker-X.Y.Z-py3-none-any.whl       worker wheel     }
 #   orcaster-X.Y.Z-checksums.txt                 SHA-256 of every asset
 # The server and worker files are taken from ORCASTER_COMPONENTS_DIR (required:
 # the release fails when it is not set). The release workflow adds a GitHub

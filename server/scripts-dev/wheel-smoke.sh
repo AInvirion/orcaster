@@ -4,28 +4,29 @@
 #   server/scripts-dev/wheel-smoke.sh
 #
 # Steps:
-#   1. `uv build` in server/ (wheel + sdist into a temporary directory).
-#   2. The wheel installs no top-level `app`, `alembic` or `scripts`.
+#   1. `uv build --wheel` in server/ into a temporary directory.
+#   2. The wheel contains no top-level `alembic` or `scripts`.
 #   3. Fresh Python 3.13 venv in that directory; install the wheel there. Every
 #      check runs from an empty temporary directory with PYTHONPATH unset, so
 #      the checkout is never on sys.path or the working directory.
-#   4. Throwaway Postgres 18 in rootless Podman (host port 5433); `orcaster-migrate`
-#      upgrades it to head.
+#   4. `orcaster-migrate` upgrades an empty PostgreSQL 17 database to head.
+#      Set WHEEL_SMOKE_DATABASE_URL to use a dedicated, empty database.
+#      Without it, the script starts PostgreSQL in Podman on 127.0.0.1:5433.
 #   5. `orcaster-server` boots; `/auth/login` and a packaged static file answer 200.
-# Requires: uv, podman (rootless), curl, python3 (>=3.11). Exit status 0 = every check passed.
+# Requires: uv, curl, python3 (>=3.11), and Podman for the local database.
 set -euo pipefail
 
 SERVER_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/wheel-smoke.XXXXXX")"
 PG_NAME="orcaster-wheel-smoke-$$"
 PG_PORT=5433
+PG_CONTAINER=""
 APP_PORT="${WHEEL_SMOKE_PORT:-8765}"
 SERVER_PID=""
 
 cleanup() {
   [ -z "$SERVER_PID" ] || kill "$SERVER_PID" 2>/dev/null || true
-  podman stop -t 2 "$PG_NAME" >/dev/null 2>&1 || true
-  podman volume prune -f >/dev/null 2>&1 || true
+  [ -z "$PG_CONTAINER" ] || podman stop -t 2 "$PG_CONTAINER" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -35,12 +36,10 @@ fail() { echo "wheel-smoke: FAIL: $*" >&2; exit 1; }
 
 EXPECTED_VERSION="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])' "$SERVER_DIR/pyproject.toml")"
 
-step "uv build (server/)"
-(cd "$SERVER_DIR" && uv build --out-dir "$WORK/dist")
+step "uv build --wheel (server/)"
+(cd "$SERVER_DIR" && uv build --wheel --out-dir "$WORK/dist")
 WHEEL="$(ls "$WORK"/dist/*.whl)"
-SDIST="$(ls "$WORK"/dist/*.tar.gz)"
 echo "wheel: $(basename "$WHEEL")"
-echo "sdist: $(basename "$SDIST")"
 
 step "top-level entries of the wheel"
 python3 -I - "$WHEEL" <<'PY'
@@ -48,7 +47,8 @@ import sys, zipfile
 names = zipfile.ZipFile(sys.argv[1]).namelist()
 tops = sorted({n.split("/", 1)[0] for n in names})
 print("\n".join(tops))
-bad = [t for t in tops if t.removesuffix(".py") in {"app", "alembic", "scripts"}]
+# The deprecated app shim ships until it is removed in a separate change.
+bad = [t for t in tops if t.removesuffix(".py") in {"alembic", "scripts"}]
 sys.exit(f"forbidden top-level entries: {bad}" if bad else 0)
 PY
 
@@ -72,18 +72,18 @@ print("orcaster_server", orcaster_server.__version__, "from", path)
 sys.exit(0 if path.startswith(sys.prefix) else "imported from outside the venv")
 '
 
-step "throwaway Postgres 18 (rootless Podman, port $PG_PORT)"
-podman run --rm -d --name "$PG_NAME" -e POSTGRES_PASSWORD=smoke \
-  -p "$PG_PORT:5432" docker.io/library/postgres:18 >/dev/null
-ready=0
-for _ in $(seq 1 60); do
-  if podman exec "$PG_NAME" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then ready=1; break; fi
-  sleep 1
-done
-[ "$ready" = 1 ] || fail "postgres did not become ready"
-# pg_isready answers during initdb's temporary server; wait for the final one.
-sleep 2
-export DATABASE_URL="postgresql+asyncpg://postgres:smoke@127.0.0.1:$PG_PORT/postgres"
+if [ -z "${WHEEL_SMOKE_DATABASE_URL:-}" ]; then
+  step "throwaway PostgreSQL 17 (rootless Podman, port $PG_PORT)"
+  PG_CONTAINER="$(podman run --rm -d --name "$PG_NAME" -e POSTGRES_PASSWORD=smoke \
+    -p "127.0.0.1:$PG_PORT:5432" docker.io/library/postgres:17-alpine)"
+  ready=0
+  for _ in $(seq 1 60); do
+    if podman exec "$PG_CONTAINER" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then ready=1; break; fi
+    sleep 1
+  done
+  [ "$ready" = 1 ] || fail "postgres did not become ready"
+fi
+export DATABASE_URL="${WHEEL_SMOKE_DATABASE_URL:-postgresql+asyncpg://postgres:smoke@127.0.0.1:$PG_PORT/postgres}"
 
 step "orcaster-migrate (to head)"
 "$BIN/orcaster-migrate"
