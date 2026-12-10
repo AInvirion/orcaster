@@ -164,6 +164,32 @@ async def test_valid_payload_is_accepted(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_signing")
+@pytest.mark.parametrize("route", ROUTES)
+async def test_reserved_command_rejects_required_env(
+    authed_admin_client: AsyncClient, route: str
+) -> None:
+    wid, _ = await _register(authed_admin_client)
+    before = await _task_count()
+    payload = {"task_env": ["MODEL_PROVIDER"], "task_env_required": ["MODEL_PROVIDER"]}
+    if route == "command":
+        response = await authed_admin_client.post(
+            f"/admin/workers/{wid}/command",
+            json={
+                "command": "__reload_config__",
+                "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+                "payload": payload,
+            },
+        )
+    else:
+        response = await _push(authed_admin_client, route, wid, payload)
+
+    _assert_no_echo(response, "MODEL_PROVIDER")
+    assert "payload.task_env_required is only supported for command batches" in response.text
+    assert await _task_count() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_signing")
 async def test_command_with_null_payload_is_accepted(authed_admin_client: AsyncClient) -> None:
     wid, _ = await _register(authed_admin_client)
     resp = await _push(authed_admin_client, "command", wid, None)

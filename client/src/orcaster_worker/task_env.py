@@ -62,6 +62,16 @@ BASE_ENV_PASSTHROUGH: tuple[str, ...] = (
     "PYTHONUNBUFFERED",
 )
 
+# Egress proxy names. With egress isolation (`make up client` sets
+# ORCH_EGRESS_ISOLATION=1) the worker environment carries the sidecar proxy in the
+# uppercase names; a strict task gets all six names (both cases) injected from those
+# uppercase values, declared or not. Without that marker an ordinary proxy of the
+# worker (possibly with credentials) reaches a strict task only when declared.
+# ALL_PROXY and GIT_* are never injected.
+PROXY_ENV_NAMES: tuple[str, ...] = ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY")
+PROXY_ENV_NAMES_LOWER: tuple[str, ...] = tuple(n.lower() for n in PROXY_ENV_NAMES)
+_PROXY_NAMES_ALL = frozenset(PROXY_ENV_NAMES + PROXY_ENV_NAMES_LOWER)
+
 
 # Bounds of the missing-names warning. The server limits neither how many names
 # `task_env` carries nor their length, so the warning cannot list them all: it lists at
@@ -210,6 +220,29 @@ RESERVED_ENV_PREFIXES: tuple[str, ...] = (
 )
 RESERVED_ENV_SUFFIXES: tuple[str, ...] = ("_CA_BUNDLE",)
 
+# Names the worker removes from, or sets itself in, the command environment after
+# the required-names preflight: ``_build_env`` always removes ``PYTHONHOME``, and
+# ``main._prepare_cache_env`` overwrites the cache and artifacts names or drops
+# them when the cache directory cannot be prepared. A task cannot require them.
+# The server rejects them at write time; a parity test requires the list to be
+# identical to ``WORKER_REMOVABLE_ENV_NAMES`` in
+# ``server/orcaster_server/env_names.py``. The worker checks it again for rows
+# stored before that rule.
+WORKER_REMOVABLE_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "PYTHONHOME",
+        "ORCASTER_CACHE_DIR",
+        "TASKORCH_CACHE_DIR",
+        "HF_HOME",
+        "PIP_CACHE_DIR",
+        "XDG_CACHE_HOME",
+        "ORCASTER_ARTIFACTS_DIR",
+        "TASKORCH_ARTIFACTS_DIR",
+    }
+)
+# Names ``_build_env`` sets for every batch. A required one is always satisfied.
+WORKER_GENERATED_ENV_NAMES: frozenset[str] = frozenset({"PATH", "VIRTUAL_ENV"})
+
 
 def _denylisted(name: str) -> bool:
     return any(name.startswith(p) for p in ENV_DENYLIST_PREFIXES)
@@ -286,6 +319,75 @@ def is_reserved_env_name(name: str) -> bool:
     )
 
 
+def egress_proxy_active(src: Mapping[str, str]) -> bool:
+    """The launcher enabled the sidecar and supplied a routing proxy."""
+    return src.get("ORCH_EGRESS_ISOLATION") == "1" and bool(
+        src.get("HTTPS_PROXY") or src.get("HTTP_PROXY")
+    )
+
+
+def proxy_env(src: Mapping[str, str]) -> dict[str, str]:
+    """Proxy variables injected into every strict task, both cases.
+
+    Empty without the sidecar marker and a proxy in ``src``. The lowercase values come from the
+    uppercase worker values, never from a lowercase name in ``src``: on a host with
+    several workers each has its own proxy while ``EXTRA_ENV`` is shared, so a
+    lowercase value could point a task to the proxy (and allowlist) of another worker."""
+    if not egress_proxy_active(src):
+        return {}
+    out: dict[str, str] = {}
+    for upper in PROXY_ENV_NAMES:
+        if upper in src:
+            out[upper] = src[upper]
+            out[upper.lower()] = src[upper]
+    return out
+
+
+def _worker_value(name: str, src: Mapping[str, str]) -> str:
+    """Worker value of ``name``; a lowercase proxy name without its own value uses
+    the uppercase one."""
+    return src[name] if name in src else src[name.upper()]
+
+
+def warn_lowercase_proxy_mismatch(*, source: Mapping[str, str] | None = None) -> list[str]:
+    """Startup warning, one record per lowercase proxy name of the worker environment
+    whose value differs from its uppercase name. Names only, never values."""
+    src = os.environ if source is None else source
+    differing = [n for n in PROXY_ENV_NAMES_LOWER if n in src and src[n] != src.get(n.upper())]
+    for name in differing:
+        if egress_proxy_active(src) and name.upper() in src:
+            behavior = f"strict tasks use {name.upper()} unless they declare {name}"
+        else:
+            behavior = f"strict tasks receive {name} only if they declare it"
+        log.warning(
+            "startup: %s differs from %s in the worker environment. %s",
+            name,
+            name.upper(),
+            behavior,
+        )
+    return differing
+
+
+def warn_undeclared_proxy(
+    declared: list[str] | None,
+    *,
+    task_id: str,
+    source: Mapping[str, str] | None = None,
+) -> bool:
+    """Once per execution: warn when a strict task declares none of the proxy names
+    while the worker injects them. Informative only; no value is logged."""
+    src = os.environ if source is None else source
+    if declared is None or not egress_proxy_active(src):
+        return False
+    if _PROXY_NAMES_ALL.intersection(declared):
+        return False
+    log.warning(
+        "task_id=%s the worker supplied the undeclared egress proxy variables",
+        task_id,
+    )
+    return True
+
+
 def _value_origin(
     name: str, src: Mapping[str, str], server: Mapping[str, str]
 ) -> Literal["server", "worker"] | None:
@@ -300,6 +402,8 @@ def _value_origin(
     if name in server and not is_reserved_env_name(name):
         return "server"
     if name in src:
+        return "worker"
+    if name in PROXY_ENV_NAMES_LOWER and name.upper() in proxy_env(src):
         return "worker"
     return None
 
@@ -326,6 +430,7 @@ def build_scrubbed_base_env(
             env[name] = src[name]
     if "PATH" in src:
         env["PATH"] = src["PATH"]
+    env.update(proxy_env(src))
     invalid_denylisted = 0
     for name in declared:
         if _denylisted(name):
@@ -343,7 +448,7 @@ def build_scrubbed_base_env(
         if origin == "server":
             env[name] = server[name]
         elif origin == "worker":
-            env[name] = src[name]
+            env[name] = _worker_value(name, src)
         # nonexistent name -> not injected; the warning is emitted by
         # `warn_missing_declared` once per execution (this function is called
         # several times per execution and must not warn) and `describe_env_sources`
@@ -375,6 +480,8 @@ def missing_declared_names(
 
     - denylisted names are excluded first (they already have their own warning);
     - the empty string is skipped without being counted;
+    - ``WORKER_GENERATED_ENV_NAMES`` are skipped: ``_build_env`` sets them for
+      every batch, so they are never missing from the command environment;
     - a name that is injected (from the server or the worker) is not reported,
       whether or not it is a valid variable name;
     - what is not a valid variable name (the ENTIRE ``[A-Za-z_][A-Za-z0-9_]*``,
@@ -396,7 +503,7 @@ def missing_declared_names(
     seen: set[str] = set()
     invalid = 0
     for name in declared:
-        if _denylisted(name) or name == "":
+        if _denylisted(name) or name == "" or name in WORKER_GENERATED_ENV_NAMES:
             continue
         if _value_origin(name, src, server) is not None:
             continue
@@ -408,6 +515,38 @@ def missing_declared_names(
         seen.add(name)
         missing.append(name)
     return missing, invalid
+
+
+def required_env_names(payload: Mapping[str, object]) -> list[str] | None:
+    """Return the required names the preflight must find, or ``None`` if invalid.
+
+    Absent ``task_env_required`` returns ``[]``. The server validates the field at
+    write time, but rows stored before that rule are still delivered as-is, so the
+    worker applies the same rule: a list of strings, ``task_env`` a list of strings
+    too, and each entry a listable name (``_listable_name``: valid, without a token
+    prefix), outside the ``ORCH_*`` denylist and ``WORKER_REMOVABLE_ENV_NAMES``,
+    and declared in ``task_env``. Strict mode only injects declared names, so an
+    undeclared requirement would pass the preflight and still be absent from the
+    batch. ``WORKER_GENERATED_ENV_NAMES`` are accepted: ``missing_declared_names``
+    never reports them. The caller reports ``None`` without echoing any entry."""
+    if "task_env_required" not in payload:
+        return []
+    required = payload["task_env_required"]
+    declared = payload.get("task_env")
+    if not isinstance(required, list) or not isinstance(declared, list):
+        return None
+    if not all(isinstance(name, str) for name in [*required, *declared]):
+        return None
+    declared_set = set(declared)
+    for name in required:
+        if (
+            _listable_name(name) != name
+            or _denylisted(name)
+            or name in WORKER_REMOVABLE_ENV_NAMES
+            or name not in declared_set
+        ):
+            return None
+    return list(required)
 
 
 def warn_missing_declared(
@@ -582,6 +721,9 @@ def describe_env_sources(
         else:
             missing[name] = None
     declared_set = set(declared)
+    for name in proxy_env(src):
+        # Injected whether or not declared: reported as coming from the worker.
+        from_worker.setdefault(name, None)
     refused = sorted(n for n in server if is_reserved_env_name(n) and not _denylisted(n))
     refused_set = set(refused)
     ignored = sorted(

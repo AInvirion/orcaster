@@ -7,15 +7,36 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Fixed
+
+- The worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
+  forms into every strict `task_env` task environment (task commands and venv
+  setup) when it runs with egress isolation, so a task that forgets to declare
+  them no longer fails with a DNS error. `make up client` marks the sidecar
+  topology with `ORCH_EGRESS_ISOLATION=1`; a worker created before this release
+  must be recreated to get the injection, and a worker with
+  `EGRESS_ISOLATION=0` passes its own proxy variables only to tasks that declare
+  them. Lowercase values come from the
+  uppercase values of the same worker; a declared lowercase name without its own
+  worker value takes the uppercase one. The worker logs one startup WARNING per
+  lowercase proxy name that differs from its uppercase name, and one warning per
+  execution (with the task id) when a strict task declares none of the proxy
+  names. No change without egress isolation or for tasks without `task_env`.
+  (#68)
+
 ### Added
 
+- Tasks can declare `task_env_required` as a subset of `task_env`. The worker
+  fails before virtual environment setup with exit code 2 if a required name
+  is unavailable. Missing optional names still generate a warning. The server
+  rejects required names the worker removes or sets itself (`PYTHONHOME`, the
+  cache and artifacts names) and the field on reserved commands; the worker
+  applies the same checks to tasks stored earlier (#28).
 - Workspace owners can see who created each share link and rotate active
   links from **Share links**. Rotation revokes the old URL, creates a
   replacement, and records both actions in the audit log (#98).
-
 - Build and smoke-test the server wheel in CI. Include it with the
   checksummed GitHub release assets and document manual installation (#77).
-
 - Workspace owners manage members from the **Members** section of
   `/admin/workspaces`: change role (`owner`/`member`), disable and enable a
   member in that workspace only, and remove a member. Any member can leave a
@@ -111,6 +132,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
   `workspace_members.disabled_at` and the audit actions `remove_member`,
   `leave_workspace`, `disable_member`, `enable_member`, `change_member_role`,
   `disable_user` and `enable_user` (target kinds `member` and `user`).
+- The server accepts `cryptography>=50,<52`. `TaskSecretsKeyring` now wraps a
+  `MultiFernet` instead of subclassing it: cryptography 51 reimplemented Fernet
+  in Rust and `MultiFernet` can no longer be subclassed, so the server failed
+  to import. Tokens are unchanged; stored task secrets and share-link URLs
+  still decrypt.
 
 ## [2.0.2] - 2026-12-05
 

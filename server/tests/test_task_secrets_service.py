@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 
 import pytest
-from cryptography.fernet import Fernet, MultiFernet
+from cryptography.fernet import Fernet
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,7 +33,7 @@ def test_load_keyring_ignores_blank_and_comment_lines(tmp_path: Path) -> None:
     p = tmp_path / "keys"
     p.write_text(f"# primaria\n\n{k1.decode()}\n   \n# vieja\n{k2.decode()}\n")
     ring = load_keyring(str(p))
-    assert isinstance(ring, MultiFernet)
+    assert isinstance(ring, TaskSecretsKeyring)
     # The first key is the primary: k1 alone decrypts what is encrypted.
     assert Fernet(k1).decrypt(ring.encrypt(b"x")) == b"x"
     # And the second still decrypts old values.

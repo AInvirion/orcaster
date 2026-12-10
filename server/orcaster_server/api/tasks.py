@@ -638,7 +638,11 @@ async def close_execution_core(
         )
     ).first()
     task_payload = payload_row[0] if payload_row is not None else None
-    classified_status, outcome = classify_terminal(body.status, body.exit_code, task_payload)
+    if body.status == "failed" and body.missing_required_env:
+        # The exit code represents a worker preflight failure, not a command result.
+        classified_status, outcome = "failed", None
+    else:
+        classified_status, outcome = classify_terminal(body.status, body.exit_code, task_payload)
     row = (
         await session.execute(
             _SQL_COMPLETE,

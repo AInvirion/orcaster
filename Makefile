@@ -466,6 +466,7 @@ SETUP_WORKER_DIR := setup-scripts/debian13-worker
 ifeq ($(EGRESS_ISOLATION),1)
 UP_CLIENT_DEPS      := up-proxy
 EGRESS_CLIENT_FLAGS := --network $(EGRESS_NET_IN) \
+    -e ORCH_EGRESS_ISOLATION=1 \
     -e HTTPS_PROXY=http://$(PROXY_NAME):$(PROXY_PORT) \
     -e HTTP_PROXY=http://$(PROXY_NAME):$(PROXY_PORT) \
     -e NO_PROXY=localhost,127.0.0.1 \
@@ -473,7 +474,7 @@ EGRESS_CLIENT_FLAGS := --network $(EGRESS_NET_IN) \
     -v $(EGRESS_VOL):/var/lib/orcaster-egress:rw,U
 else
 UP_CLIENT_DEPS      :=
-EGRESS_CLIENT_FLAGS :=
+EGRESS_CLIENT_FLAGS := -e ORCH_EGRESS_ISOLATION=0
 endif
 
 DEV_DB_URL := postgresql+asyncpg://$(PG_USER):$(PG_PASS)@127.0.0.1:$(PG_PORT)/$(PG_DB)

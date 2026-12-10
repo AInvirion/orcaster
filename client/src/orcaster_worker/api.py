@@ -413,6 +413,7 @@ class OrchestratorAPI:
         exit_code: int | None,
         status: str,
         cancelled_reason: str | None = None,
+        missing_required_env: bool = False,
     ) -> None:
         # Output travels exclusively as events (POST /output); the stdout/stderr
         # fields are no longer part of the server's /complete schema and the
@@ -424,6 +425,8 @@ class OrchestratorAPI:
         }
         if cancelled_reason is not None:
             body["cancelled_reason"] = cancelled_reason
+        if missing_required_env:
+            body["missing_required_env"] = True
         r = await self._post(
             f"/v1/tasks/{task_id}/complete",
             json=body,
