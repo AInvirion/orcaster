@@ -43,7 +43,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from orcaster_worker.runner import kill_process_group
-from orcaster_worker.task_env import build_scrubbed_base_env, warn_missing_declared
+from orcaster_worker.task_env import (
+    build_scrubbed_base_env,
+    warn_missing_declared,
+    warn_undeclared_proxy,
+)
 
 log = logging.getLogger("orcaster.worker.venv_manager")
 
@@ -196,6 +200,7 @@ async def ephemeral_venv(
     # same `secrets` as build_scrubbed_base_env: a name the server supplies is
     # injected and does not count as missing.
     warn_missing_declared(task_env, task_id=execution_id, secrets=secrets)
+    warn_undeclared_proxy(task_env, task_id=execution_id)
 
     try:
         rc, out, err = await _spawn_uv(

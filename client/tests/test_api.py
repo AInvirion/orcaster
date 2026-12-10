@@ -172,6 +172,22 @@ async def test_complete_body_has_no_stdout_stderr(api: OrchestratorAPI) -> None:
     await api.complete(7, lease_token="tok", exit_code=0, status="completed")
     body = json.loads(route.calls.last.request.content)
     assert "stdout" not in body and "stderr" not in body
+    assert "missing_required_env" not in body
+
+
+@respx.mock
+async def test_complete_sends_missing_required_env(api: OrchestratorAPI) -> None:
+    api.set_credentials("22222222-2222-2222-2222-222222222222", "k")
+    route = respx.post(f"{BASE}/v1/tasks/7/complete").mock(return_value=httpx.Response(200))
+    await api.complete(
+        7, lease_token="tok", exit_code=2, status="failed", missing_required_env=True
+    )
+    assert json.loads(route.calls.last.request.content) == {
+        "lease_token": "tok",
+        "exit_code": 2,
+        "status": "failed",
+        "missing_required_env": True,
+    }
 
 
 @respx.mock

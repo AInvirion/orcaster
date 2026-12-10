@@ -18,13 +18,14 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 
-from cryptography.fernet import InvalidToken, MultiFernet
+from cryptography.fernet import InvalidToken
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orcaster_server.audit import record_admin_action
 from orcaster_server.task_secrets.keyring import (
     SecretBindingError,
+    SecretCipher,
     TaskSecretsKeyring,
     get_keyring_fresh,
     open_secret,
@@ -533,7 +534,7 @@ async def delete_secret(
 
 async def resolve_for_task(
     session: AsyncSession,
-    keyring: MultiFernet,
+    keyring: SecretCipher,
     *,
     workspace_id: str,
     names: Iterable[str],

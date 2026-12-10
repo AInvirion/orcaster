@@ -285,3 +285,12 @@ async def test_silent_when_every_declared_name_comes_from_a_server_secret(
 
     assert _missing_records(caplog) == []
     assert "s3rv3r-secret-value-must-not-leak-646" not in caplog.text
+
+
+async def test_proxy_warning_once_across_venv_install_and_task(fake_uv, monkeypatch, caplog):
+    monkeypatch.setenv("ORCH_EGRESS_ISOLATION", "1")
+    monkeypatch.setenv("HTTP_PROXY", "http://sidecar.test")
+    await _run("task-68", ["PRESENT_646"], requirements=["six"])
+    assert len(fake_uv) == 2
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == ["task_id=task-68 the worker supplied the undeclared egress proxy variables"]
