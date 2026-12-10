@@ -84,6 +84,7 @@ EOF
     assert_not_contains "$output" "egress_proxy"
     assert_not_contains "$output" "--network orcaster-egress"
     assert_not_contains "$output" "--dns=none"
+    assert_contains "$(worker_run_block "$output")" "-e ORCH_EGRESS_ISOLATION=0"
     assert_not_contains "$output" "HTTPS_PROXY"
     assert_not_contains "$output" "HTTP_PROXY"
     assert_not_contains "$output" "orcaster-egress-vol"
@@ -97,6 +98,7 @@ EOF
     run make -n up-client WORKER_ENV=/dev/null WORKER_PUBKEY=/dev/null ORCH_HOST=orch.example
     [ "$status" -eq 0 ]
     worker_cmd="$(worker_run_block "$output")"
+    assert_contains "$worker_cmd" "-e ORCH_EGRESS_ISOLATION=1"
     assert_contains "$worker_cmd" "--network orcaster-egress "
     assert_contains "$worker_cmd" "HTTPS_PROXY=http://orcaster-proxy:3128"
     assert_contains "$output" "orcaster-proxy"

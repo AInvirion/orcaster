@@ -7,6 +7,23 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Fixed
+
+- The worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
+  forms into every strict `task_env` task environment (task commands and venv
+  setup) when it runs with egress isolation, so a task that forgets to declare
+  them no longer fails with a DNS error. `make up client` marks the sidecar
+  topology with `ORCH_EGRESS_ISOLATION=1`; a worker created before this release
+  must be recreated to get the injection, and a worker with
+  `EGRESS_ISOLATION=0` passes its own proxy variables only to tasks that declare
+  them. Lowercase values come from the
+  uppercase values of the same worker; a declared lowercase name without its own
+  worker value takes the uppercase one. The worker logs one startup WARNING per
+  lowercase proxy name that differs from its uppercase name, and one warning per
+  execution (with the task id) when a strict task declares none of the proxy
+  names. No change without egress isolation or for tasks without `task_env`.
+  (#68)
+
 ### Added
 
 - Build and smoke-test the server wheel in CI. Include it with the

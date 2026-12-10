@@ -207,7 +207,7 @@ A complete payload, saved as `task.json`:
     "python -c 'import json, os; json.dump({\"ok\": True}, open(os.environ[\"ORCASTER_ARTIFACTS_DIR\"] + \"/result.json\", \"w\"))'"
   ],
   "timeout_seconds": 600,
-  "task_env": ["API_TOKEN", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"],
+  "task_env": ["API_TOKEN"],
   "egress_allowlist": ["pypi.org", "files.pythonhosted.org", "api.example.com"],
   "artifacts": {"include": ["**/*.json"], "required": true}
 }
@@ -312,14 +312,14 @@ tasks with oversized allowlists. To fork one of those tasks, supply a
 replacement allowlist within both limits.
 
 Traffic goes through the worker's egress proxy. Under a strict `task_env`,
-include `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in `task_env`, or the task
-(including the `requirements` install) cannot resolve any host. Package
-installs need their index hosts in the allowlist too (`pypi.org`,
+the worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
+forms by itself, for the task commands and for the `requirements` install; the
+task does not need to declare them. Package installs need their index hosts in
+the allowlist too (`pypi.org`,
 `files.pythonhosted.org`).
 
 ```sh
 orcaster task create --payload '{"requirements": ["requests"], "commands": ["python fetch.py"]}' \
-  --env HTTPS_PROXY --env HTTP_PROXY --env NO_PROXY \
   --egress-allow pypi.org --egress-allow files.pythonhosted.org --egress-allow api.example.com
 ```
 
@@ -552,11 +552,11 @@ commands. What matters when you enqueue:
 | `422` on create | Invalid field: unknown key, `task_env` entry that is not a name, idempotency key reused with a different payload, unknown worker id in `--target`. | Read the error message; it names the field. |
 | Task stays `queued` | No online worker, none with the required capabilities, the only target worker is paused or offline, `run_at` is in the future, or the server cannot decrypt a referenced secret. | `orcaster task get <id>`; check the **Workers** panel; see [A task waiting for an eligible worker](user-manual.md#task-waiting-for-an-eligible-worker). |
 | `failed`, exit code `2` | Payload lacks `requirements` or `commands`, or the worker could not run the task. | Fix the payload; read `orcaster task output <id>`. |
-| `failed`, exit code `1`, `venv setup failed` | A requirement could not be installed: wrong name, or the package index is not reachable under egress isolation. | Add the index hosts to `egress_allowlist` and the proxy variables to `task_env`. |
+| `failed`, exit code `1`, `venv setup failed` | A requirement could not be installed: wrong name, or the package index is not reachable under egress isolation. | Check the requirement name and add any required index hosts to `egress_allowlist`. |
 | `failed` with `[batch] timeout during command #N` in the log (exit code often negative or `-1`) | A command hit the per-command `timeout_seconds` (60 seconds by default) and was killed. | Set `timeout_seconds` in the payload. |
 | `cancelled`, reason `outer_timeout` | The run exceeded `--exec-timeout`. | Raise it, or retry with `auto_retry.retryable_cancelled_reasons`. |
 | Other exit codes | The code of the last command that ran. | See [Exit codes](user-manual.md#exit-codes). |
-| Network call fails with `403` or a name-resolution error | The host is not in `egress_allowlist`, or the proxy variables are missing from `task_env`. | Add both; see [Proxy DENY](user-manual.md#proxy-deny-403-when-downloading-something). |
+| Network call fails with `403` or a name-resolution error | The proxy denied the host, or the worker could not resolve a host name. | Check the host in `egress_allowlist` and the worker’s proxy and DNS configuration. See [Proxy DENY](user-manual.md#proxy-deny-403-when-downloading-something). |
 | No artifacts on the task page | No `artifacts` block in the payload; files written outside `$ORCASTER_ARTIFACTS_DIR`; upload rejected by a size limit or the workspace quota. | Add `"artifacts": {}`; write into `$ORCASTER_ARTIFACTS_DIR`; set `"required": true` to make upload failures visible as `failed`. |
 | Artifact shows **Collected**, download returns `410` | Its bytes were moved to external storage by a retention process. | Ask the server administrator. |
 

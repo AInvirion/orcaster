@@ -391,3 +391,26 @@ async def test_invalid_config_does_not_print_raw_values(monkeypatch, caplog) -> 
     assert "BAD=…" in caplog.text
     assert _FAKE_VALUE not in caplog.text
     assert "input_value" not in caplog.text
+
+
+async def test_worker_startup_warns_once_per_mismatched_proxy(tmp_path, monkeypatch, caplog):
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "ORCH_EGRESS_ISOLATION"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, "http://private.test")
+    with (
+        patch("orcaster_worker.main.install_log_redaction"),
+        patch("orcaster_worker.main._ensure_pubkey_loadable_or_die", side_effect=SystemExit),
+        pytest.raises(SystemExit),
+    ):
+        await run(_settings(tmp_path, enforce_isolation=True))
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "differs from" in r.getMessage()
+    ]
+    assert sorted(warnings) == [
+        f"startup: {name} differs from {name.upper()} in the worker environment. "
+        f"strict tasks receive {name} only if they declare it"
+        for name in ("http_proxy", "https_proxy")
+    ]
