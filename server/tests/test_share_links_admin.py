@@ -367,6 +367,54 @@ async def test_owner_rotates_link_after_creator_is_disabled(
 
 
 @pytest.mark.asyncio
+async def test_rotated_link_is_refused_with_warm_snapshot_cache(
+    authed_admin_client, monkeypatch
+) -> None:
+    """The token is resolved before the snapshot cache: a rotated link stops
+    resolving even while the cached snapshot of its workspace is still valid."""
+    from orcaster_server.api import status_ui
+    from orcaster_server.config import settings
+
+    owner = authed_admin_client
+    minted = await owner.post(
+        "/admin/share-links",
+        data={"label": "Customer status"},
+        headers=_SAME_ORIGIN,
+        follow_redirects=True,
+    )
+    old_url = f"/status/{_extract_token(minted.text)}"
+    old_id = await _only_share_token_id()
+
+    monkeypatch.setattr(settings, "status_snapshot_cache_ttl_s", 10.0)
+    builds = 0
+    real_build = status_ui.build_status_snapshot
+
+    async def counting_build(session, workspace_id, variant_param=""):
+        nonlocal builds
+        builds += 1
+        return await real_build(session, workspace_id, variant_param)
+
+    monkeypatch.setattr(status_ui, "build_status_snapshot", counting_build)
+
+    assert (await owner.get(old_url)).status_code == 200
+    assert (await owner.get(f"{old_url}/summary")).status_code == 200
+    assert builds == 1
+
+    rotated = await owner.post(
+        f"/admin/share-links/{old_id}/rotate", headers=_SAME_ORIGIN, follow_redirects=True
+    )
+    assert rotated.status_code == 200
+    new_url = f"/status/{_extract_token(rotated.text)}"
+
+    assert (await owner.get(old_url)).status_code == 404
+    assert (await owner.get(f"{old_url}/summary")).headers["hx-redirect"] == old_url
+    # The replacement is served from the same cached snapshot: the cache was
+    # warm for the whole exchange, and only the token decided the answers.
+    assert (await owner.get(new_url)).status_code == 200
+    assert builds == 1
+
+
+@pytest.mark.asyncio
 async def test_share_link_has_creator_provenance(authed_admin_client) -> None:
     creator, creator_id = await _make_workspace_client("owner", "Customer Link Owner")
     async with creator:

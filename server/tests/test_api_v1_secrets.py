@@ -5,12 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 from httpx import AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from orcaster_server.config import settings
+from orcaster_server.task_secrets.keyring import open_secret
+from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
 from tests.conftest import mint_pat_via_app
 
 
@@ -517,12 +519,20 @@ async def test_set_encrypts_with_the_keys_file_as_it_is_on_disk(
         finally:
             await engine.dispose()
 
-        assert Fernet(new).decrypt(ciphertext) == b"v-837"
+        assert (
+            open_secret(
+                MultiFernet([Fernet(new)]),
+                ciphertext,
+                workspace_id=DEFAULT_WORKSPACE_ID,
+                name="API_TOKEN",
+            )
+            == "v-837"
+        )
         with pytest.raises(InvalidToken):
             Fernet(old).decrypt(ciphertext)
         # The fingerprint also follows the new primary.
         assert put.json()["fingerprint"] == keyring.load_keyring(str(keys_file)).fingerprint(
-            "v-837"
+            "v-837", workspace_id=DEFAULT_WORKSPACE_ID, name="API_TOKEN"
         )
     finally:
         keyring.reset_keyring_cache()

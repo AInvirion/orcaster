@@ -24,9 +24,15 @@ def _stream_access(
     workspace_id: str, check_credential: Callable[[AsyncSession], Awaitable[bool]]
 ) -> StreamAccessCheck:
     async def check() -> bool:
+        """False means access was revoked and the stream ends at this point.
+
+        A check that cannot run is not a revocation. It raises, so the open
+        response is aborted and the client sees a failed transfer. Returning
+        False here would end a log download as a clean, complete-looking body.
+        """
         sessionmaker = get_sessionmaker()
-        if sessionmaker is None:
-            return False
+        if sessionmaker is None:  # impossible if a session dependency resolved
+            raise RuntimeError("Database engine not initialized")
         try:
             async with sessionmaker() as db:
                 if not await check_credential(db):
@@ -38,8 +44,8 @@ def _stream_access(
                 )
                 return workspace is not None
         except (SQLAlchemyError, TimeoutError) as exc:
-            logger.warning("Closing stream after access check failed (%s)", type(exc).__name__)
-            return False
+            logger.warning("Aborting stream: access check failed (%s)", type(exc).__name__)
+            raise
 
     return check
 

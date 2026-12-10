@@ -17,6 +17,8 @@ from cryptography.fernet import Fernet, InvalidToken
 from orcaster_server.config import settings
 from orcaster_server.task_secrets import keyring, service
 
+_BIND = {"workspace_id": "00000000-0000-0000-0000-000000000001", "name": "A"}
+
 
 @pytest.fixture
 def keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, bytes]:
@@ -217,8 +219,8 @@ def test_require_keyring_encrypts_and_fingerprints_with_the_new_primary(
         Fernet(k1).decrypt(ciphertext)
     # The fingerprint also follows the primary key.
     fresh = keyring.load_keyring(str(path))
-    assert ring.fingerprint("value") == fresh.fingerprint("value")
-    assert ring.fingerprint("value") != old_ring.fingerprint("value")
+    assert ring.fingerprint("value", **_BIND) == fresh.fingerprint("value", **_BIND)
+    assert ring.fingerprint("value", **_BIND) != old_ring.fingerprint("value", **_BIND)
 
 
 def test_require_keyring_keeps_the_loaded_ring_on_an_invalid_file(

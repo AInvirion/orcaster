@@ -12,6 +12,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
 - Workspace owners can see who created each share link and rotate active
   links from **Share links**. Rotation revokes the old URL, creates a
   replacement, and records both actions in the audit log (#98).
+
+- Build and smoke-test the server wheel in CI. Include it with the
+  checksummed GitHub release assets and document manual installation (#77).
+
 - Workspace owners manage members from the **Members** section of
   `/admin/workspaces`: change role (`owner`/`member`), disable and enable a
   member in that workspace only, and remove a member. Any member can leave a
@@ -49,7 +53,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   server-side snapshot cache still serves status data for valid links (#98).
 - Open log and artifact downloads stop at the next batch or chunk when the
   original session, PAT or workspace access is revoked. Dashboard SSE also
-  closes on revocation before its next event or idle heartbeat (#98).
+  closes on revocation before its next event or idle heartbeat. When the
+  access check itself fails (for example, a database error), the open response
+  is aborted, so a client sees a failed transfer and not a complete-looking
+  partial log (#98).
 - Consuming an invitation (signed-in join or new account registration) answers
   `410` when its issuer is no longer an enabled owner of the workspace or their
   account is locked (#97).
@@ -64,9 +71,42 @@ This project versions the system as a whole (server + client + CLI) under a sing
   post the workspace their form was rendered for. A form from another
   workspace, for example a tab opened before switching workspace in a second
   tab, is refused with `409` and changes nothing (#97).
+- Task secrets are bound to their workspace and name. The fingerprint is now
+  an HMAC over the workspace id, the name and the value, so the same value in
+  two workspaces (or under two names) shows different fingerprints. The stored
+  ciphertext is an envelope that names its workspace and secret: a ciphertext
+  copied to another row (manual SQL, partial restore) is refused at delivery
+  with `UndecryptableTaskSecrets` and the ERROR `task_secrets.misbound`, and
+  `rotate` refuses to rotate it. Rows written before this release keep
+  decrypting and are delivered unchanged (#70).
+- **Fingerprints change once.** Existing rows keep their old fingerprint
+  until the secret is set again or `orcaster-task-secrets-keys rotate` runs;
+  `rotate` also rewrites those rows as envelopes. Plan it as one rotation
+  after the upgrade (#70).
+- **Downgrade.** A server prior to this release cannot read envelopes: it
+  refuses those tasks with `UndecryptableTaskSecrets` instead of delivering a
+  wrong value. Every secret set or rotated on this release is an envelope, so
+  take a database backup before upgrading if you may need to roll back (#70).
+- The worker logs a WARNING at startup, and for each task that carries
+  secrets, when `ORCH_BASE_URL` is `http://` to a host that is not loopback or
+  the container host (`host.containers.internal`, `host.docker.internal`):
+  those secrets travel in cleartext. The warning never includes values. Tasks
+  still run in this release. New opt-in `ORCH_ALLOW_INSECURE_SECRETS=true`
+  accepts the risk and replaces the warnings with one startup INFO line (#70).
+
+### Deprecated
+
+- Running tasks with secrets over a cleartext `ORCH_BASE_URL` (`http://` to a
+  non-loopback host). A later release will fail such tasks unless the worker
+  sets `ORCH_ALLOW_INSECURE_SECRETS=true`. Switch the worker to `https://` or
+  set the opt-in before that release (#70).
 
 ### Changed
 
+- **API contract change:** `payload.egress_allowlist` accepts at most 256
+  entries of up to 255 characters each. Task creation, fork, worker command,
+  and control-op requests that exceed either limit return HTTP 422. Workers
+  still receive tasks already stored with oversized allowlists (#84).
 - Migration `0062_workspace_member_disable` adds
   `workspace_members.disabled_at` and the audit actions `remove_member`,
   `leave_workspace`, `disable_member`, `enable_member`, `change_member_role`,

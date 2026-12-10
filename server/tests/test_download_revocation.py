@@ -4,8 +4,10 @@ import hashlib
 
 import pytest
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
-from orcaster_server import artifacts_store, output_log
+from orcaster_server import artifacts_store, output_log, stream_access
 from orcaster_server.auth.config import hash_token
 from orcaster_server.config import settings
 from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
@@ -95,9 +97,68 @@ async def test_log_download_stops_after_revocation(
     assert response.content == b"first batch\n"
 
 
+def _fail_access_check_after(monkeypatch, passing_checks, error):
+    """Let the first checks reach the database, then fail like a broken pool."""
+    real_get_sessionmaker = stream_access.get_sessionmaker
+    calls = 0
+
+    def broken_sessionmaker():
+        raise error
+
+    def get_sessionmaker():
+        nonlocal calls
+        calls += 1
+        if calls <= passing_checks:
+            return real_get_sessionmaker()
+        return broken_sessionmaker
+
+    monkeypatch.setattr(stream_access, "get_sessionmaker", get_sessionmaker)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PoolTimeoutError("QueuePool limit reached"),
+        OperationalError("SELECT 1", {}, ConnectionError("server closed the connection")),
+        TimeoutError("connect timed out"),
+    ],
+    ids=["pool-timeout", "connection-lost", "timeout"],
+)
+async def test_log_download_fails_when_access_check_errors(
+    authed_admin_client, migrated_db_url, monkeypatch, error
+):
+    """A database error is not a revocation: the transfer must fail, not end
+    as a clean response that looks like a complete log."""
+    monkeypatch.setattr(output_log, "_DOWNLOAD_BATCH_SIZE", 1)
+    execution_id = await _seed_completed_execution(
+        authed_admin_client, migrated_db_url, "download-check-error-worker"
+    )
+    await _insert_output_events(
+        migrated_db_url,
+        execution_id,
+        [(1, "stdout", "first batch\n"), (2, "stdout", "second batch\n")],
+    )
+    _fail_access_check_after(monkeypatch, 1, error)
+
+    with pytest.raises(type(error)):
+        await authed_admin_client.get(f"/admin/executions/{execution_id}/output/download")
+
+
+async def test_stream_access_check_requires_database_engine(monkeypatch):
+    monkeypatch.setattr(stream_access, "get_sessionmaker", lambda: None)
+
+    async def check_credential(db):
+        return True
+
+    check = stream_access._stream_access(DEFAULT_WORKSPACE_ID, check_credential)
+    with pytest.raises(RuntimeError):
+        await check()
+
+
 @pytest.mark.parametrize("archive", [False, True], ids=["artifact", "zip"])
-async def test_artifact_download_stops_after_session_revocation(
-    authed_admin_client, migrated_db_url, monkeypatch, archive
+@pytest.mark.parametrize("revoke", ["credential", "membership"])
+async def test_artifact_download_stops_after_revocation(
+    authed_admin_client, migrated_db_url, monkeypatch, archive, revoke
 ):
     execution_id = await _seed_completed_execution(
         authed_admin_client, migrated_db_url, "artifact-revocation-worker"
@@ -121,13 +182,22 @@ async def test_artifact_download_stops_after_session_revocation(
         artifact_id = await _artifact_id(migrated_db_url, execution_id, rel_path)
         url = f"/admin/executions/{execution_id}/artifacts/{artifact_id}/download"
 
+    token_hash = hash_token(authed_admin_client.cookies["session"])
+    if revoke == "membership":
+        user = await _row(
+            migrated_db_url, "SELECT user_id FROM sessions WHERE id = :hash", {"hash": token_hash}
+        )
+        statement = (
+            "UPDATE workspace_members SET disabled_at = now() "
+            "WHERE workspace_id = :workspace AND user_id = :user_id"
+        )
+        params = {"workspace": DEFAULT_WORKSPACE_ID, "user_id": user["user_id"]}
+    else:
+        statement = "UPDATE sessions SET revoked_at = now() WHERE id = :hash"
+        params = {"hash": token_hash}
+
     response = await _download_then_revoke(
-        authed_admin_client,
-        url,
-        migrated_db_url,
-        "UPDATE sessions SET revoked_at = now() WHERE id = :hash",
-        {"hash": hash_token(authed_admin_client.cookies["session"])},
-        monkeypatch,
+        authed_admin_client, url, migrated_db_url, statement, params, monkeypatch
     )
 
     assert first_chunk in response.content

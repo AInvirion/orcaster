@@ -12,6 +12,7 @@ name. A worker never receives another worker's row nor fails because of it.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -22,7 +23,15 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orcaster_server.audit import record_admin_action
-from orcaster_server.task_secrets.keyring import TaskSecretsKeyring, get_keyring_fresh
+from orcaster_server.task_secrets.keyring import (
+    SecretBindingError,
+    TaskSecretsKeyring,
+    get_keyring_fresh,
+    open_secret,
+    seal_secret,
+)
+
+logger = logging.getLogger(__name__)
 
 SECRET_VALUE_MAX_BYTES = 64 * 1024
 
@@ -34,7 +43,9 @@ class TaskSecretsUnconfigured(RuntimeError):
 class UndecryptableTaskSecrets(RuntimeError):
     """Declared secrets that exist but that no key decrypts.
 
-    `names` is sorted. The message names the secrets, never the values.
+    Also raised for a ciphertext bound to another workspace or name (a row
+    copied by hand or by a partial restore): it is never delivered. `names` is
+    sorted. The message names the secrets, never the values.
     """
 
     def __init__(self, names: Iterable[str]) -> None:
@@ -445,8 +456,10 @@ async def set_secret(
             {
                 "workspace_id": workspace_id,
                 "name": name,
-                "ciphertext": keyring.encrypt(value.encode("utf-8")),
-                "fingerprint": keyring.fingerprint(value),
+                "ciphertext": seal_secret(
+                    keyring, workspace_id=workspace_id, name=name, value=value
+                ),
+                "fingerprint": keyring.fingerprint(value, workspace_id=workspace_id, name=name),
                 "user_id": actor_user_id,
                 "worker_id": worker_id,
             },
@@ -534,8 +547,10 @@ async def resolve_for_task(
     only the workspace ones.
 
     Names without a stored secret are omitted (the worker looks them up in its
-    own environment). If any winning row is not decrypted by any key, it raises
-    `UndecryptableTaskSecrets` with all the affected names.
+    own environment). If any winning row is not decrypted by any key, or its
+    envelope is bound to another workspace or name, it raises
+    `UndecryptableTaskSecrets` with all the affected names. Legacy rows (the
+    bare value, written before the envelope) are delivered as they are.
     """
     wanted = sorted(set(names))
     if not wanted:
@@ -549,16 +564,31 @@ async def resolve_for_task(
     resolved: dict[str, str] = {}
     scoped: list[str] = []
     failed: list[str] = []
+    misbound: list[str] = []
     for row in rows:
         try:
-            resolved[row.name] = keyring.decrypt(bytes(row.ciphertext)).decode("utf-8")
+            resolved[row.name] = open_secret(
+                keyring, bytes(row.ciphertext), workspace_id=workspace_id, name=row.name
+            )
         except (InvalidToken, UnicodeDecodeError):
             failed.append(row.name)
             continue
+        except SecretBindingError:
+            misbound.append(row.name)
+            continue
         if row.worker_scoped:
             scoped.append(row.name)
-    if failed:
-        raise UndecryptableTaskSecrets(failed)
+    if misbound:
+        # Names only. A row whose envelope names another workspace or secret was
+        # copied there: delivering it would hand a task another secret's value.
+        logger.error(
+            "task_secrets.misbound workspace_id=%s names=%s: the stored ciphertext is bound "
+            "to another workspace or name (copied row?); not delivered. Set the secret again.",
+            workspace_id,
+            ",".join(sorted(misbound)),
+        )
+    if failed or misbound:
+        raise UndecryptableTaskSecrets(failed + misbound)
     return ResolvedSecrets(values=resolved, worker_scoped=sorted(scoped))
 
 
