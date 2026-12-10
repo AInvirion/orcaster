@@ -538,9 +538,14 @@ shown **only once**; copy it then. Otherwise it stays available in the table.
 
 ### Manage links
 
-The table shows **Label**, **URL**, **Created**, **Last seen** (when the page
-was last opened, or **never**) and **Status** (`active` or `revoked`). Click
-**Revoke** and **Revoke link** to cut access at once; this cannot be undone.
+The table shows **Label**, **URL**, **Created by**, **Created**, **Last seen**
+and **Status**. **Created by** shows **Unknown** when no creator is recorded.
+Click **Revoke** and confirm with **Revoke link** to cut access at once.
+
+To replace an active URL, click **Rotate** and confirm with **Rotate link**.
+Copy the new URL and send it to the current recipients. The previous URL
+stops working immediately. Share links have no expiry. After offboarding an
+owner, rotate each active link the former owner could access.
 
 ![The Share links page with one active link](images/operator-ui/share-links.png)
 

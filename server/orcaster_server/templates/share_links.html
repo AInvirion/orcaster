@@ -6,7 +6,7 @@
   <h1>Share links</h1>
   <p>
     A share link gives a client a read-only public status page for this
-    workspace, with no login. Revoke a link to cut access immediately.
+    workspace, with no login. Rotate a link to replace its URL, or revoke it to remove access.
   </p>
 
   {% if not urls_recoverable %}
@@ -20,9 +20,9 @@
   {% if share_token %}
   <div class="share-reveal" role="status">
     {% if urls_recoverable %}
-    <p><strong>Link created.</strong> Its URL also stays available in the table below:</p>
+    <p><strong>{{ 'Link rotated.' if share_token_rotated else 'Link created.' }}</strong> Its URL also stays available in the table below:</p>
     {% else %}
-    <p><strong>Link created.</strong> Copy it now; it is shown only once:</p>
+    <p><strong>{{ 'Link rotated.' if share_token_rotated else 'Link created.' }}</strong> Copy it now; it is shown only once:</p>
     {% endif %}
     <code id="share-token-secret">{{ share_token }}</code>
     <p class="share-url-hint">{{ base_url }}/status/{{ share_token }}
@@ -43,7 +43,7 @@
   {% if tokens %}{% include "_tz_note.html" %}{% endif %}
   <table class="share-table">
     <thead>
-      <tr><th>Label</th><th>URL</th><th>Created</th><th>Last seen</th><th>Status</th><th></th></tr>
+      <tr><th>Label</th><th>URL</th><th>Created by</th><th>Created</th><th>Last seen</th><th>Status</th><th>Actions</th></tr>
     </thead>
     <tbody>
       {% for t in tokens %}
@@ -67,11 +67,24 @@
           URL not recoverable; mint a new link
           {% endif %}
         </td>
+        <td>
+          {% if t.creator_id %}
+          {{ t.creator_name }} <span class="muted" title="User ID {{ t.creator_id }}">({{ t.creator_id[:8] }})</span>
+          {% else %}Unknown{% endif %}
+        </td>
         <td>{{ ts(t.created_at, 'datetime') }}</td>
         <td>{% if t.last_seen_at %}{{ ts(t.last_seen_at, 'datetime') }}{% else %}never{% endif %}</td>
         <td>{% if t.revoked_at %}revoked{% else %}active{% endif %}</td>
         <td>
           {% if not t.revoked_at %}
+          <form method="post" action="/admin/share-links/{{ t.id }}/rotate"
+                data-confirm-form
+                data-confirm-tone="danger"
+                data-confirm-title="Rotate share link?"
+                data-confirm-message="The current URL will stop working immediately. Copy the replacement URL and send it to your recipients."
+                data-confirm-ok-label="Rotate link">
+            <button type="submit">Rotate</button>
+          </form>
           <form method="post" action="/admin/share-links/{{ t.id }}/revoke">
             <button type="submit" class="btn-danger"
                     data-confirm
@@ -87,7 +100,7 @@
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="6">No share links yet.</td></tr>
+      <tr><td colspan="7">No share links yet.</td></tr>
       {% endfor %}
     </tbody>
   </table>

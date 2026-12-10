@@ -111,7 +111,7 @@ class Settings(BaseSettings):
     # per-variant count is a seq scan of tasks with no window). The request still
     # resolves the token against the DB: that stays outside the cache so that
     # revocation is immediate.
-    # TTL aligned with the max-age=10 emitted by the /status handlers.
+    # Defaults to the same interval as the public status page's polling.
     # 0 = disabled (passthrough; the server tests set it to 0).
     status_snapshot_cache_ttl_s: float = Field(default=10.0, alias="STATUS_SNAPSHOT_CACHE_TTL_S")
     session_cookie_secure: bool = Field(default=False, alias="SESSION_COOKIE_SECURE")
