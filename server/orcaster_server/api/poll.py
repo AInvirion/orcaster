@@ -885,8 +885,9 @@ _REFUSAL_ACTION = {
         "TASK_SECRETS_KEYS_PATH is not set; set it to the keys file and restart the server"
     ),
     "undecryptable": (
-        "no configured key decrypts these secrets; restore the key that encrypted them, "
-        "or set the secret again or delete it"
+        "no configured key decrypts these secrets, or their ciphertext is bound to another "
+        "workspace or name; restore the key that encrypted them, or set the secret again "
+        "or delete it"
     ),
 }
 

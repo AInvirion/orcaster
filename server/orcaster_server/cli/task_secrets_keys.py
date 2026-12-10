@@ -9,16 +9,19 @@ Usage:
 `TASK_SECRETS_KEYS_PATH` file.
 
 `rotate` re-encrypts every row of `task_secrets` with the primary key (the first
-in the file) through `MultiFernet.rotate` and recomputes its fingerprint, which
-derives from the primary. In the same transaction it re-encrypts the
-`token_ciphertext` of the active share links with their derived keys
-(`keyring.share_links`); rows without ciphertext are skipped (created before
-0058, minted without keys, or revoked). It prints how many rows it touched in
-each table, never values. If any row cannot be re-encrypted nothing changes and
-it names the affected rows, split by output: those that no key in the file
-decrypts (restore the old key or revoke) and the share links that no key fixes
-(revoke): a token that does not match its `token_hash`, that is not UTF-8,
-encrypted with the raw keys, or bytes that are not a Fernet token.
+in the file), as an envelope bound to its workspace and name, and recomputes its
+fingerprint, which derives from the primary and covers the workspace and the
+name. Legacy rows (the bare value, written before the envelope) are rewritten as
+envelopes; an envelope bound to another workspace or name is not rotated. In the
+same transaction it re-encrypts the `token_ciphertext` of the active share links
+with their derived keys (`keyring.share_links`); rows without ciphertext are
+skipped (created before 0058, minted without keys, or revoked). It prints how
+many rows it touched in each table, never values. If any row cannot be
+re-encrypted nothing changes and it names the affected rows, split by output:
+those that no key in the file decrypts (restore the old key or revoke) and the
+share links that no key fixes (revoke): a token that does not match its
+`token_hash`, that is not UTF-8, encrypted with the raw keys, or bytes that are
+not a Fernet token.
 
 Rotation procedure: add the new key at the top of the file the server loads,
 restart the server, run `rotate` and retire the old key.
@@ -62,7 +65,14 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from orcaster_server.config import settings
 from orcaster_server.status.tokens import hash_share_token
-from orcaster_server.task_secrets.keyring import KeyringError, TaskSecretsKeyring, load_keyring
+from orcaster_server.task_secrets.keyring import (
+    KeyringError,
+    SecretBindingError,
+    TaskSecretsKeyring,
+    load_keyring,
+    open_secret,
+    seal_secret,
+)
 
 
 class RotateError(RuntimeError):
@@ -121,14 +131,16 @@ class RotateResult:
 
 
 async def rotate_all(engine: AsyncEngine, keyring: TaskSecretsKeyring) -> RotateResult:
-    """Re-encrypt with the primary key the secrets (recomputing their fingerprint) and
-    the token of the active share links that have ciphertext. All or nothing."""
+    """Re-encrypt with the primary key the secrets (as envelopes bound to their
+    workspace and name, recomputing their fingerprint) and the token of the active
+    share links that have ciphertext. All or nothing."""
     async with engine.begin() as conn:
         rows = (
             await conn.execute(
                 text(
                     """
                     SELECT s.id, w.slug, s.name, s.ciphertext,
+                           CAST(s.workspace_id AS text) AS workspace_id,
                            CAST(s.worker_id AS text) AS worker_id
                       FROM task_secrets s
                       JOIN workspaces w ON w.id = s.workspace_id
@@ -140,21 +152,33 @@ async def rotate_all(engine: AsyncEngine, keyring: TaskSecretsKeyring) -> Rotate
         ).all()
         rotated: list[dict] = []
         failed: list[str] = []
+        misbound: list[str] = []
         for row in rows:
+            # A name can repeat per worker; tell them apart.
+            scope = f" (worker {row.worker_id})" if row.worker_id else ""
             try:
-                ciphertext = bytes(row.ciphertext)
-                value = keyring.decrypt(ciphertext).decode("utf-8")
-                rotated.append(
-                    {
-                        "id": row.id,
-                        "ct": keyring.rotate(ciphertext),
-                        "fp": keyring.fingerprint(value),
-                    }
+                value = open_secret(
+                    keyring,
+                    bytes(row.ciphertext),
+                    workspace_id=row.workspace_id,
+                    name=row.name,
                 )
             except (InvalidToken, UnicodeDecodeError):
-                # A name can repeat per worker; tell them apart.
-                scope = f" (worker {row.worker_id})" if row.worker_id else ""
                 failed.append(f"{row.slug}/{row.name}{scope}")
+                continue
+            except SecretBindingError:
+                misbound.append(f"{row.slug}/{row.name}{scope}")
+                continue
+            # A fresh envelope, not `keyring.rotate`: legacy rows become bound.
+            rotated.append(
+                {
+                    "id": row.id,
+                    "ct": seal_secret(
+                        keyring, workspace_id=row.workspace_id, name=row.name, value=value
+                    ),
+                    "fp": keyring.fingerprint(value, workspace_id=row.workspace_id, name=row.name),
+                }
+            )
         # Only active rows with ciphertext. A revoked one is never decrypted
         # (the UI does not show its URL; revoke also deletes the ciphertext).
         share_rows = (
@@ -199,7 +223,7 @@ async def rotate_all(engine: AsyncEngine, keyring: TaskSecretsKeyring) -> Rotate
                 unfixable_links.append(f"{name} (token does not match its hash)")
                 continue
             rotated_links.append({"id": row.id, "ct": keyring.share_links.rotate(ciphertext)})
-        if failed or unfixable_links:
+        if failed or unfixable_links or misbound:
             # Raising inside `begin()` rolls back the transaction. Each group
             # gets its own output: restoring a key only fixes a ciphertext that
             # no key in the file opens.
@@ -213,6 +237,12 @@ async def rotate_all(engine: AsyncEngine, keyring: TaskSecretsKeyring) -> Rotate
                         if any("/share-link:" in f for f in failed)
                         else ""
                     )
+                )
+            if misbound:
+                problems.append(
+                    "task secrets bound to another workspace or name (copied rows): "
+                    + ", ".join(misbound)
+                    + " (set these secrets again, or delete them)"
                 )
             if unfixable_links:
                 problems.append(

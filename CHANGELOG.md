@@ -59,6 +59,35 @@ This project versions the system as a whole (server + client + CLI) under a sing
   post the workspace their form was rendered for. A form from another
   workspace, for example a tab opened before switching workspace in a second
   tab, is refused with `409` and changes nothing (#97).
+- Task secrets are bound to their workspace and name. The fingerprint is now
+  an HMAC over the workspace id, the name and the value, so the same value in
+  two workspaces (or under two names) shows different fingerprints. The stored
+  ciphertext is an envelope that names its workspace and secret: a ciphertext
+  copied to another row (manual SQL, partial restore) is refused at delivery
+  with `UndecryptableTaskSecrets` and the ERROR `task_secrets.misbound`, and
+  `rotate` refuses to rotate it. Rows written before this release keep
+  decrypting and are delivered unchanged (#70).
+- **Fingerprints change once.** Existing rows keep their old fingerprint
+  until the secret is set again or `orcaster-task-secrets-keys rotate` runs;
+  `rotate` also rewrites those rows as envelopes. Plan it as one rotation
+  after the upgrade (#70).
+- **Downgrade.** A server prior to this release cannot read envelopes: it
+  refuses those tasks with `UndecryptableTaskSecrets` instead of delivering a
+  wrong value. Every secret set or rotated on this release is an envelope, so
+  take a database backup before upgrading if you may need to roll back (#70).
+- The worker logs a WARNING at startup, and for each task that carries
+  secrets, when `ORCH_BASE_URL` is `http://` to a host that is not loopback or
+  the container host (`host.containers.internal`, `host.docker.internal`):
+  those secrets travel in cleartext. The warning never includes values. Tasks
+  still run in this release. New opt-in `ORCH_ALLOW_INSECURE_SECRETS=true`
+  accepts the risk and replaces the warnings with one startup INFO line (#70).
+
+### Deprecated
+
+- Running tasks with secrets over a cleartext `ORCH_BASE_URL` (`http://` to a
+  non-loopback host). A later release will fail such tasks unless the worker
+  sets `ORCH_ALLOW_INSECURE_SECRETS=true`. Switch the worker to `https://` or
+  set the opt-in before that release (#70).
 
 ### Changed
 
