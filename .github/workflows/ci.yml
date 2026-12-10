@@ -327,6 +327,9 @@ jobs:
       - name: setup-scripts/debian13-worker
         run: bats setup-scripts/debian13-worker/tests
 
+      - name: CLA auto-sign script
+        run: bats .github/scripts/cla-auto-sign.bats
+
       # Real Caddy for the 06-caddy tests that validate and run the generated
       # Caddyfile (#82): a recent release and 2.8, the minimum that
       # TRUSTED_PROXY_RANGES needs. Pinned by version and by the SHA-512 of the

@@ -151,7 +151,7 @@ async def mint_pat(
     return token
 
 
-async def resolve_pat(db: AsyncSession, token: str) -> PatResolution:
+async def resolve_pat(db: AsyncSession, token: str, *, record_use: bool = True) -> PatResolution:
     """Resolves a Bearer token to (user, workspace, role) or a failure state.
 
     Order of the checks: unknown or revoked token, expired token and disabled
@@ -160,7 +160,7 @@ async def resolve_pat(db: AsyncSession, token: str) -> PatResolution:
     Generic message for all invalidity modes (which check failed is not
     disclosed). A rejection writes nothing to the PAT. `last_used_at` is
     updated best effort without commit (the caller commits it) only in the OK
-    state.
+    state when `record_use` is enabled.
     """
     if token.startswith(LEGACY_PAT_TOKEN_PREFIX):
         # Never looked up: the prefix alone decides. The explicit state lets the
@@ -205,9 +205,12 @@ async def resolve_pat(db: AsyncSession, token: str) -> PatResolution:
         return PatResolution(PatState.NOT_MEMBER)
 
     previous_last_used_at = pat.last_used_at
-    await db.execute(
-        update(PersonalAccessToken).where(PersonalAccessToken.id == pat.id).values(last_used_at=now)
-    )
+    if record_use:
+        await db.execute(
+            update(PersonalAccessToken)
+            .where(PersonalAccessToken.id == pat.id)
+            .values(last_used_at=now)
+        )
     return PatResolution(
         PatState.OK,
         user_id=pat.user_id,

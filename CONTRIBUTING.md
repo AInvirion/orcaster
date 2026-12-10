@@ -237,7 +237,7 @@ When you open your first pull request, the CLA bot comments on it. To sign, repl
 
 > I have read the Contributor License Agreement and I hereby accept the terms.
 
-Your GitHub login is then recorded in `.clabot`, and the CLA covers all your later contributions. If you contribute on behalf of an employer, check section 4 of the CLA first. Questions about the CLA go to legal@ainvirion.com.
+Post it from the GitHub account that authored or committed at least one commit of the pull request; only those accounts can sign there. A workflow confirms your acceptance on the pull request, and a maintainer then records your GitHub login in `.clabot` through a separate pull request and asks the CLA bot to check again. You need to do nothing else. The CLA covers all your later contributions. If you contribute on behalf of an employer, check section 4 of the CLA first. Questions about the CLA go to legal@ainvirion.com.
 
 ## Questions?
 

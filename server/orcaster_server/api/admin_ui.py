@@ -24,7 +24,8 @@ import asyncio
 import json
 import math
 import zipfile
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
@@ -36,6 +37,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response, Streamin
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
 from orcaster_server import package_version, signing, storage
 from orcaster_server.api.admin_tasks import (
@@ -68,7 +70,9 @@ from orcaster_server.status.tokens import (
     create_share_token,
     list_share_tokens,
     revoke_share_token,
+    rotate_share_token,
 )
+from orcaster_server.stream_access import StreamAccessCheck, session_stream_access
 from orcaster_server.task_outcomes import OUTCOME_NAME_RE, legacy_status_aliases
 from orcaster_server.task_secrets import blocked as task_secrets_blocked
 from orcaster_server.task_secrets import keyring as task_secrets_keyring
@@ -2200,9 +2204,7 @@ async def admin_share_links_page(
 ) -> Response:
     _require_owner(ctx)
     raw_flash = request.cookies.get(_SHARE_SECRET_FLASH_COOKIE)
-    share_token = None
-    if raw_flash:
-        share_token = parse_qs(raw_flash).get("share_token", [None])[0]
+    flash = parse_qs(raw_flash or "")
     # With a keyring, the URL of each active link is decrypted to display it;
     # without a keyring it is minted as before (URL shown only once) and the page says so.
     # A configured but broken keys file raises `KeyringError` (explicit
@@ -2216,13 +2218,33 @@ async def admin_share_links_page(
         "share_links.html",
         {
             "tokens": tokens,
-            "share_token": share_token,
+            "share_token": flash.get("share_token", [None])[0],
+            "share_token_rotated": flash.get("rotated") == ["1"],
             "urls_recoverable": keyring is not None,
             "base_url": settings.public_base_url.rstrip("/"),
         },
     )
     if raw_flash:
         response.delete_cookie(_SHARE_SECRET_FLASH_COOKIE, path=_SHARE_SECRET_FLASH_PATH)
+    return response
+
+
+def _share_link_redirect(token: str, *, rotated: bool = False) -> RedirectResponse:
+    # Reveal the URL on the GET after the POST. Without a keyring, that is the
+    # only opportunity to copy it.
+    flash = {"share_token": token}
+    if rotated:
+        flash["rotated"] = "1"
+    response = RedirectResponse(url="/admin/share-links", status_code=303)
+    response.set_cookie(
+        _SHARE_SECRET_FLASH_COOKIE,
+        urlencode(flash),
+        max_age=_SECRET_FLASH_MAX_AGE,
+        path=_SHARE_SECRET_FLASH_PATH,
+        httponly=True,
+        secure=settings.session_cookie_secure,
+        samesite="lax",
+    )
     return response
 
 
@@ -2241,6 +2263,7 @@ async def admin_share_link_mint(
         session,
         workspace_id=ctx.workspace_id,
         label=clean_label,
+        created_by_user_id=ctx.user.id,
         # Re-reads the file if it changed on disk; the URL is encrypted with the
         # current primary key, not the one this process loaded at startup.
         keyring=task_secrets_keyring.get_keyring_fresh(),
@@ -2260,20 +2283,14 @@ async def admin_share_link_mint(
         payload={"label": clean_label},
     )
     await session.commit()
-    # PRG: the secret travels via the flash cookie and is revealed after the redirect (GET),
-    # not in POST state (an F5 would not issue another token). Without a keyring it is the
-    # only time it is shown.
-    resp = RedirectResponse(url="/admin/share-links", status_code=303)
-    resp.set_cookie(
-        _SHARE_SECRET_FLASH_COOKIE,
-        f"share_token={token}",
-        max_age=_SECRET_FLASH_MAX_AGE,
-        path=_SHARE_SECRET_FLASH_PATH,
-        httponly=True,
-        secure=settings.session_cookie_secure,
-        samesite="lax",
-    )
-    return resp
+    return _share_link_redirect(token)
+
+
+def _share_link_id(token_id: str) -> str:
+    try:
+        return str(UUID(token_id))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=404, detail="token not found") from exc
 
 
 # auth: gated by require_workspace; owner-only (members get 403). The origin is
@@ -2286,11 +2303,7 @@ async def admin_share_link_revoke(
     token_id: str,
 ) -> RedirectResponse:
     _require_owner(ctx)
-    # Malformed UUID → 404 (not a 500 from a pg parse error). Same criterion as PATs.
-    try:
-        token_id = str(UUID(token_id))
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=404, detail="token not found") from exc
+    token_id = _share_link_id(token_id)
     ok = await revoke_share_token(session, token_id=token_id, workspace_id=ctx.workspace_id)
     if not ok:
         raise HTTPException(status_code=404, detail="token not found")
@@ -2305,6 +2318,47 @@ async def admin_share_link_revoke(
     )
     await session.commit()
     return RedirectResponse(url="/admin/share-links", status_code=303)
+
+
+# auth: owner-only; require_session validates the origin, as for mint and revoke.
+@router.post("/share-links/{token_id}/rotate")
+async def admin_share_link_rotate(
+    session: SessionDep,
+    ctx: WorkspaceDep,
+    token_id: str,
+) -> RedirectResponse:
+    _require_owner(ctx)
+    token_id = _share_link_id(token_id)
+    replacement = await rotate_share_token(
+        session,
+        token_id=token_id,
+        workspace_id=ctx.workspace_id,
+        created_by_user_id=ctx.user.id,
+        keyring=task_secrets_keyring.get_keyring_fresh(),
+    )
+    if replacement is None:
+        raise HTTPException(status_code=404, detail="token not found")
+    token, replacement_id, label = replacement
+    await record_admin_action(
+        session,
+        workspace_id=ctx.workspace_id,
+        action="revoke_share_token",
+        target_kind="share_token",
+        target_id=token_id,
+        actor=ctx.user.id,
+        payload={"replacement_token_id": replacement_id},
+    )
+    await record_admin_action(
+        session,
+        workspace_id=ctx.workspace_id,
+        action="mint_share_token",
+        target_kind="share_token",
+        target_id=replacement_id,
+        actor=ctx.user.id,
+        payload={"label": label, "replaces_token_id": token_id},
+    )
+    await session.commit()
+    return _share_link_redirect(token, rotated=True)
 
 
 # --- Task secrets -----------------------------------
@@ -4208,6 +4262,7 @@ async def admin_execution_output_by_uuid(
 # auth: gated by require_workspace (session + membership); role-based authz (owner/member) TODO
 @router.get("/executions/{execution_id}/output/download")
 async def admin_execution_output_download(
+    request: Request,
     execution_id: str,
     session: SessionDep,
     ctx: WorkspaceDep,
@@ -4227,9 +4282,10 @@ async def admin_execution_output_download(
     execution_id = await resolve_execution_in_workspace(
         session, workspace_id=ctx.workspace_id, execution_id=execution_id
     )
+    check_access = session_stream_access(request, ctx)
     # Release the request connection now: the generator uses its own short sessions.
     await session.rollback()
-    return stream_output_gzip(execution_id, format)
+    return stream_output_gzip(execution_id, format, check_access=check_access)
 
 
 # --- Artifact download ---------------------------------------
@@ -4307,9 +4363,19 @@ def _collected_detail(collected_at: datetime) -> str:
     )
 
 
+async def _read_artifact_chunk(
+    chunks: Iterator[bytes], check_access: StreamAccessCheck
+) -> bytes | None:
+    """Read the next chunk. None means access ended; empty bytes mean EOF."""
+    if not await check_access():
+        return None
+    return await run_in_threadpool(next, chunks, b"")
+
+
 # auth: gated by require_workspace (session + membership)
 @router.get("/executions/{execution_id}/artifacts/{artifact_id}/download")
 async def admin_execution_artifact_download(
+    request: Request,
     execution_id: str,
     artifact_id: int,
     session: SessionDep,
@@ -4359,8 +4425,16 @@ async def admin_execution_artifact_download(
     disposition = (
         f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(raw_name, safe='')}"
     )
+    check_access = session_stream_access(request, ctx)
+    await session.rollback()
+
+    async def _generate() -> AsyncIterator[bytes]:
+        with closing(iter_artifact_bytes(abs_path)) as chunks:
+            while chunk := await _read_artifact_chunk(chunks, check_access):
+                yield chunk
+
     return StreamingResponse(
-        iter_artifact_bytes(abs_path),
+        _generate(),
         media_type=row["content_type"] or "application/octet-stream",
         headers={
             "Content-Disposition": disposition,
@@ -4392,15 +4466,16 @@ class _StreamingZipSink:
     def flush(self) -> None:  # ZipFile.close() calls it
         pass
 
-    def drain(self) -> Iterator[bytes]:
-        if self._buf:
-            yield bytes(self._buf)
-            self._buf.clear()
+    def drain(self) -> bytes:
+        data = bytes(self._buf)
+        self._buf.clear()
+        return data
 
 
 # auth: gated by require_workspace (session + membership)
 @router.get("/executions/{execution_id}/artifacts.zip")
 async def admin_execution_artifacts_zip(
+    request: Request,
     execution_id: str,
     session: SessionDep,
     ctx: WorkspaceDep,
@@ -4443,19 +4518,27 @@ async def admin_execution_artifacts_zip(
         if not abs_path.is_file():
             raise HTTPException(status_code=404, detail=f"artifact bytes missing: {rel_path!r}")
 
-    def _generate() -> Iterator[bytes]:
-        # Non-seekable sink: `ZipFile` keeps its own offset counter
-        # (`zf.start_dir`/`fp.tell()` proxied) when the stream is not seekable,
-        # so draining (`drain`) what has been written so far does not break the offsets
-        # of the central directory. Draining after each `write` bounds the memory
-        # peak to one artifact. ZIP_STORED: no recompression (the bytes are already
-        # on disk; the network already negotiates gzip separately if applicable).
+    check_access = session_stream_access(request, ctx)
+    await session.rollback()
+
+    async def _generate() -> AsyncIterator[bytes]:
+        # The non-seekable sink keeps ZIP offsets valid as each chunk is drained.
         sink = _StreamingZipSink()
         with zipfile.ZipFile(sink, "w", zipfile.ZIP_STORED) as zf:
             for abs_path, rel_path in paths:
-                zf.write(abs_path, arcname=rel_path)
-                yield from sink.drain()
-        yield from sink.drain()
+                info = zipfile.ZipInfo.from_file(abs_path, arcname=rel_path)
+                with zf.open(info, "w") as entry, closing(iter_artifact_bytes(abs_path)) as chunks:
+                    while True:
+                        chunk = await _read_artifact_chunk(chunks, check_access)
+                        if chunk is None:
+                            return
+                        if not chunk:
+                            break
+                        entry.write(chunk)
+                        yield sink.drain()
+                yield sink.drain()
+        if await check_access():
+            yield sink.drain()
 
     return StreamingResponse(
         _generate(),
@@ -4486,7 +4569,7 @@ def format_sse(message: SseMessage) -> str:
 
 
 @router.get("/events")
-async def admin_events(request: Request, ctx: WorkspaceDep):
+async def admin_events(request: Request, ctx: WorkspaceDep, session: SessionDep):
     """Dashboard SSE stream for the operator's active workspace.
 
     One connection per operator, multiplexed: it emits events named by
@@ -4509,7 +4592,9 @@ async def admin_events(request: Request, ctx: WorkspaceDep):
         topics = frozenset(parsed) if parsed else None
 
     workspace_id = str(ctx.workspace_id)
-    queue = sse_bus_instance.subscribe(workspace_id, topics=topics)
+    check_access = session_stream_access(request, ctx)
+    # Return the connection used by the initial membership read before streaming.
+    await session.rollback()
     heartbeat = max(1, int(settings.sse_heartbeat_interval_seconds))
 
     async def _generate():
@@ -4517,15 +4602,22 @@ async def admin_events(request: Request, ctx: WorkspaceDep):
         # client disconnects it cancels the generator, which raises CancelledError in the
         # await and runs the finally block (unsubscribe). That is why an
         # explicit request.is_disconnected() check is not needed.
+        queue = sse_bus_instance.subscribe(workspace_id, topics=topics)
         try:
+            if not await check_access():
+                return
             yield ": connected\n\n"
             while True:
                 try:
                     message = await asyncio.wait_for(queue.get(), timeout=heartbeat)
-                    yield format_sse(message)
                 except TimeoutError:
-                    # Cloudflare anti-524 keepalive.
+                    message = None
+                if not await check_access():
+                    return
+                if message is None:
                     yield ": ping\n\n"
+                else:
+                    yield format_sse(message)
         finally:
             sse_bus_instance.unsubscribe(workspace_id, queue)
 

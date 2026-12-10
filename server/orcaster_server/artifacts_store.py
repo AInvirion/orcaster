@@ -22,7 +22,7 @@ import hashlib
 import os
 import shutil
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -247,7 +247,7 @@ def discard_staged(staged: list[StagedArtifact]) -> None:
         s.tmp_path.unlink(missing_ok=True)
 
 
-def iter_artifact_bytes(abs_path: Path, *, chunk_size: int = _WRITE_CHUNK) -> Iterator[bytes]:
+def iter_artifact_bytes(abs_path: Path, *, chunk_size: int = _WRITE_CHUNK) -> Generator[bytes]:
     """Read an artifact in chunks (for download streaming)."""
     with abs_path.open("rb") as f:
         while chunk := f.read(chunk_size):

@@ -528,6 +528,7 @@
   // Mode 2: the button is NOT an htmx trigger (it has data-confirm-url). The
   //   click opens the dialog; on OK, JS does a direct fetch and resolves
   //   data-confirm-after.
+  // A form with data-confirm-form uses normal browser navigation after confirmation.
   function initConfirmDialog() {
     const dlg = document.getElementById('confirm-dialog');
     if (!dlg) return;
@@ -708,6 +709,16 @@
       } catch (err) {
         alert('Action failed: ' + (err && err.message ? err.message : err));
       }
+    });
+
+    // Navigate through the form's redirect so one-time response messages and
+    // secrets are rendered in the browser, where the owner can see them.
+    document.body.addEventListener('submit', async function (evt) {
+      const actionForm = evt.target;
+      if (!actionForm.matches('form[data-confirm-form]')) return;
+      evt.preventDefault();
+      const { ok } = await open(optsFromElement(actionForm));
+      if (ok) actionForm.submit();
     });
 
     // Exposes the programmatic open() for callers without data-* (e.g. the

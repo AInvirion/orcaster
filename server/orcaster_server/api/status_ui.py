@@ -6,9 +6,8 @@ revoked or nonexistent token, or a disabled workspace → generic 404 (does
 not reveal existence).
 
 Fully read-only: no actions, no payloads, no per-task data beyond the count
-by status. Refresh by HTMX polling (every 10s) with a cacheable response
-(Cache-Control: public, max-age=10), not SSE. The rest of the /status/* plane
-is no-store by default (middleware).
+by status. HTMX polls every 10s. Status content requires HTTP cache revalidation
+(Cache-Control: no-cache). The rest of /status/* defaults to no-store in middleware.
 """
 
 from __future__ import annotations
@@ -103,11 +102,7 @@ async def status_page(
         "status.html",
         {"snap": snap, "token": token},
     )
-    # The full page is cacheable with the same TTL as the summary. Required
-    # by the Cloudflare Cache Rule: without an explicit header, the edge
-    # would apply its default. The no-store of the other routes is stamped by
-    # StatusSecurityHeadersMiddleware (main.py).
-    resp.headers["Cache-Control"] = "public, max-age=10"
+    resp.headers["Cache-Control"] = "no-cache"
     return resp
 
 
@@ -154,7 +149,5 @@ async def status_summary(
         "_status_summary.html",
         {"snap": snap, "token": token},
     )
-    # Cacheable response: the same response serves everyone sharing the token
-    # during the 10s window (Cloudflare/browser absorb bursts).
-    resp.headers["Cache-Control"] = "public, max-age=10"
+    resp.headers["Cache-Control"] = "no-cache"
     return resp
