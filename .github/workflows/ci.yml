@@ -16,6 +16,10 @@ permissions:
 jobs:
   server:
     name: server (lint + tests)
+    # Keep the server wheel blocking through the existing main ruleset.
+    # A failed dependency would otherwise skip this required check.
+    needs: server-wheel
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -42,10 +46,15 @@ jobs:
       TEST_DATABASE_URL: postgresql+asyncpg://tasktest:tasktest@127.0.0.1:5432/tasktest
 
     steps:
+      - name: Require a successful server wheel smoke test
+        if: needs.server-wheel.result != 'success'
+        run: exit 1
+        working-directory: .
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # uv is pinned: it decides the criterion of `uv lock --check`, so a
           # bump is a reviewable change, like those of ruff or golangci-lint.
@@ -138,6 +147,41 @@ jobs:
       - name: Check licences against the third-party notice
         run: make licenses-orcaster
 
+  server-wheel:
+    name: server wheel (build + smoke)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: smoke
+          POSTGRES_PASSWORD: smoke
+          POSTGRES_DB: smoke
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U smoke -d smoke"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: server/uv.lock
+          python-version: "3.13"
+
+      - name: Build and smoke-test the wheel
+        env:
+          WHEEL_SMOKE_DATABASE_URL: postgresql+asyncpg://smoke:smoke@127.0.0.1:5432/smoke
+        run: server/scripts-dev/wheel-smoke.sh
+
   # Worker wheel: it is built, installed in a clean venv outside the checkout
   # and tested (import, --help, --version, no top-level `app`/`alembic`/`scripts`).
   # uv is pinned as in the other jobs.
@@ -149,7 +193,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.8"
           enable-cache: true
@@ -174,7 +218,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # uv is pinned: it decides the criterion of `uv lock --check`, so a
           # bump is a reviewable change, like those of ruff or golangci-lint.
@@ -223,7 +267,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.8"
           enable-cache: true
@@ -241,12 +285,46 @@ jobs:
       - name: Tests (pytest)
         run: uv run pytest
 
+  # The unit tests call worker helpers directly, so they cannot see a container
+  # that fails to start or a task that can read the worker credential. This job
+  # recreates a real worker from the default mode to ORCH_TASK_ISOLATION=uid
+  # with `make up client` (generated flags, image entrypoint, same data volume)
+  # in the runner's rootless Podman, against a stub server.
+  worker-task-uid:
+    name: worker (task UID upgrade, rootless Podman)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: client/uv.lock
+          python-version: "3.13"
+
+      - name: Podman version
+        run: |
+          podman --version
+          podman info --format 'rootless={{.Host.Security.Rootless}}'
+
+      - name: Upgrade a worker to UID isolation
+        run: client/scripts/task-uid-upgrade-smoke.sh
+
   bats:
     name: bats (shell tests)
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv for the release wheel tests
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.8"
+          python-version: "3.13"
 
       # bats-core by tag and verified commit: the apt package on ubuntu-latest
       # is older and the suites ask for `bats_require_minimum_version 1.5.0`.

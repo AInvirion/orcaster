@@ -44,7 +44,11 @@ from pathlib import Path
 
 from orcaster_worker.runner import kill_process_group
 from orcaster_worker.task_cache import create_execution_run_dir
-from orcaster_worker.task_env import build_scrubbed_base_env, warn_missing_declared
+from orcaster_worker.task_env import (
+    build_scrubbed_base_env,
+    warn_missing_declared,
+    warn_undeclared_proxy,
+)
 from orcaster_worker.task_user import start_task, stop_task, task_filesystem, task_fs_call
 
 log = logging.getLogger("orcaster.worker.venv_manager")
@@ -206,6 +210,7 @@ async def ephemeral_venv(
     # same `secrets` as build_scrubbed_base_env: a name the server supplies is
     # injected and does not count as missing.
     warn_missing_declared(task_env, task_id=execution_id, secrets=secrets)
+    warn_undeclared_proxy(task_env, task_id=execution_id)
 
     task_scratch: Path | None = None
     task_dirs: dict[str, str] = {}

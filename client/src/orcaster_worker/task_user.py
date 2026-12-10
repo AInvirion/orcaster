@@ -138,8 +138,19 @@ def task_fs_call[**P, T](
         return function(*args, **kwargs)
 
 
+class ArtifactRejectedError(PermissionError):
+    """The path is not a regular file owned by the task UID.
+
+    This is a refusal, not a read failure: the collector skips the path, as it
+    skips symlinks and directories."""
+
+
 def open_task_artifact(path: Path) -> BinaryIO:
-    """Open a task-owned regular file without following any symlink."""
+    """Open a task-owned regular file without following any symlink.
+
+    Raises :class:`ArtifactRejectedError` for a path that is not a regular
+    file owned by the task UID. Any other ``OSError`` comes from the kernel
+    (missing path, symlink, I/O error) and is classified by the caller."""
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("artifact path must be absolute and normalized")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -153,11 +164,30 @@ def open_task_artifact(path: Path) -> BinaryIO:
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != TASK_UID:
-                raise PermissionError("artifact must be a task-owned regular file")
+                raise ArtifactRejectedError("artifact must be a task-owned regular file")
             return os.fdopen(fd, "rb")
         except BaseException:
             os.close(fd)
             raise
+
+
+def check_uid_uv_cache(uv_cache_dir: Path | None, cache_root: Path) -> None:
+    """Require an explicit uv cache to live inside the task cache.
+
+    Dependency builds write the uv cache and a cache flush deletes it, both with
+    the task's filesystem IDs. The comparison is lexical, so a ``..`` component
+    is refused: ``<cache>/../shared/uv`` starts with the cache path and names a
+    tree outside it."""
+    if uv_cache_dir is None:
+        return
+    if (
+        not uv_cache_dir.is_absolute()
+        or ".." in uv_cache_dir.parts
+        or not uv_cache_dir.is_relative_to(cache_root)
+    ):
+        raise ValueError(
+            "the uv cache must be an absolute, normalized path inside the UID-isolated task cache"
+        )
 
 
 async def check_task_uid(cache_root: Path, *, strict: bool) -> None:

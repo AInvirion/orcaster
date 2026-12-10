@@ -61,7 +61,12 @@ from orcaster_worker.api import (
     OrchestratorAPI,
     ShutdownError,
 )
-from orcaster_worker.artifacts import ArtifactsSpec, collect_artifacts, plan_batches
+from orcaster_worker.artifacts import (
+    ArtifactReadError,
+    ArtifactsSpec,
+    collect_artifacts,
+    plan_batches,
+)
 from orcaster_worker.cache_flush import flush_caches
 from orcaster_worker.config import Settings, load_settings, warn_legacy_env
 from orcaster_worker.dispatcher import dispatch_run_batch
@@ -100,8 +105,13 @@ from orcaster_worker.task_cache import (
     sweep_trash_dirs,
     trash_root,
 )
-from orcaster_worker.task_env import describe_env_sources, render_names
-from orcaster_worker.task_user import check_task_uid, task_fs_call
+from orcaster_worker.task_env import (
+    describe_env_sources,
+    render_names,
+    warn_lowercase_proxy_mismatch,
+)
+from orcaster_worker.task_user import check_task_uid, check_uid_uv_cache, task_fs_call
+from orcaster_worker.transport_security import secrets_sent_in_cleartext
 from orcaster_worker.venv_manager import (
     VenvAbandonedError,
     VenvCreationError,
@@ -708,6 +718,53 @@ def _warn_if_memory_cap_missing() -> None:
         )
 
 
+_CLEARTEXT_DELIVERY_RISK = (
+    "ORCH_BASE_URL uses http to a host that is not loopback: task secrets delivered by "
+    "the server travel in cleartext and anyone on the network path can read them"
+)
+_CLEARTEXT_DELIVERY_FIX = (
+    "Use an https:// ORCH_BASE_URL. A later release will fail tasks that carry secrets "
+    "over such a URL unless ORCH_ALLOW_INSECURE_SECRETS=true"
+)
+
+
+def _warn_if_secrets_in_cleartext(settings: Settings) -> None:
+    """Startup notice when `ORCH_BASE_URL` would carry task secrets in cleartext.
+
+    `http` to loopback or to the container host (`host.containers.internal`)
+    logs nothing. With `ORCH_ALLOW_INSECURE_SECRETS=true` the operator already
+    accepted the risk: one INFO line instead of the WARNING. It never aborts in
+    this release; it names the risk and the host, never a secret.
+    """
+    if not secrets_sent_in_cleartext(str(settings.server_url)):
+        return
+    if settings.allow_insecure_secrets:
+        log.info(
+            "startup: %s; accepted with ORCH_ALLOW_INSECURE_SECRETS=true", _CLEARTEXT_DELIVERY_RISK
+        )
+        return
+    log.warning("startup: %s. %s.", _CLEARTEXT_DELIVERY_RISK, _CLEARTEXT_DELIVERY_FIX)
+
+
+def _warn_if_task_secrets_in_cleartext(settings: Settings, task: PollTaskPayload) -> None:
+    """Per-task WARNING when this task's secrets arrived over a cleartext URL.
+
+    Logs how many secrets, never their values. Silent without secrets,
+    over https or loopback, and with `ORCH_ALLOW_INSECURE_SECRETS=true`.
+    """
+    if not task.secrets or settings.allow_insecure_secrets:
+        return
+    if not secrets_sent_in_cleartext(str(settings.server_url)):
+        return
+    log.warning(
+        "task_id=%s received %d secret(s) in cleartext: %s. %s.",
+        task.task_id,
+        len(task.secrets),
+        _CLEARTEXT_DELIVERY_RISK,
+        _CLEARTEXT_DELIVERY_FIX,
+    )
+
+
 # Worker variables that a task in legacy mode inherits and that the startup
 # warning names: the enrollment token and the worker credential.
 # Names only; the warning never prints values.
@@ -1062,6 +1119,10 @@ async def _dispatch_poll_task(
         await _emit_synthetic_output(api, settings, task, stderr=task.secrets_error)
         await _safe_complete_poll(api, task, status="failed", exit_code=2)
         return
+
+    # The secrets already crossed the network: only warn (#70). A later release
+    # fails the task here unless ORCH_ALLOW_INSECURE_SECRETS=true.
+    _warn_if_task_secrets_in_cleartext(settings, task)
 
     # 4. Reserved (in-process control op).
     effective_command = task.command if task.command is not None else "run_batch"
@@ -2284,15 +2345,23 @@ async def _upload_artifacts(
       True (`failed` makes no sense: the server already reassigned).
     - transient errors: retry with backoff until exhausted; if exhausted and
       `required` -> False; if not `required` -> True (best-effort, logged).
-    - 413: if `required` -> False; otherwise -> True (best-effort)."""
-    files = task_fs_call(
-        task_owned,
-        collect_artifacts,
-        artifacts_dir,
-        include=spec.include,
-        exclude=spec.exclude,
-        task_owned=task_owned,
-    )
+    - 413: if `required` -> False; otherwise -> True (best-effort).
+    - a selected file that cannot be read (UID mode): if `required` -> False,
+      nothing is uploaded; otherwise the readable files are uploaded."""
+    try:
+        files = task_fs_call(
+            task_owned,
+            collect_artifacts,
+            artifacts_dir,
+            include=spec.include,
+            exclude=spec.exclude,
+            task_owned=task_owned,
+        )
+    except ArtifactReadError as exc:
+        log.warning("task_id=%s %s; required=%s", task_id, exc, spec.required)
+        if spec.required:
+            return False
+        files = exc.readable
     if not files:
         return True
     batches = plan_batches(files, max_request_bytes=max_request_bytes)
@@ -2528,6 +2597,7 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     # basicConfig only so that the ERROR reaches the log with formatting.
     make_process_non_dumpable()
     _take_egress_key_from_environ(settings)
+    warn_lowercase_proxy_mismatch()
 
     # Local logs mask the secrets of the task in progress.
     install_log_redaction()
@@ -2545,6 +2615,7 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     # gives it away until a task runs away. It goes early, right after configuring
     # the logging, so it lands on the first screen of the log.
     _warn_if_memory_cap_missing()
+    _warn_if_secrets_in_cleartext(settings)
 
     # Per-task allowlist orphaned by a hard kill during the egress window. It goes
     # before the fail-fasts (isolation and pubkey): even if the worker aborts, the
@@ -2560,10 +2631,7 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     if isolate_uid:
         try:
             cache_root = settings.resolved_cache_root()
-            if settings.uv_cache_dir is not None and not settings.uv_cache_dir.is_relative_to(
-                cache_root
-            ):
-                raise ValueError("the uv cache must be inside the UID-isolated task cache")
+            check_uid_uv_cache(settings.uv_cache_dir, cache_root)
             await check_task_uid(cache_root, strict=settings.enforce_isolation)
         except (OSError, RuntimeError, ValueError) as exc:
             log.error("refusing to start UID-isolated worker: %s", exc)

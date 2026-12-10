@@ -27,6 +27,7 @@ stores no git credentials. That same release leaves a root copy in
 | `05-smoke-test.sh`   | Checks rootless setup, image, config and connectivity; prints the final steps. |
 | `06-autostart.sh`    | Enables autostart at boot through a `systemd --user` unit; run it after `make up client`. Not part of `run-all`. Under `EGRESS_ISOLATION=1` it also persists the unit of the `orcaster-proxy$(SUFFIX)` sidecar and orders the worker after it (`--after`/`--wants`). |
 | `user-bus.sh`        | Access to the worker user's `systemd --user` manager: derives `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` when missing, checks that the manager responds and stops the unit before the container is recreated. Used by `make up client`, `make up-proxy` and `06-autostart.sh`; it is not a provisioning step and not part of `run-all`. |
+| `task-isolation-mode.sh` | Prints `uid` when a worker env file makes the container start with `ORCH_TASK_ISOLATION=uid`, reading the file with the rules of `podman run --env-file`. Used by `make up client` to pick the container flags; it is not a provisioning step and not part of `run-all`. |
 | `run-all-worker.sh`  | Runs 00..05 in order. `--from NN` to resume. |
 | `fleet-disk-check.sh`| Day-2 ops: measures over SSH the disk of each fleet worker against the same criterion as the gate. Read-only; not part of provisioning. |
 
@@ -622,6 +623,9 @@ exactly where it matters). It measures exactly what the worker measures:
 effective `cache_root` of each container, compared against
 `ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION` (if set, any
 value) or otherwise `ORCH_ORCASTER_CACHE_MIN_FREE_FRACTION` (default `0.20`).
+Without `ORCH_ORCASTER_CACHE_ROOT` it measures the worker's default:
+`/var/cache/orcaster`, or `/var/cache/orcaster-task` when the container runs
+with `ORCH_TASK_ISOLATION=uid`.
 
 It is **read-only**: it deletes no cache, restarts no containers and modifies
 no host.

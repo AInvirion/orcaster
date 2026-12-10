@@ -258,6 +258,7 @@ environment).
 | `ORCH_API_KEY` | -- | **Not configured through env** (the runtime ignores it). The `api_key` is obtained through self-registration (with an enrollment token) and persisted in `state.json` (volume `orcaster-data`). See the startup callout in [Quick install](#quick-install). |
 | `ORCH_ENROLLMENT_TOKEN` | -- | Enrollment token required on the **first start** when `ORCH_API_KEY` is empty (the worker does `POST /v1/workers/register`). It can be single-use or multi-use (`max_uses`) — one multi-use token serves several workers of a fleet. Once the identity is persisted in `state.json`, it can be left empty. See the startup callout above. |
 | `ORCH_WORKER_NAME` | -- | Optional name to tell workers apart on the same host. |
+| `ORCH_ALLOW_INSECURE_SECRETS` | `false` | Task secrets travel inside the poll response. With an `http://` `ORCH_BASE_URL` to a host that is not loopback or the container host (`host.containers.internal`, `host.docker.internal`) they travel in cleartext: the worker logs a WARNING at startup and for each task with secrets, never the values, and still runs the task. **A later release will fail those tasks** unless this is `true`. Today `true` only replaces the warnings with one startup INFO line. Prefer `https://`. |
 | `ORCH_CAPABILITIES` | -- | Flat JSON name → boolean\|number that tasks request in `eligibility.capabilities`, e.g. `{"gpu":true,"gpu_memory_mb":8192}`. It is sent on `register` and on every `poll`, so changing it does not re-enroll. No quotes around it. Empty: declares nothing; `{}`: clears the stored ones. Invalid: the worker does not start. |
 | `ORCH_HOSTNAME` | -- | Explicit override of the hostname reported on `register`. If empty, the worker uses `HOST_HOSTNAME` → `/etc/host_hostname` → `socket.gethostname()`. |
 | `HOST_HOSTNAME` | -- | Hostname of the host where the container runs. Useful inside Podman/Docker: without this value, `socket.gethostname()` returns the container hash (e.g. `7f3a2b1c9e0d`). Pass `-e HOST_HOSTNAME=$(hostname)` or mount `/etc/hostname:/etc/host_hostname:ro`. |
@@ -656,17 +657,22 @@ neither.
 Behavior to keep in mind when declaring isolation with `EGRESS_ISOLATION=1`
 active:
 
-- **The proxy is not transparent to strict `task_env`.** `HTTPS_PROXY`,
-  `HTTP_PROXY` and `NO_PROXY` are not part of the fixed passthrough base: a task
-  with strict `task_env` does not inherit them, so its traffic does not use the
-  sidecar and, on the `--internal` network, does not get out (not even to hosts
-  in its `egress_allowlist`). If the task needs network access, declare them
-  explicitly in `task_env` next to its secrets (`--env HTTPS_PROXY --env
-  HTTP_PROXY --env NO_PROXY ...`); they are re-injected from the worker's env.
-- **A declared name that the worker does not have is reported, not a failure.**
-  In strict mode, a `task_env` name that is not in the worker's environment
-  (`EXTRA_ENV`) and is not provided by a stored secret of the task is not
-  injected and the task starts anyway. `ephemeral_venv` logs, once per
+- **The proxy reaches strict `task_env` tasks.** With `EGRESS_ISOLATION=1` the
+  worker adds `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase forms to
+  every strict task environment, declared or not. `make up client` marks this
+  topology with `ORCH_EGRESS_ISOLATION=1`; a worker created by an earlier release
+  needs `make up client` again. With `EGRESS_ISOLATION=0` a proxy from the
+  worker env file reaches a strict task only if the task declares it. The
+  lowercase values are copied
+  from the uppercase ones of the same worker. A declared lowercase name takes
+  the worker lowercase value if there is one, otherwise the uppercase value.
+  Server secrets with these names are refused; `ALL_PROXY` and `GIT_*` are not
+  injected. The proxy still applies the task `egress_allowlist`.
+- **Missing environment variables.**
+  With egress isolation, a declared lowercase proxy name can take its uppercase
+  worker value. The worker checks this fallback before reporting missing names.
+  If neither the worker nor a stored task secret supplies a value, the task
+  starts without that variable. `ephemeral_venv` logs, once per
   execution and before launching `uv`, a `WARNING` with the task id
   (`task_id=<id>`, the one shown by `orcaster task`) and the absent names, only
   names and never values, each with `%r`: `task_id=<id> task_env declares N
@@ -719,16 +725,13 @@ worker writes the allowlist before creating the venv, so `uv venv` /
 dependency declared by URL (a `github.com` tarball, `git+https://...`) installs
 fine as long as its host is in the `egress_allowlist`.
 
-Note: the strict `task_env` limit from the previous point applies **also to the
-install phase**. `uv venv`/`uv pip install` run with the same scrubbed env as
-the task's commands (`venv_manager.py::_spawn_uv` uses
-`build_scrubbed_base_env(task_env)`), so a task with strict `task_env` that does
-not declare `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` leaves `uv` without a proxy
-inside the `--internal` network: `venv setup` fails within seconds with a DNS
-resolution error (`dns error`, `Name does not resolve`; not a proxy `DENY` nor a
-connection timeout), even if the host is in the `egress_allowlist`. If the task
-declares `task_env` and its `requirements` need network access, include the
-three proxy variables in `task_env`.
+Note: the install phase gets the same environment. `uv venv`/`uv pip install`
+run with the same scrubbed env as the task commands
+(`venv_manager.py::_spawn_uv` uses `build_scrubbed_base_env(task_env)`), so the
+proxy variables are injected there too. At startup the worker logs one WARNING
+for each lowercase proxy name of its environment that differs from its uppercase
+name (the name only, never the value), and one warning per execution, with the
+task id, when a strict task declares none of the proxy names.
 
 ### Recommended allowlist for tasks that download packages or data
 
@@ -946,6 +949,7 @@ environment or `.env` always carries the `ORCH_` prefix:
 | `ORCH_BASE_URL` | `http://localhost:8000` | Base URL of the orchestrator. |
 | `ORCH_STATE_DIR` | `~/.orcaster-worker` | Local state (`state.json`). |
 | `ORCH_ENROLLMENT_TOKEN` | -- | Enrollment token (first start without an `api_key`). |
+| `ORCH_ALLOW_INSECURE_SECRETS` | `false` | Accept task secrets over a cleartext `http://` `ORCH_BASE_URL` to a non-loopback host (see above). |
 | `ORCH_POLL_MIN_SECONDS` | `1.0` | Minimum cadence between polls (lower clamp). |
 | `ORCH_POLL_MAX_SECONDS` | `30.0` | Maximum cadence between polls (upper clamp + backoff). |
 | `ORCH_LEASE_SECONDS` | `120` | Lease TTL. |
@@ -977,6 +981,24 @@ Environment variables recognized by the script:
 | `SKIP_BUILD` | — | If defined, skips `podman build` (use when the image already exists). |
 | `SKIP_SERVER` | — | If defined, skips migrations and server startup (assumes it is already running). |
 | `WORKER_NETWORK_MODE` | — | If `host`, the worker is started with `--network host` (useful in CI). |
+
+### Task UID upgrade smoke test
+
+The `scripts/task-uid-upgrade-smoke.sh` script upgrades a worker from the
+default mode to `ORCH_TASK_ISOLATION=uid` the way an operator does. It creates
+the container twice with `make up client` on the same data volume, against a
+stub server that signs tasks. It checks that the upgraded worker starts through
+its normal entrypoint, keeps its enrollment, runs the task as UID 1001, denies
+it `state.json` with a permission error and uploads a required artifact. CI
+runs it in rootless Podman.
+
+```bash
+# From the repository root; needs rootless Podman, make and uv
+client/scripts/task-uid-upgrade-smoke.sh
+```
+
+It runs with `EGRESS_ISOLATION=0`, because the stub server speaks plain http
+and the egress sidecar only tunnels https.
 
 ---
 

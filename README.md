@@ -264,8 +264,8 @@ Or with the CLI. Install `orcaster` in one of three ways:
   (`<archive>.sbom.json`). Check the archive against the SHA-256 in
   `orcaster-<version>-checksums.txt`, or verify its build provenance with
   `gh attestation verify <archive> -R AInvirion/orcaster`, then put the binary
-  on your `PATH`. The same release also carries the server and worker bundles
-  and the worker wheel; see [Releasing Orcaster](docs/releasing.md);
+  on your `PATH`. The same release carries the server and worker bundles and
+  wheels. See [Releasing Orcaster](docs/releasing.md).
 - with Go:
 
   ```bash
@@ -469,7 +469,10 @@ The rootless Podman user namespace must map UIDs and GIDs 1000 and 1001.
 
 Recreating the worker reapplies ownership to its existing data volume and
 preserves enrollment. Tasks use a separate `-uid` cache volume, so caches
-start empty in UID mode. Point explicit cache overrides at a directory owned
+start empty in UID mode. The worker's own temporary directory moves to its
+private home tmpfs, which the task UID cannot enter. `make up client` reads
+the setting the way Podman reads the env file: leading whitespace is ignored
+and the last assignment wins. Point explicit cache overrides at a directory owned
 by the task UID and keep the uv cache under that root. To revert, remove the
 setting or set it to `off` and recreate the worker using the same procedure.
 The worker resumes using its previous cache volume.

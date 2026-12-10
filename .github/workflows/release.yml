@@ -2,6 +2,7 @@
 # with every component as an asset, named after its component:
 #   orcaster-server-X.Y.Z.tar.gz                server bundle (Debian 13 installer)
 #   orcaster-worker-X.Y.Z.tar.gz                worker bundle (install-release.sh)
+#   orcaster_server-X.Y.Z-py3-none-any.whl      server wheel (pip name)
 #   orcaster_worker-X.Y.Z-py3-none-any.whl      worker wheel (pip name)
 #   orcaster-cli-X.Y.Z-<os>-<arch>.tar.gz|.zip  CLI binaries, each with an SBOM
 #   orcaster-X.Y.Z-checksums.txt                SHA-256 of every asset
@@ -79,7 +80,7 @@ jobs:
           ops/release/check-licenses.sh
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Build server and worker assets
         # Fails unless the tag, server/pyproject.toml and client/pyproject.toml

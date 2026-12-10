@@ -78,6 +78,8 @@ case "$1" in
                 case "$var" in
                     ORCH_ORCASTER_CACHE_ROOT)
                         [ -n "${FAKE_CACHE_ROOT:-}" ] && echo "$FAKE_CACHE_ROOT" ;;
+                    ORCH_TASK_ISOLATION)
+                        [ -n "${FAKE_TASK_ISOLATION:-}" ] && echo "$FAKE_TASK_ISOLATION" ;;
                     ORCH_ORCASTER_CACHE_MIN_FREE_FRACTION)
                         [ -n "${FAKE_MIN_FREE:-}" ] && echo "$FAKE_MIN_FREE" ;;
                     ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION)
@@ -376,4 +378,37 @@ H
     [[ "$report" == *"NOT MEASURED"* ]]
     run grep -q "BELOW FLOOR" <<< "$report"
     [ "$status" -ne 0 ]
+}
+
+# The worker's implicit cache root depends on the isolation mode
+# (config.py::resolved_cache_root). The path that reaches statvfs is the last
+# argument of the logged `podman exec ... python -c <script> <path>` call.
+measured_path() { grep -x " $1" "$CALLS"; }
+
+@test "fleet-disk-check: an implicit cache root is the default volume when UID isolation is off" {
+    export FAKE_STAT_OUT="1000000000 900000000"
+    for mode in '' off; do
+        : > "$CALLS"
+        FAKE_TASK_ISOLATION="$mode" run bash "$SCRIPT" solo-host
+        [ "$status" -eq 0 ]
+        measured_path /var/cache/orcaster
+    done
+}
+
+@test "fleet-disk-check: an implicit cache root is the task volume under UID isolation" {
+    export FAKE_STAT_OUT="1000000000 900000000"
+    export FAKE_TASK_ISOLATION=uid
+    run bash "$SCRIPT" solo-host
+    [ "$status" -eq 0 ]
+    measured_path /var/cache/orcaster-task
+    run measured_path /var/cache/orcaster
+    [ "$status" -ne 0 ]
+}
+
+@test "fleet-disk-check: an explicit cache root wins over the isolation mode" {
+    export FAKE_STAT_OUT="1000000000 900000000"
+    export FAKE_TASK_ISOLATION=uid FAKE_CACHE_ROOT=/srv/cache
+    run bash "$SCRIPT" solo-host
+    [ "$status" -eq 0 ]
+    measured_path /srv/cache
 }

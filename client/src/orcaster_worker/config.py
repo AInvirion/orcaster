@@ -153,6 +153,13 @@ class Settings(BaseSettings):
         alias="BASE_URL",
     )
 
+    # Explicit acknowledgement that task secrets travel in cleartext because
+    # `BASE_URL` is `http` to a host that is not loopback or the container host
+    # (`transport_security.secrets_sent_in_cleartext`). In this release it only
+    # replaces the warnings with a single startup notice; a later release fails
+    # such tasks unless it is `true`.
+    allow_insecure_secrets: bool = Field(default=False, alias="ALLOW_INSECURE_SECRETS")
+
     # Local state
     state_dir: Path = Field(default_factory=_default_state_dir)
 

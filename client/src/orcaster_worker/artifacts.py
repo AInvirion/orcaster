@@ -11,12 +11,13 @@ isolation.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from orcaster_worker.task_user import open_task_artifact
+from orcaster_worker.task_user import ArtifactRejectedError, open_task_artifact
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,27 @@ class ArtifactFile:
     size_bytes: int
     sha256: str
 
+
+class ArtifactReadError(OSError):
+    """Selected regular files could not be read while collecting.
+
+    ``rel_paths`` names them and ``readable`` holds the files that were
+    collected. The caller decides: a ``required`` block fails the execution,
+    an optional one uploads ``readable``."""
+
+    def __init__(self, rel_paths: list[str], readable: list[ArtifactFile], cause: OSError) -> None:
+        super().__init__(f"cannot read artifact(s) {', '.join(rel_paths)}: {cause}")
+        self.rel_paths = rel_paths
+        self.readable = readable
+
+
+# Errors of the UID-scoped opener that mean "this path is no longer a regular
+# file here": it vanished, a parent stopped being a directory, or it became a
+# symlink (O_NOFOLLOW) or a socket. A task can replace a path while it is being
+# collected, so these are skipped like the symlinks and directories that the
+# scan already ignores. Anything else (EIO, EACCES, a filesystem-ID failure) is
+# a selected regular file that could not be read.
+_REPLACED_PATH_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO})
 
 # Read chunk size when hashing (bounds memory with large files).
 _HASH_CHUNK = 1024 * 1024
@@ -105,10 +127,18 @@ def collect_artifacts(
 
     Missing dir → empty list. Directories and symlinks are ignored (regular
     files only): following a symlink would upload bytes from outside the
-    artifacts dir, which is not the ORCASTER_ARTIFACTS_DIR contract."""
+    artifacts dir, which is not the ORCASTER_ARTIFACTS_DIR contract.
+
+    With ``task_owned`` the files are opened with the task's filesystem IDs. A
+    path that the opener rejects, or that was replaced during the scan, is
+    skipped. A selected regular file that cannot be read raises
+    :class:`ArtifactReadError` once the scan ends, so a required output is
+    never dropped in silence."""
     if not artifacts_dir.is_dir():
         return []
     out: list[ArtifactFile] = []
+    unreadable: list[str] = []
+    read_failure: OSError | None = None
     for abs_path in sorted(artifacts_dir.rglob("*")):
         if abs_path.is_symlink() or not abs_path.is_file():
             continue
@@ -118,17 +148,21 @@ def collect_artifacts(
             continue
         if exclude and _matches(rel_str, exclude):
             continue
-        # Isolated tasks can replace a path while it is being collected.
-        # Treat paths rejected by the UID-scoped opener as absent.
         try:
             sha256, size = _sha256_and_size(abs_path, task_owned=task_owned)
-        except OSError:
-            if task_owned:
+        except OSError as exc:
+            if not task_owned:
+                raise
+            if isinstance(exc, ArtifactRejectedError) or exc.errno in _REPLACED_PATH_ERRNOS:
                 continue
-            raise
+            unreadable.append(rel_str)
+            read_failure = read_failure or exc
+            continue
         out.append(
             ArtifactFile(rel_path=rel_str, abs_path=abs_path, size_bytes=size, sha256=sha256)
         )
+    if read_failure is not None:
+        raise ArtifactReadError(unreadable, out, read_failure) from read_failure
     return out
 
 

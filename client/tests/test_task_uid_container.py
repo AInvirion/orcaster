@@ -3,6 +3,11 @@
 Run once with ORCASTER_TEST_TASK_UID=off and the default worker flags to seed
 the data volume. Run with ORCASTER_TEST_TASK_UID=uid and the opt-in worker
 flags against the same data volume to check the upgrade.
+
+This file calls worker helpers directly and is skipped unless the mode is set.
+The upgrade through the normal entrypoint, with the flags `make up client`
+generates, is exercised by client/scripts/task-uid-upgrade-smoke.sh, which CI
+runs in rootless Podman.
 """
 
 from __future__ import annotations
