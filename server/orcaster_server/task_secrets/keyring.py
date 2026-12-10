@@ -11,7 +11,7 @@ States:
   secrets;
 - set but unreadable, empty or with an invalid key: `KeyringError`, which stops
   the server at startup (same criterion as the Ed25519 key);
-- set and valid: `TaskSecretsKeyring` (a `MultiFernet`) cached by path and file
+- set and valid: `TaskSecretsKeyring` (wraps a `MultiFernet`) cached by path and file
   signature (inode, mtime, ctime and size); `reload_keyring_if_changed` reloads
   it when it changed on disk, and `get_keyring_fresh` checks that signature in
   the uses that are not the poll.
@@ -40,7 +40,7 @@ import os
 import re
 import uuid
 from collections.abc import Sequence
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 
 from cryptography.fernet import Fernet, MultiFernet
 from cryptography.hazmat.primitives import hashes
@@ -105,8 +105,20 @@ def _derive_fernet_key(key: bytes, info: bytes) -> bytes:
     return base64.urlsafe_b64encode(raw)
 
 
-class TaskSecretsKeyring(MultiFernet):
-    """`MultiFernet` (primary first) that also computes the fingerprint of a value.
+class SecretCipher(Protocol):
+    """What `seal_secret`, `open_secret` and the service need: a `MultiFernet` or the keyring."""
+
+    def encrypt(self, msg: bytes) -> bytes: ...
+
+    def decrypt(self, msg: bytes | str, ttl: int | None = None) -> bytes: ...
+
+
+class TaskSecretsKeyring:
+    """Holds a `MultiFernet` (primary first) and also computes the fingerprint of a value.
+
+    It wraps the `MultiFernet` instead of subclassing it: from cryptography 51
+    `MultiFernet` is a Rust type that cannot be subclassed. The Fernet methods
+    delegate to it unchanged, so the tokens are the same as before.
 
     `share_links` is a separate `MultiFernet`, with keys derived in the same
     order, for the share-link token. `key_ids` holds the non-secret id of each
@@ -116,7 +128,7 @@ class TaskSecretsKeyring(MultiFernet):
     def __init__(self, keys: Sequence[bytes]) -> None:
         if not keys:
             raise KeyringError("task secrets keyring needs at least one key")
-        super().__init__([Fernet(k) for k in keys])
+        self._fernet = MultiFernet([Fernet(k) for k in keys])
         self._fingerprint_key = HKDF(
             algorithm=hashes.SHA256(),
             length=32,
@@ -127,6 +139,27 @@ class TaskSecretsKeyring(MultiFernet):
             [Fernet(_derive_fernet_key(k, _SHARE_LINK_HKDF_INFO)) for k in keys]
         )
         self.key_ids: tuple[str, ...] = tuple(key_id(k) for k in keys)
+
+    def encrypt(self, msg: bytes) -> bytes:
+        """Fernet token of `msg` with the primary key."""
+        return self._fernet.encrypt(msg)
+
+    def encrypt_at_time(self, msg: bytes, current_time: int) -> bytes:
+        return self._fernet.encrypt_at_time(msg, current_time)
+
+    def decrypt(self, msg: bytes | str, ttl: int | None = None) -> bytes:
+        """Plaintext of a token encrypted with any key; `InvalidToken` otherwise."""
+        return self._fernet.decrypt(msg, ttl)
+
+    def decrypt_at_time(self, msg: bytes | str, ttl: int, current_time: int) -> bytes:
+        return self._fernet.decrypt_at_time(msg, ttl, current_time)
+
+    def rotate(self, msg: bytes | str) -> bytes:
+        """Re-encrypt with the primary a token encrypted with any key."""
+        return self._fernet.rotate(msg)
+
+    def extract_timestamp(self, msg: bytes | str) -> int:
+        return self._fernet.extract_timestamp(msg)
 
     @property
     def primary_key_id(self) -> str:
@@ -184,7 +217,7 @@ def _canonical_workspace_id(workspace_id: str) -> str:
     return str(uuid.UUID(str(workspace_id)))
 
 
-def seal_secret(fernet: MultiFernet, *, workspace_id: str, name: str, value: str) -> bytes:
+def seal_secret(fernet: SecretCipher, *, workspace_id: str, name: str, value: str) -> bytes:
     """Fernet token of the envelope that binds `value` to `(workspace_id, name)`."""
     body = json.dumps(
         {"ws": _canonical_workspace_id(workspace_id), "name": name, "v": value},
@@ -225,7 +258,7 @@ def open_plaintext(plaintext: bytes, *, workspace_id: str, name: str) -> str:
     return envelope["v"]
 
 
-def open_secret(fernet: MultiFernet, ciphertext: bytes, *, workspace_id: str, name: str) -> str:
+def open_secret(fernet: SecretCipher, ciphertext: bytes, *, workspace_id: str, name: str) -> str:
     """Decrypt a stored secret and check that it belongs to `(workspace_id, name)`.
 
     Raises `InvalidToken` (no key decrypts it), `UnicodeDecodeError` (legacy

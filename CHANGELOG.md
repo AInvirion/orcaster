@@ -121,6 +121,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
   `workspace_members.disabled_at` and the audit actions `remove_member`,
   `leave_workspace`, `disable_member`, `enable_member`, `change_member_role`,
   `disable_user` and `enable_user` (target kinds `member` and `user`).
+- The server accepts `cryptography>=50,<52`. `TaskSecretsKeyring` now wraps a
+  `MultiFernet` instead of subclassing it: cryptography 51 reimplemented Fernet
+  in Rust and `MultiFernet` can no longer be subclassed, so the server failed
+  to import. Tokens are unchanged; stored task secrets and share-link URLs
+  still decrypt.
 
 ## [2.0.2] - 2026-12-05
 
