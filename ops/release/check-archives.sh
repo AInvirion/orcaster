@@ -9,7 +9,7 @@
 #   - every CLI archive holds LICENSE, NOTICE, THIRD_PARTY, README.md and the
 #     binary `orcaster` (`orcaster.exe` in the windows .zip), at its root;
 #   - COMPONENTS holds exactly orcaster-server-<version>.tar.gz,
-#     orcaster-worker-<version>.tar.gz and
+#     orcaster-worker-<version>.tar.gz, orcaster_server-<version>-py3-none-any.whl and
 #     orcaster_worker-<version>-py3-none-any.whl;
 #   - orcaster-<version>-checksums.txt lists every one of those files with its
 #     SHA-256.
@@ -90,8 +90,13 @@ if [ "$count" -eq 0 ]; then
     status=1
 fi
 
-expected="orcaster-server-$VERSION.tar.gz orcaster-worker-$VERSION.tar.gz orcaster_worker-$VERSION-py3-none-any.whl"
-for name in $expected; do
+expected=(
+    "orcaster-server-$VERSION.tar.gz"
+    "orcaster-worker-$VERSION.tar.gz"
+    "orcaster_server-$VERSION-py3-none-any.whl"
+    "orcaster_worker-$VERSION-py3-none-any.whl"
+)
+for name in "${expected[@]}"; do
     if [ -f "$COMPONENTS/$name" ]; then
         check_listed "$COMPONENTS/$name"
     else
@@ -102,7 +107,7 @@ done
 for file in "$COMPONENTS"/* "$COMPONENTS"/.[!.]*; do
     [ -e "$file" ] || continue
     name="$(basename "$file")"
-    case " $expected " in
+    case " ${expected[*]} " in
         *" $name "*) ;;
         *) echo "ERROR: unexpected file $name in $COMPONENTS: every file there becomes a release asset." >&2; status=1 ;;
     esac
@@ -112,4 +117,4 @@ if [ "$status" -ne 0 ]; then
     echo "FAILED: release assets of $VERSION" >&2
     exit 1
 fi
-echo "OK  $VERSION: $count CLI archives (names, LICENSE, NOTICE, THIRD_PARTY, README.md, binary), server and worker bundles, worker wheel, all in $SUMS_NAME"
+echo "OK  $VERSION: $count CLI archives (names, LICENSE, NOTICE, THIRD_PARTY, README.md, binary), server and worker bundles and wheels, all in $SUMS_NAME"

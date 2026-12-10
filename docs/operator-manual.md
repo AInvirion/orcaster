@@ -9,6 +9,8 @@ It assumes the server and its workers are already running.
 - Installing or running the server and the workers, and the full reference of
   the dashboard and workspace administration, are in the
   [User manual](user-manual.md).
+- To run a server from a GitHub release wheel, see
+  [Install the server wheel](releasing.md#install-the-server-wheel).
 - The complete flag reference of the CLI is in the
   [CLI guide](../orcaster/README.md).
 
@@ -129,6 +131,15 @@ workspace where your membership is disabled, but that was not revoked (for
 example, a membership disabled directly in the database), answers `403`
 (`not a workspace member`). Tokens of your other workspaces are not affected.
 
+Open downloads verify the original session or PAT and workspace access before
+each log batch or artifact chunk. If a check fails, the response ends and the
+download may be incomplete. Dashboard SSE verifies the session and workspace
+access before sending an event or idle heartbeat and closes when a check fails.
+
+Share links stay active when an owner loses access. Rotate the affected URLs
+from [Share links](operator-manual-ui.md#7-share-links) and send the replacements
+to the current recipients.
+
 ### Account lock (server host)
 
 The server administrator can lock an account in every workspace at once from
@@ -187,7 +198,7 @@ A worker reads these payload keys:
 | `commands` | yes | Non-empty list of shell commands. Each runs with `/bin/sh -c`, in order, in a fresh temporary directory; the batch stops at the first non-zero exit. The task's exit code is the one of the last command that ran. |
 | `timeout_seconds` | no | Time limit **per command**. When it is absent, the worker's own default applies (60 seconds unless the worker host changed it). A command that hits it is killed, the batch continues with the next command, and the run ends `failed`. |
 | `task_env` | no | Names of environment variables the task receives (see [Secrets and environment](#secrets-and-environment)). |
-| `egress_allowlist` | no | Hosts the task may reach (see [Network egress](#network-egress)). |
+| `egress_allowlist` | no | Hosts the task may reach. At most 256 entries, each at most 255 characters (see [Network egress](#network-egress)). |
 | `artifacts` | no | `{"include": [...], "exclude": [...], "required": bool}`: collect the files the task writes (see [Artifacts](#artifacts)). |
 | `outcomes` | no | Names for exit codes, read by the server; see [Outcomes](user-manual.md#analyzing-completions-and-failures-outcomes). |
 
@@ -205,7 +216,7 @@ A complete payload, saved as `task.json`:
     "python -c 'import json, os; json.dump({\"ok\": True}, open(os.environ[\"ORCASTER_ARTIFACTS_DIR\"] + \"/result.json\", \"w\"))'"
   ],
   "timeout_seconds": 600,
-  "task_env": ["API_TOKEN", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"],
+  "task_env": ["API_TOKEN"],
   "egress_allowlist": ["pypi.org", "files.pythonhosted.org", "api.example.com"],
   "artifacts": {"include": ["**/*.json"], "required": true}
 }
@@ -304,15 +315,20 @@ the listed hosts, on ports 80 and 443:
 - `*.example.com` or `.example.com` matches the domain and its subdomains;
 - `[]` allows nothing beyond the proxy's base list.
 
+The server returns HTTP 422 if the allowlist exceeds either limit on task
+creation, fork, worker command, or control-op. Workers still receive stored
+tasks with oversized allowlists. To fork one of those tasks, supply a
+replacement allowlist within both limits.
+
 Traffic goes through the worker's egress proxy. Under a strict `task_env`,
-include `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in `task_env`, or the task
-(including the `requirements` install) cannot resolve any host. Package
-installs need their index hosts in the allowlist too (`pypi.org`,
+the worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
+forms by itself, for the task commands and for the `requirements` install; the
+task does not need to declare them. Package installs need their index hosts in
+the allowlist too (`pypi.org`,
 `files.pythonhosted.org`).
 
 ```sh
 orcaster task create --payload '{"requirements": ["requests"], "commands": ["python fetch.py"]}' \
-  --env HTTPS_PROXY --env HTTP_PROXY --env NO_PROXY \
   --egress-allow pypi.org --egress-allow files.pythonhosted.org --egress-allow api.example.com
 ```
 
@@ -545,11 +561,11 @@ commands. What matters when you enqueue:
 | `422` on create | Invalid field: unknown key, `task_env` entry that is not a name, idempotency key reused with a different payload, unknown worker id in `--target`. | Read the error message; it names the field. |
 | Task stays `queued` | No online worker, none with the required capabilities, the only target worker is paused or offline, `run_at` is in the future, or the server cannot decrypt a referenced secret. | `orcaster task get <id>`; check the **Workers** panel; see [A task waiting for an eligible worker](user-manual.md#task-waiting-for-an-eligible-worker). |
 | `failed`, exit code `2` | Payload lacks `requirements` or `commands`, or the worker could not run the task. | Fix the payload; read `orcaster task output <id>`. |
-| `failed`, exit code `1`, `venv setup failed` | A requirement could not be installed: wrong name, or the package index is not reachable under egress isolation. | Add the index hosts to `egress_allowlist` and the proxy variables to `task_env`. |
+| `failed`, exit code `1`, `venv setup failed` | A requirement could not be installed: wrong name, or the package index is not reachable under egress isolation. | Check the requirement name and add any required index hosts to `egress_allowlist`. |
 | `failed` with `[batch] timeout during command #N` in the log (exit code often negative or `-1`) | A command hit the per-command `timeout_seconds` (60 seconds by default) and was killed. | Set `timeout_seconds` in the payload. |
 | `cancelled`, reason `outer_timeout` | The run exceeded `--exec-timeout`. | Raise it, or retry with `auto_retry.retryable_cancelled_reasons`. |
 | Other exit codes | The code of the last command that ran. | See [Exit codes](user-manual.md#exit-codes). |
-| Network call fails with `403` or a name-resolution error | The host is not in `egress_allowlist`, or the proxy variables are missing from `task_env`. | Add both; see [Proxy DENY](user-manual.md#proxy-deny-403-when-downloading-something). |
+| Network call fails with `403` or a name-resolution error | The proxy denied the host, or the worker could not resolve a host name. | Check the host in `egress_allowlist` and the worker’s proxy and DNS configuration. See [Proxy DENY](user-manual.md#proxy-deny-403-when-downloading-something). |
 | No artifacts on the task page | No `artifacts` block in the payload; files written outside `$ORCASTER_ARTIFACTS_DIR`; upload rejected by a size limit or the workspace quota. | Add `"artifacts": {}`; write into `$ORCASTER_ARTIFACTS_DIR`; set `"required": true` to make upload failures visible as `failed`. |
 | Artifact shows **Collected**, download returns `410` | Its bytes were moved to external storage by a retention process. | Ask the server administrator. |
 

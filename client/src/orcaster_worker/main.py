@@ -61,7 +61,12 @@ from orcaster_worker.api import (
     OrchestratorAPI,
     ShutdownError,
 )
-from orcaster_worker.artifacts import ArtifactsSpec, collect_artifacts, plan_batches
+from orcaster_worker.artifacts import (
+    ArtifactReadError,
+    ArtifactsSpec,
+    collect_artifacts,
+    plan_batches,
+)
 from orcaster_worker.cache_flush import flush_caches
 from orcaster_worker.config import Settings, load_settings, warn_legacy_env
 from orcaster_worker.dispatcher import dispatch_run_batch
@@ -78,7 +83,7 @@ from orcaster_worker.secret_redaction import (
     set_active_redactor,
 )
 from orcaster_worker.signing import build_task_message, load_public_key, verify_signature
-from orcaster_worker.state import Credentials
+from orcaster_worker.state import Credentials, protect_existing_state
 from orcaster_worker.state import load as load_creds
 from orcaster_worker.state import save as save_creds
 from orcaster_worker.sysinfo import (
@@ -100,7 +105,15 @@ from orcaster_worker.task_cache import (
     sweep_trash_dirs,
     trash_root,
 )
-from orcaster_worker.task_env import describe_env_sources, render_names
+from orcaster_worker.task_env import (
+    describe_env_sources,
+    missing_declared_names,
+    render_names,
+    required_env_names,
+    warn_lowercase_proxy_mismatch,
+)
+from orcaster_worker.task_user import check_task_uid, check_uid_uv_cache, task_fs_call
+from orcaster_worker.transport_security import secrets_sent_in_cleartext
 from orcaster_worker.venv_manager import (
     VenvAbandonedError,
     VenvCreationError,
@@ -446,6 +459,8 @@ class EnrollmentTokenRejectedError(RuntimeError):
 
 
 async def ensure_credentials(api: OrchestratorAPI, settings: Settings) -> Credentials:
+    if settings.task_isolation == "uid":
+        protect_existing_state(settings.state_dir)
     creds = load_creds(settings.state_dir)
     if creds is not None:
         log.info("Reusing existing worker_id=%s", creds.worker_id)
@@ -537,6 +552,12 @@ def _extract_task_payload(
     return list(raw_reqs), list(raw_cmds), raw_timeout
 
 
+def _as_str_list(value: object) -> list[str] | None:
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return list(value)
+    return None
+
+
 def _extract_isolation_payload(
     payload: dict[str, Any],
 ) -> tuple[list[str] | None, list[str] | None]:
@@ -546,13 +567,8 @@ def _extract_isolation_payload(
     (even []). Malformed -> None (tolerant: the server already validates at creation;
     a worker must not crash because of a crooked payload)."""
 
-    def _as_str_list(v: object) -> list[str] | None:
-        if isinstance(v, list) and all(isinstance(x, str) for x in v):
-            return list(v)
-        return None
-
-    task_env = _as_str_list(payload["task_env"]) if "task_env" in payload else None
-    egress = _as_str_list(payload["egress_allowlist"]) if "egress_allowlist" in payload else None
+    task_env = _as_str_list(payload.get("task_env"))
+    egress = _as_str_list(payload.get("egress_allowlist"))
     return task_env, egress
 
 
@@ -705,6 +721,53 @@ def _warn_if_memory_cap_missing() -> None:
         )
 
 
+_CLEARTEXT_DELIVERY_RISK = (
+    "ORCH_BASE_URL uses http to a host that is not loopback: task secrets delivered by "
+    "the server travel in cleartext and anyone on the network path can read them"
+)
+_CLEARTEXT_DELIVERY_FIX = (
+    "Use an https:// ORCH_BASE_URL. A later release will fail tasks that carry secrets "
+    "over such a URL unless ORCH_ALLOW_INSECURE_SECRETS=true"
+)
+
+
+def _warn_if_secrets_in_cleartext(settings: Settings) -> None:
+    """Startup notice when `ORCH_BASE_URL` would carry task secrets in cleartext.
+
+    `http` to loopback or to the container host (`host.containers.internal`)
+    logs nothing. With `ORCH_ALLOW_INSECURE_SECRETS=true` the operator already
+    accepted the risk: one INFO line instead of the WARNING. It never aborts in
+    this release; it names the risk and the host, never a secret.
+    """
+    if not secrets_sent_in_cleartext(str(settings.server_url)):
+        return
+    if settings.allow_insecure_secrets:
+        log.info(
+            "startup: %s; accepted with ORCH_ALLOW_INSECURE_SECRETS=true", _CLEARTEXT_DELIVERY_RISK
+        )
+        return
+    log.warning("startup: %s. %s.", _CLEARTEXT_DELIVERY_RISK, _CLEARTEXT_DELIVERY_FIX)
+
+
+def _warn_if_task_secrets_in_cleartext(settings: Settings, task: PollTaskPayload) -> None:
+    """Per-task WARNING when this task's secrets arrived over a cleartext URL.
+
+    Logs how many secrets, never their values. Silent without secrets,
+    over https or loopback, and with `ORCH_ALLOW_INSECURE_SECRETS=true`.
+    """
+    if not task.secrets or settings.allow_insecure_secrets:
+        return
+    if not secrets_sent_in_cleartext(str(settings.server_url)):
+        return
+    log.warning(
+        "task_id=%s received %d secret(s) in cleartext: %s. %s.",
+        task.task_id,
+        len(task.secrets),
+        _CLEARTEXT_DELIVERY_RISK,
+        _CLEARTEXT_DELIVERY_FIX,
+    )
+
+
 # Worker variables that a task in legacy mode inherits and that the startup
 # warning names: the enrollment token and the worker credential.
 # Names only; the warning never prints values.
@@ -736,9 +799,8 @@ def _ensure_strict_isolation_or_die(settings: Settings) -> None:
     like ``*_TOKEN`` would catch tokens the operator keeps in
     ``EXTRA_ENV`` on purpose. Only names are logged, never values.
 
-    ``ORCH_ENFORCE_ISOLATION`` closes only the environment inheritance route (the
-    full copy of legacy mode); it is not a sandbox against a task that
-    reads files or the worker process, which runs with the same uid.
+    ``ORCH_ENFORCE_ISOLATION`` controls environment inheritance.
+    ``ORCH_TASK_ISOLATION`` controls which UID runs the task.
     """
     names = settings.isolation_required_names
     log.info(
@@ -969,6 +1031,7 @@ async def _safe_complete_poll(
     status: str,
     exit_code: int | None,
     cancelled_reason: str | None = None,
+    missing_required_env: bool = False,
 ) -> None:
     try:
         await api.complete(
@@ -977,6 +1040,7 @@ async def _safe_complete_poll(
             exit_code=exit_code,
             status=status,
             cancelled_reason=cancelled_reason,
+            missing_required_env=missing_required_env,
         )
         log.info(
             "Completed task_id=%s status=%s exit_code=%s",
@@ -1061,14 +1125,40 @@ async def _dispatch_poll_task(
         await _safe_complete_poll(api, task, status="failed", exit_code=2)
         return
 
-    # 4. Reserved (in-process control op).
+    # The secrets already crossed the network: only warn (#70). A later release
+    # fails the task here unless ORCH_ALLOW_INSECURE_SECRETS=true.
+    _warn_if_task_secrets_in_cleartext(settings, task)
+
+    # 4. Reserved (in-process control op). It runs without a command
+    # environment, so a required subset could never be checked: reject it
+    # instead of reporting success (rows stored before the server rule).
     effective_command = task.command if task.command is not None else "run_batch"
     if effective_command in RESERVED_COMMANDS:
+        if isinstance(task.payload, dict) and "task_env_required" in task.payload:
+            await _reject_required_env_config(api, settings, task)
+            return
         await _run_reserved(api, settings, task)
         return
 
     # 5. Work task -> subprocess (ephemeral venv + dispatch_run_batch).
     await _run_external(api, settings, busy, stop, task)
+
+
+_INVALID_REQUIRED_ENV = "Invalid task environment configuration: payload.task_env_required\n"
+
+
+async def _reject_required_env_config(
+    api: OrchestratorAPI,
+    settings: Settings,
+    task: PollTaskPayload,
+) -> None:
+    """Fail a task whose ``task_env_required`` the worker cannot enforce.
+
+    Names only the field, never an entry: a stored entry may be a secret pasted
+    in place of a name."""
+    log.warning("task_id=%s rejected: invalid payload.task_env_required", task.task_id)
+    await _emit_synthetic_output(api, settings, task, stderr=_INVALID_REQUIRED_ENV)
+    await _safe_complete_poll(api, task, status="failed", exit_code=2, missing_required_env=True)
 
 
 async def _run_reserved(
@@ -1170,6 +1260,24 @@ async def _run_external(
         )
         return
     requirements, commands, timeout_seconds = parsed
+    isolate_uid = settings.task_isolation == "uid"
+
+    required = required_env_names(task.payload)
+    if required is None:
+        await _reject_required_env_config(api, settings, task)
+        return
+    missing, _ = missing_declared_names(required, secrets=task.secrets)
+    if missing:
+        await _emit_synthetic_output(
+            api,
+            settings,
+            task,
+            stderr=f"Missing required task environment variables: {render_names(missing, ', ')}\n",
+        )
+        await _safe_complete_poll(
+            api, task, status="failed", exit_code=2, missing_required_env=True
+        )
+        return
 
     # Single streamer for the whole execution: venv setup + run_batch share
     # the same seq counter and the same backlog channel. It is created before
@@ -1234,7 +1342,7 @@ async def _run_external(
     abort_reason: str | None = None
     try:
         reset_stats = await asyncio.to_thread(
-            reset_other_job_caches, cache_root, keep_job_key=job_key
+            task_fs_call, isolate_uid, reset_other_job_caches, cache_root, keep_job_key=job_key
         )
     except Exception as e:  # noqa: BLE001
         reset_stats = ResetStats(dirs_deleted=0, bytes_freed_est=0, failed_dirs=())
@@ -1269,7 +1377,7 @@ async def _run_external(
     # uv per-job: UV_CACHE_DIR lives inside the job's dir unless there is an explicit
     # worker-wide override (settings.uv_cache_dir).
     try:
-        cache_dir = ensure_task_cache_dir(cache_root, job_key)
+        cache_dir = task_fs_call(isolate_uid, ensure_task_cache_dir, cache_root, job_key)
     except OSError as e:
         cache_dir = None
         log.warning(
@@ -1330,6 +1438,7 @@ async def _run_external(
         # governed the dispatch. It goes INSIDE the try so the `finally` below
         # closes the window on every setup failure path.
         _apply_task_egress(settings.egress_allow_file, egress_allowlist, settings.egress_key_bytes)
+        uid_venv = {"uid_cache_root": cache_root} if isolate_uid else {}
         async with ephemeral_venv(
             execution_id=str(task.task_id),
             requirements=requirements,
@@ -1338,6 +1447,7 @@ async def _run_external(
             task_env=task_env,
             secrets=task.secrets,
             abandon_event=busy.abandon_event,
+            **uid_venv,
         ) as venv:
             if busy.abandon_event.is_set() or stop.is_set():
                 # Close the egress window BEFORE reporting to the server and
@@ -1374,7 +1484,9 @@ async def _run_external(
                 cmd_env.pop(_k, None)
             if cache_dir is not None:
                 try:
-                    _, prepared_artifacts_dir = _prepare_cache_env(
+                    _, prepared_artifacts_dir = task_fs_call(
+                        isolate_uid,
+                        _prepare_cache_env,
                         cmd_env,
                         cache_root=cache_root,
                         job_key=job_key,
@@ -1401,8 +1513,8 @@ async def _run_external(
 
             run_dir: Path | None = None
             try:
-                run_dir = create_execution_run_dir(
-                    settings.resolved_cache_root(), task_id=task.task_id
+                run_dir = task_fs_call(
+                    isolate_uid, create_execution_run_dir, cache_root, task_id=task.task_id
                 )
             except OSError as e:
                 log.warning(
@@ -1443,7 +1555,9 @@ async def _run_external(
                 )
                 if run_dir is not None:
                     with contextlib.suppress(Exception):
-                        await asyncio.to_thread(shutil.rmtree, run_dir, True)  # ignore_errors=True
+                        await asyncio.to_thread(
+                            task_fs_call, isolate_uid, shutil.rmtree, run_dir, ignore_errors=True
+                        )
                 # Always with a deadline: without it, a server that goes down right
                 # as the execution ends would block the drain (and the worker poll)
                 # indefinitely. Outside shutdown the deadline is the lease timeout,
@@ -1642,6 +1756,7 @@ async def _run_external(
     # After /complete the execution is terminal and the endpoint would return 409.
     artifacts_ok = True
     if artifacts_spec.enabled and artifacts_dir is not None:
+        uid_artifacts = {"task_owned": True} if isolate_uid else {}
         artifacts_ok = await _upload_artifacts(
             api,
             task_id=task.task_id,
@@ -1650,6 +1765,7 @@ async def _run_external(
             spec=artifacts_spec,
             max_request_bytes=settings.artifact_request_max_bytes,
             upload_timeout=settings.artifact_upload_timeout,
+            **uid_artifacts,
         )
         if not artifacts_ok and artifacts_spec.required:
             await _emit_synthetic_output(
@@ -1680,7 +1796,9 @@ async def _run_external(
     # success; on `failed`/`cancelled` it is kept so a retry can reuse it.
     if settings.cache_delete_on_success and out_status == "completed" and cache_dir is not None:
         with contextlib.suppress(Exception):
-            await asyncio.to_thread(shutil.rmtree, cache_dir, True)  # ignore_errors=True
+            await asyncio.to_thread(
+                task_fs_call, isolate_uid, shutil.rmtree, cache_dir, ignore_errors=True
+            )
         log.info("task_id=%s cache deleted on success: %s", task.task_id, cache_dir)
 
 
@@ -2203,7 +2321,13 @@ async def _run_cache_flush(settings: Settings, busy: BusyState) -> None:
     started = time.monotonic()
     try:
         await asyncio.wait_for(
-            asyncio.to_thread(flush_caches, cache_root, settings.uv_cache_dir),
+            asyncio.to_thread(
+                task_fs_call,
+                settings.task_isolation == "uid",
+                flush_caches,
+                cache_root,
+                settings.uv_cache_dir,
+            ),
             timeout=settings.cache_flush_timeout_seconds,
         )
         log.info("cache_flush: flush completed in %.1fs", time.monotonic() - started)
@@ -2253,6 +2377,7 @@ async def _upload_artifacts(
     spec: ArtifactsSpec,
     max_request_bytes: int,
     upload_timeout: float | None = None,
+    task_owned: bool = False,
 ) -> bool:
     """Collect and upload the artifacts in the dir. Returns True if the execution
     can be reported normally; False only if `required` and the upload failed
@@ -2264,8 +2389,23 @@ async def _upload_artifacts(
       True (`failed` makes no sense: the server already reassigned).
     - transient errors: retry with backoff until exhausted; if exhausted and
       `required` -> False; if not `required` -> True (best-effort, logged).
-    - 413: if `required` -> False; otherwise -> True (best-effort)."""
-    files = collect_artifacts(artifacts_dir, include=spec.include, exclude=spec.exclude)
+    - 413: if `required` -> False; otherwise -> True (best-effort).
+    - a selected file that cannot be read (UID mode): if `required` -> False,
+      nothing is uploaded; otherwise the readable files are uploaded."""
+    try:
+        files = task_fs_call(
+            task_owned,
+            collect_artifacts,
+            artifacts_dir,
+            include=spec.include,
+            exclude=spec.exclude,
+            task_owned=task_owned,
+        )
+    except ArtifactReadError as exc:
+        log.warning("task_id=%s %s; required=%s", task_id, exc, spec.required)
+        if spec.required:
+            return False
+        files = exc.readable
     if not files:
         return True
     batches = plan_batches(files, max_request_bytes=max_request_bytes)
@@ -2275,13 +2415,18 @@ async def _upload_artifacts(
         len(files),
         len(batches),
     )
+    uid_upload = {"task_owned": True} if task_owned else {}
     for batch in batches:
         payload = [(f.rel_path, f.abs_path, _guess_content_type(f.rel_path)) for f in batch]
         attempt = 0
         while True:
             try:
                 await api.upload_artifacts(
-                    task_id, lease_token=lease_token, files=payload, timeout=upload_timeout
+                    task_id,
+                    lease_token=lease_token,
+                    files=payload,
+                    timeout=upload_timeout,
+                    **uid_upload,
                 )
                 break
             except LeaseLostError:
@@ -2387,6 +2532,8 @@ async def cache_gc_loop(
             gc_wakeup.clear()
         try:
             stats = await asyncio.to_thread(
+                task_fs_call,
+                settings.task_isolation == "uid",
                 run_gc,
                 cache_root,
                 max_age_days=settings.cache_max_age_days,
@@ -2494,6 +2641,7 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     # basicConfig only so that the ERROR reaches the log with formatting.
     make_process_non_dumpable()
     _take_egress_key_from_environ(settings)
+    warn_lowercase_proxy_mismatch()
 
     # Local logs mask the secrets of the task in progress.
     install_log_redaction()
@@ -2511,6 +2659,7 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     # gives it away until a task runs away. It goes early, right after configuring
     # the logging, so it lands on the first screen of the log.
     _warn_if_memory_cap_missing()
+    _warn_if_secrets_in_cleartext(settings)
 
     # Per-task allowlist orphaned by a hard kill during the egress window. It goes
     # before the fail-fasts (isolation and pubkey): even if the worker aborts, the
@@ -2522,6 +2671,15 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     # so no task is ever claimed.
     _log_flush_markers(settings)
     _ensure_strict_isolation_or_die(settings)
+    isolate_uid = settings.task_isolation == "uid"
+    if isolate_uid:
+        try:
+            cache_root = settings.resolved_cache_root()
+            check_uid_uv_cache(settings.uv_cache_dir, cache_root)
+            await check_task_uid(cache_root, strict=settings.enforce_isolation)
+        except (OSError, RuntimeError, ValueError) as exc:
+            log.error("refusing to start UID-isolated worker: %s", exc)
+            sys.exit(1)
 
     # Fail-fast: if the server's Ed25519 pubkey does not load, abort before
     # registering. Without a pubkey every task is silently rejected
@@ -2536,7 +2694,9 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
 
     # Ephemeral dirs from previous executions that were not cleaned up (crash).
     with contextlib.suppress(Exception):
-        swept = await asyncio.to_thread(sweep_run_dirs, settings.resolved_cache_root())
+        swept = await asyncio.to_thread(
+            task_fs_call, isolate_uid, sweep_run_dirs, settings.resolved_cache_root()
+        )
         if swept:
             log.info("startup: swept %d stale ephemeral run dir(s)", swept)
 
@@ -2552,7 +2712,7 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
         if settings.uv_cache_dir is not None and settings.uv_cache_dir.parent != cache_root:
             bases.append(settings.uv_cache_dir.parent)
         for base in bases:
-            swept_trash = await asyncio.to_thread(sweep_trash_dirs, base)
+            swept_trash = await asyncio.to_thread(task_fs_call, isolate_uid, sweep_trash_dirs, base)
             if swept_trash:
                 log.info(
                     "startup: swept %d stale detached cache tree(s) under %s",

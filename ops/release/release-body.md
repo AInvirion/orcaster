@@ -11,6 +11,11 @@ API and the worker endpoint.
 | Asset | What it is |
 |---|---|
 | `orcaster-server-@VERSION@.tar.gz` | Source bundle (`orcaster/` tree with a `RELEASE` manifest) that the Debian 13 installer runs from |
+| `orcaster_server-@VERSION@-py3-none-any.whl` | Python wheel for manual server installations |
+
+For a manual Python installation, verify the wheel and install it in a Python
+3.13+ virtual environment. See the server wheel instructions in
+`docs/releasing.md` for configuration, migrations and startup.
 
 Install on Debian 13, as root:
 

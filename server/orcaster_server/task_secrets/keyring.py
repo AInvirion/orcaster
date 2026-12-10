@@ -11,15 +11,20 @@ States:
   secrets;
 - set but unreadable, empty or with an invalid key: `KeyringError`, which stops
   the server at startup (same criterion as the Ed25519 key);
-- set and valid: `TaskSecretsKeyring` (a `MultiFernet`) cached by path and file
+- set and valid: `TaskSecretsKeyring` (wraps a `MultiFernet`) cached by path and file
   signature (inode, mtime, ctime and size); `reload_keyring_if_changed` reloads
   it when it changed on disk, and `get_keyring_fresh` checks that signature in
   the uses that are not the poll.
 
-The fingerprint of a value is an HMAC-SHA256 with a key derived from the primary
-by HKDF: without the key, a DB dump does not allow guessing the value offline.
-It changes with the primary, so `rotate` recomputes it together with the
-re-encryption.
+The fingerprint of a secret is an HMAC-SHA256, with a key derived from the
+primary by HKDF, over `workspace_id 0x00 name 0x00 value`: without the key, a DB
+dump does not allow guessing the value offline, and equal values in two
+workspaces (or under two names) show different fingerprints. It changes with the
+primary, so `rotate` recomputes it together with the re-encryption.
+
+The ciphertext of a secret is a Fernet token over an envelope bound to
+`(workspace_id, name)`: `seal_secret` and `open_secret`. Rows written before the
+envelope hold the bare UTF-8 value and stay readable.
 
 No error message includes key material.
 """
@@ -29,11 +34,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
+import uuid
 from collections.abc import Sequence
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 
 from cryptography.fernet import Fernet, MultiFernet
 from cryptography.hazmat.primitives import hashes
@@ -98,8 +105,20 @@ def _derive_fernet_key(key: bytes, info: bytes) -> bytes:
     return base64.urlsafe_b64encode(raw)
 
 
-class TaskSecretsKeyring(MultiFernet):
-    """`MultiFernet` (primary first) that also computes the fingerprint of a value.
+class SecretCipher(Protocol):
+    """What `seal_secret`, `open_secret` and the service need: a `MultiFernet` or the keyring."""
+
+    def encrypt(self, msg: bytes) -> bytes: ...
+
+    def decrypt(self, msg: bytes | str, ttl: int | None = None) -> bytes: ...
+
+
+class TaskSecretsKeyring:
+    """Holds a `MultiFernet` (primary first) and also computes the fingerprint of a value.
+
+    It wraps the `MultiFernet` instead of subclassing it: from cryptography 51
+    `MultiFernet` is a Rust type that cannot be subclassed. The Fernet methods
+    delegate to it unchanged, so the tokens are the same as before.
 
     `share_links` is a separate `MultiFernet`, with keys derived in the same
     order, for the share-link token. `key_ids` holds the non-secret id of each
@@ -109,7 +128,7 @@ class TaskSecretsKeyring(MultiFernet):
     def __init__(self, keys: Sequence[bytes]) -> None:
         if not keys:
             raise KeyringError("task secrets keyring needs at least one key")
-        super().__init__([Fernet(k) for k in keys])
+        self._fernet = MultiFernet([Fernet(k) for k in keys])
         self._fingerprint_key = HKDF(
             algorithm=hashes.SHA256(),
             length=32,
@@ -121,6 +140,27 @@ class TaskSecretsKeyring(MultiFernet):
         )
         self.key_ids: tuple[str, ...] = tuple(key_id(k) for k in keys)
 
+    def encrypt(self, msg: bytes) -> bytes:
+        """Fernet token of `msg` with the primary key."""
+        return self._fernet.encrypt(msg)
+
+    def encrypt_at_time(self, msg: bytes, current_time: int) -> bytes:
+        return self._fernet.encrypt_at_time(msg, current_time)
+
+    def decrypt(self, msg: bytes | str, ttl: int | None = None) -> bytes:
+        """Plaintext of a token encrypted with any key; `InvalidToken` otherwise."""
+        return self._fernet.decrypt(msg, ttl)
+
+    def decrypt_at_time(self, msg: bytes | str, ttl: int, current_time: int) -> bytes:
+        return self._fernet.decrypt_at_time(msg, ttl, current_time)
+
+    def rotate(self, msg: bytes | str) -> bytes:
+        """Re-encrypt with the primary a token encrypted with any key."""
+        return self._fernet.rotate(msg)
+
+    def extract_timestamp(self, msg: bytes | str) -> int:
+        return self._fernet.extract_timestamp(msg)
+
     @property
     def primary_key_id(self) -> str:
         """Non-secret id of the primary key (the first in the file)."""
@@ -130,14 +170,102 @@ class TaskSecretsKeyring(MultiFernet):
         """`primary key id=<id>, key ids=<id1>,<id2>,...` for the logs."""
         return f"primary key id={self.primary_key_id}, key ids={','.join(self.key_ids)}"
 
-    def fingerprint(self, value: str) -> str:
-        """`hmac-sha256:<12 hex>` of the plaintext value, with the fingerprint key.
+    def fingerprint(self, value: str, *, workspace_id: str, name: str) -> str:
+        """`hmac-sha256:<12 hex>` of the secret, with the fingerprint key.
 
-        It includes no character of the value. Two equal values have the same
-        fingerprint as long as the primary key does not change.
+        The HMAC covers `workspace_id 0x00 name 0x00 value`: the same value
+        stored in two workspaces, or under two names, has different
+        fingerprints, so a user of both cannot compare them. It includes no
+        character of the value. It stays the same as long as the primary key,
+        the workspace, the name and the value do not change.
         """
-        digest = hmac.new(self._fingerprint_key, value.encode("utf-8"), hashlib.sha256)
+        message = b"\x00".join(
+            (
+                _canonical_workspace_id(workspace_id).encode("ascii"),
+                name.encode("utf-8"),
+                value.encode("utf-8"),
+            )
+        )
+        digest = hmac.new(self._fingerprint_key, message, hashlib.sha256)
         return FINGERPRINT_PREFIX + digest.hexdigest()[:_FINGERPRINT_HEX_LEN]
+
+
+# FROZEN FORMAT: the envelope of a task secret. The plaintext of the Fernet token
+# is `_ENVELOPE_V1` followed by the UTF-8 JSON `{"ws": ..., "name": ..., "v": ...}`.
+# 0xFF never appears in UTF-8, so a legacy row (the bare value, always valid
+# UTF-8) can never start with it, and a server prior to the envelope fails its
+# `decode("utf-8")` and refuses the delivery instead of handing out the JSON as
+# the value. The format is told apart only by this byte, never by parsing the
+# plaintext: a legacy value that is itself JSON stays a legacy value. A new
+# format needs a new prefix byte (also outside UTF-8: 0xF8..0xFE).
+_ENVELOPE_V1 = b"\xff"
+
+
+class SecretBindingError(ValueError):
+    """The envelope does not belong to the expected `(workspace_id, name)`, or is malformed.
+
+    The message never includes the value.
+    """
+
+
+def _canonical_workspace_id(workspace_id: str) -> str:
+    """Workspace id in canonical UUID form (lowercase with hyphens).
+
+    The service and `rotate` read it from different queries; both must bind
+    and compare the same text.
+    """
+    return str(uuid.UUID(str(workspace_id)))
+
+
+def seal_secret(fernet: SecretCipher, *, workspace_id: str, name: str, value: str) -> bytes:
+    """Fernet token of the envelope that binds `value` to `(workspace_id, name)`."""
+    body = json.dumps(
+        {"ws": _canonical_workspace_id(workspace_id), "name": name, "v": value},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return fernet.encrypt(_ENVELOPE_V1 + body)
+
+
+def is_sealed(plaintext: bytes) -> bool:
+    """`True` if the decrypted plaintext is an envelope, `False` if it is a legacy bare value."""
+    return plaintext.startswith(_ENVELOPE_V1)
+
+
+def open_plaintext(plaintext: bytes, *, workspace_id: str, name: str) -> str:
+    """Value of an already decrypted plaintext, envelope or legacy.
+
+    Legacy (no prefix byte): the bare UTF-8 value, returned as is even if it
+    looks like JSON. Envelope: its `ws` and `name` must match; otherwise
+    `SecretBindingError`. A legacy plaintext that is not UTF-8 raises
+    `UnicodeDecodeError`, as before the envelope.
+    """
+    if not is_sealed(plaintext):
+        return plaintext.decode("utf-8")
+    try:
+        envelope = json.loads(plaintext[len(_ENVELOPE_V1) :].decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise SecretBindingError("task secret envelope is malformed") from None
+    if (
+        not isinstance(envelope, dict)
+        or not isinstance(envelope.get("v"), str)
+        or not isinstance(envelope.get("ws"), str)
+        or not isinstance(envelope.get("name"), str)
+    ):
+        raise SecretBindingError("task secret envelope is malformed")
+    if envelope["ws"] != _canonical_workspace_id(workspace_id) or envelope["name"] != name:
+        raise SecretBindingError("task secret is bound to another workspace or name")
+    return envelope["v"]
+
+
+def open_secret(fernet: SecretCipher, ciphertext: bytes, *, workspace_id: str, name: str) -> str:
+    """Decrypt a stored secret and check that it belongs to `(workspace_id, name)`.
+
+    Raises `InvalidToken` (no key decrypts it), `UnicodeDecodeError` (legacy
+    plaintext that is not UTF-8) or `SecretBindingError` (envelope of another
+    workspace or name, or malformed).
+    """
+    return open_plaintext(fernet.decrypt(ciphertext), workspace_id=workspace_id, name=name)
 
 
 def expand_keys_path(raw: str) -> str:

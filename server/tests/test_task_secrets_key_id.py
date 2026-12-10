@@ -19,6 +19,8 @@ from orcaster_server.config import settings
 from orcaster_server.task_secrets import keyring
 from orcaster_server.task_secrets.keyring import TaskSecretsKeyring, key_id
 
+_WS = "00000000-0000-0000-0000-000000000001"
+
 _ID_RE = re.compile(r"[0-9a-f]{12}")
 
 
@@ -45,7 +47,7 @@ def test_key_id_is_not_the_fingerprint_derivation() -> None:
     """Own domain: it matches the fingerprint HMAC of no trivial value."""
     key = Fernet.generate_key()
     ring = TaskSecretsKeyring([key])
-    assert key_id(key) not in ring.fingerprint("")
+    assert key_id(key) not in ring.fingerprint("", workspace_id=_WS, name="")
 
 
 def test_keyring_key_ids_follow_file_order() -> None:

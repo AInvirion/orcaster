@@ -239,7 +239,7 @@ async def test_status_page_default_current_vs_all_variant(app_client) -> None:
 
 @pytest.mark.asyncio
 async def test_status_summary_respects_variant_param(app_client) -> None:
-    """The (polled) /summary partial also honors ?variant= and stays cacheable."""
+    """The (polled) /summary partial also honors ?variant= and requires HTTP cache revalidation."""
     latest, old = "1.10.0", "1.2.0"
     await _seed_variant_task(_WS, status="completed", kind="example-tool", label=latest)
     for _ in range(3):
@@ -249,7 +249,7 @@ async def test_status_summary_respects_variant_param(app_client) -> None:
     summary_all = await app_client.get(f"/status/{token}/summary?variant=all")
     assert summary_all.status_code == 200
     assert "completed 4</span>" in summary_all.text
-    assert summary_all.headers["cache-control"] == "public, max-age=10"
+    assert summary_all.headers["cache-control"] == "no-cache"
 
     summary_current = await app_client.get(f"/status/{token}/summary")
     assert "completed 1</span>" in summary_current.text
@@ -351,20 +351,16 @@ async def test_summary_has_cache_header(app_client) -> None:
     token = await _mint_share_token()
     resp = await app_client.get(f"/status/{token}/summary")
     assert resp.status_code == 200
-    assert resp.headers["cache-control"] == "public, max-age=10"
+    assert resp.headers["cache-control"] == "no-cache"
 
 
 @pytest.mark.asyncio
 async def test_status_page_200_has_cache_header(app_client) -> None:
-    """The full page is cacheable with the same TTL as the summary.
-
-    Without an explicit header, Cloudflare's Cache Rule would apply the edge default
-    (too long).
-    """
+    """The full page and the summary both require HTTP cache revalidation."""
     token = await _mint_share_token()
     resp = await app_client.get(f"/status/{token}")
     assert resp.status_code == 200
-    assert resp.headers["cache-control"] == "public, max-age=10"
+    assert resp.headers["cache-control"] == "no-cache"
 
 
 @pytest.mark.asyncio
@@ -663,7 +659,7 @@ async def test_long_variant_label_round_trips_without_422(
     assert poll_url, lens.text
     poll = await authed_admin_client.get(html.unescape(poll_url.group(1)))
     assert poll.status_code == 200
-    assert poll.headers["cache-control"] == "public, max-age=10"
+    assert poll.headers["cache-control"] == "no-cache"
 
 
 @pytest.mark.asyncio

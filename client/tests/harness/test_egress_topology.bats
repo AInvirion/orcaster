@@ -84,6 +84,7 @@ EOF
     assert_not_contains "$output" "egress_proxy"
     assert_not_contains "$output" "--network orcaster-egress"
     assert_not_contains "$output" "--dns=none"
+    assert_contains "$(worker_run_block "$output")" "-e ORCH_EGRESS_ISOLATION=0"
     assert_not_contains "$output" "HTTPS_PROXY"
     assert_not_contains "$output" "HTTP_PROXY"
     assert_not_contains "$output" "orcaster-egress-vol"
@@ -97,6 +98,7 @@ EOF
     run make -n up-client WORKER_ENV=/dev/null WORKER_PUBKEY=/dev/null ORCH_HOST=orch.example
     [ "$status" -eq 0 ]
     worker_cmd="$(worker_run_block "$output")"
+    assert_contains "$worker_cmd" "-e ORCH_EGRESS_ISOLATION=1"
     assert_contains "$worker_cmd" "--network orcaster-egress "
     assert_contains "$worker_cmd" "HTTPS_PROXY=http://orcaster-proxy:3128"
     assert_contains "$output" "orcaster-proxy"
@@ -356,7 +358,7 @@ EOF
 @test "purge-client also deletes the worker's allowlist volume" {
     run make -n purge-client
     [ "$status" -eq 0 ]
-    assert_contains "$output" "for v in orcaster-data orcaster-cache orcaster-egress-vol;"
+    assert_contains "$output" "for v in orcaster-data orcaster-cache orcaster-cache-uid orcaster-egress-vol;"
 }
 
 @test "purge-client does not delete the egress networks, which are shared" {
@@ -373,7 +375,7 @@ EOF
     run make -n purge-client N=2
     [ "$status" -eq 0 ]
     assert_contains "$output" "^(orcaster-worker-2|orcaster-proxy-2)$"
-    assert_contains "$output" "for v in orcaster-data-2 orcaster-cache-2 orcaster-egress-vol-2;"
+    assert_contains "$output" "for v in orcaster-data-2 orcaster-cache-2 orcaster-cache-2-uid orcaster-egress-vol-2;"
     # Deliberately WITHOUT the `(-[0-9]+)?` of down-client ALL=1: purge is
     # destructive and its volumes are per-N, so sweeping the containers of all
     # the workers while deleting only one's volumes would leave the rest's data

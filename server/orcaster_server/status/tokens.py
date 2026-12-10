@@ -48,8 +48,9 @@ def hash_share_token(token: str) -> str:
 
 _SQL_INSERT = text(
     """
-    INSERT INTO workspace_share_token (workspace_id, token_hash, token_ciphertext, label)
-    VALUES (:ws, :hash, :ct, :label)
+    INSERT INTO workspace_share_token
+        (workspace_id, token_hash, token_ciphertext, label, created_by_user_id)
+    VALUES (:ws, :hash, :ct, :label, :creator)
     RETURNING id::text
     """
 )
@@ -83,11 +84,13 @@ _SQL_TOUCH = text(
 
 _SQL_LIST = text(
     """
-    SELECT id::text AS id, label, created_at, last_seen_at, revoked_at,
-           token_hash, token_ciphertext
-      FROM workspace_share_token
-     WHERE workspace_id = :ws
-     ORDER BY created_at DESC
+    SELECT t.id::text AS id, t.label, t.created_at, t.last_seen_at, t.revoked_at,
+           t.token_hash, t.token_ciphertext, t.created_by_user_id::text AS creator_id,
+           u.display_name AS creator_name
+      FROM workspace_share_token t
+      LEFT JOIN users u ON u.id = t.created_by_user_id
+     WHERE t.workspace_id = :ws
+     ORDER BY t.created_at DESC
     """
 )
 
@@ -99,6 +102,7 @@ _SQL_REVOKE = text(
      WHERE id = :id
        AND workspace_id = :ws
        AND revoked_at IS NULL
+    RETURNING label
     """
 )
 
@@ -108,6 +112,7 @@ async def create_share_token(
     *,
     workspace_id: str,
     label: str | None,
+    created_by_user_id: str | None = None,
     keyring: TaskSecretsKeyring | None = None,
 ) -> tuple[str, str]:
     """Mints a token; encrypts it with `keyring` if there is one (otherwise, only the hash).
@@ -125,6 +130,7 @@ async def create_share_token(
                 "hash": hash_share_token(token),
                 "ct": ciphertext,
                 "label": label,
+                "creator": created_by_user_id,
             },
         )
     ).scalar_one()
@@ -179,7 +185,30 @@ async def list_share_tokens(
 
 async def revoke_share_token(session: AsyncSession, *, token_id: str, workspace_id: str) -> bool:
     result = await session.execute(_SQL_REVOKE, {"id": token_id, "ws": workspace_id})
-    return result.rowcount > 0
+    return result.first() is not None
+
+
+async def rotate_share_token(
+    session: AsyncSession,
+    *,
+    token_id: str,
+    workspace_id: str,
+    created_by_user_id: str,
+    keyring: TaskSecretsKeyring | None,
+) -> tuple[str, str, str | None] | None:
+    """Replace an active link, preserving its label. The caller commits both writes."""
+    result = await session.execute(_SQL_REVOKE, {"id": token_id, "ws": workspace_id})
+    row = result.one_or_none()
+    if row is None:
+        return None
+    token, replacement_id = await create_share_token(
+        session,
+        workspace_id=workspace_id,
+        label=row.label,
+        created_by_user_id=created_by_user_id,
+        keyring=keyring,
+    )
+    return token, replacement_id, row.label
 
 
 async def resolve_share_token(session: AsyncSession, token: str) -> str | None:

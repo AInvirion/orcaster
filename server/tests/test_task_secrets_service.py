@@ -7,13 +7,15 @@ import logging
 from pathlib import Path
 
 import pytest
-from cryptography.fernet import Fernet, MultiFernet
+from cryptography.fernet import Fernet
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orcaster_server.config import settings
 from orcaster_server.task_secrets.keyring import TaskSecretsKeyring
 from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
+
+_BIND = {"workspace_id": DEFAULT_WORKSPACE_ID, "name": "API_TOKEN"}
 
 
 def _write_keys(path: Path, *keys: bytes, extra: str = "") -> Path:
@@ -31,7 +33,7 @@ def test_load_keyring_ignores_blank_and_comment_lines(tmp_path: Path) -> None:
     p = tmp_path / "keys"
     p.write_text(f"# primaria\n\n{k1.decode()}\n   \n# vieja\n{k2.decode()}\n")
     ring = load_keyring(str(p))
-    assert isinstance(ring, MultiFernet)
+    assert isinstance(ring, TaskSecretsKeyring)
     # The first key is the primary: k1 alone decrypts what is encrypted.
     assert Fernet(k1).decrypt(ring.encrypt(b"x")) == b"x"
     # And the second still decrypts old values.
@@ -216,15 +218,15 @@ def test_fingerprint_is_keyed_hmac_not_plain_sha256() -> None:
 
     value = "hf_abcdefghijklmnopWXYZ"
     ring = TaskSecretsKeyring([Fernet.generate_key()])
-    fp = ring.fingerprint(value)
+    fp = ring.fingerprint(value, **_BIND)
     assert fp.startswith("hmac-sha256:")
     digest = fp.removeprefix("hmac-sha256:")
     assert len(digest) == 12 and all(c in "0123456789abcdef" for c in digest)
     assert digest != hashlib.sha256(value.encode()).hexdigest()[:12]
     assert value[-4:] not in fp
     # Deterministic for the same key, different across values.
-    assert ring.fingerprint(value) == fp
-    assert ring.fingerprint(value + "x") != fp
+    assert ring.fingerprint(value, **_BIND) == fp
+    assert ring.fingerprint(value + "x", **_BIND) != fp
 
 
 def test_fingerprint_differs_across_primary_keys() -> None:
@@ -232,13 +234,13 @@ def test_fingerprint_differs_across_primary_keys() -> None:
 
     k1, k2 = Fernet.generate_key(), Fernet.generate_key()
     value = "hf_abcdefghijklmnopWXYZ"
-    assert TaskSecretsKeyring([k1]).fingerprint(value) != TaskSecretsKeyring([k2]).fingerprint(
-        value
-    )
+    assert TaskSecretsKeyring([k1]).fingerprint(value, **_BIND) != TaskSecretsKeyring(
+        [k2]
+    ).fingerprint(value, **_BIND)
     # Only the primary counts: old keys do not change the fingerprint.
-    assert TaskSecretsKeyring([k1, k2]).fingerprint(value) == TaskSecretsKeyring([k1]).fingerprint(
-        value
-    )
+    assert TaskSecretsKeyring([k1, k2]).fingerprint(value, **_BIND) == TaskSecretsKeyring(
+        [k1]
+    ).fingerprint(value, **_BIND)
 
 
 def test_load_keyring_fingerprints_with_primary(tmp_path: Path) -> None:
@@ -246,8 +248,8 @@ def test_load_keyring_fingerprints_with_primary(tmp_path: Path) -> None:
 
     k1, k2 = Fernet.generate_key(), Fernet.generate_key()
     ring = load_keyring(str(_write_keys(tmp_path / "keys", k1, k2)))
-    assert ring.fingerprint("some-value-123456") == TaskSecretsKeyring([k1]).fingerprint(
-        "some-value-123456"
+    assert ring.fingerprint("some-value-123456", **_BIND) == TaskSecretsKeyring([k1]).fingerprint(
+        "some-value-123456", **_BIND
     )
 
 
@@ -594,7 +596,7 @@ async def test_set_list_delete_roundtrip(db_session: AsyncSession) -> None:
     )
     await db_session.commit()
     assert meta.name == "API_TOKEN"
-    assert meta.fingerprint == ring.fingerprint("hf_secretvalue1234")
+    assert meta.fingerprint == ring.fingerprint("hf_secretvalue1234", **_BIND)
     assert meta.updated_by == "owner@example.com"
 
     stored = (

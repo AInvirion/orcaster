@@ -20,7 +20,29 @@ SECRET_NAME_MAX_LEN = 128
 # of a secret (`SECRET_NAME_MAX_LEN`): a longer name cannot have a stored secret.
 # They apply only at write time; rows already stored are still served.
 TASK_ENV_MAX_ENTRIES = 256
+# Names the worker removes from, or sets itself in, the command environment after
+# preflight: `PYTHONHOME` is always removed, and the cache and artifacts names
+# are overwritten or dropped when the cache directory cannot be prepared. A task
+# cannot require them, because the preflight could pass on a value the commands
+# never see. `PATH` and `VIRTUAL_ENV` are always set by the worker, so requiring
+# them is accepted and always satisfied. The parity test requires this list to be
+# identical to `WORKER_REMOVABLE_ENV_NAMES` in
+# `client/src/orcaster_worker/task_env.py`.
+WORKER_REMOVABLE_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "PYTHONHOME",
+        "ORCASTER_CACHE_DIR",
+        "TASKORCH_CACHE_DIR",
+        "HF_HOME",
+        "PIP_CACHE_DIR",
+        "XDG_CACHE_HOME",
+        "ORCASTER_ARTIFACTS_DIR",
+        "TASKORCH_ARTIFACTS_DIR",
+    }
+)
 TASK_ENV_NAME_MAX_LEN = SECRET_NAME_MAX_LEN
+EGRESS_ALLOWLIST_MAX_ENTRIES = 256
+EGRESS_ALLOWLIST_ENTRY_MAX_LEN = 255  # A 253-character DNS name plus "*.".
 # Names that a secret cannot take. The denylist only prevents the owner of a
 # workspace (who controls the stored secrets) from overriding, through the
 # server's delivery, a variable that the task declares in `task_env` with a
@@ -208,44 +230,71 @@ def validate_task_env_entries(entries: list, *, field: str) -> None:
 
 
 def validate_payload_task_env(payload: dict) -> None:
-    """Validate `payload.task_env` if present; raises `ValueError`.
+    """Validate the declared environment and its required subset at write time.
 
     It is the single rule of the routes that store a payload that the worker
     runs: creating and forking a task (`AdminCreateTaskRequest`), `POST
     /admin/workers/{id}/command` and `POST /admin/workers/{id}/control-op`.
-    Absent (or `None`) is not validated: it is the legacy mode. If present it
-    must be a list and each entry passes `validate_task_env_entries`. Only at
-    write time: rows already stored are still served and run.
+    An absent or null `task_env` selects legacy mode and cannot have a required
+    subset. Rows already stored are still served without revalidation.
     """
     env = payload.get("task_env")
-    if env is None:
+    if env is not None:
+        if not isinstance(env, list):
+            raise ValueError("payload.task_env must be a list of strings")
+        validate_task_env_entries(env, field="payload.task_env")
+
+    if "task_env_required" not in payload:
         return
-    if not isinstance(env, list):
-        raise ValueError("payload.task_env must be a list of strings")
-    validate_task_env_entries(env, field="payload.task_env")
+    field = "payload.task_env_required"
+    required = payload["task_env_required"]
+    if not isinstance(required, list):
+        raise ValueError(f"{field} must be a list of strings")
+    validate_task_env_entries(required, field=field)
+    if env is None:
+        entry_field = f"{field}[0]" if required else field
+        raise ValueError(f"{entry_field} requires payload.task_env")
+    declared = set(env)
+    for index, name in enumerate(required):
+        if name not in declared:
+            raise ValueError(f"{field}[{index}] must also be declared in payload.task_env")
+        if name in WORKER_REMOVABLE_ENV_NAMES:
+            raise ValueError(f"{field}[{index}] may not require a variable the worker can remove")
+
+
+def reject_required_env_for_reserved_command(payload: dict | None) -> None:
+    """Raise `ValueError` if a reserved worker command carries `task_env_required`.
+
+    The worker runs reserved commands (`__reload_config__`) in-process, without
+    a command environment, so it never checks the required names. Accepting the
+    field would report success for a requirement nobody enforced.
+    """
+    if payload is not None and "task_env_required" in payload:
+        raise ValueError("payload.task_env_required is only supported for command batches")
 
 
 def validate_payload_egress_allowlist(payload: dict) -> None:
-    """Validate the SHAPE of `payload.egress_allowlist` if present; `ValueError`.
+    """Raise `ValueError` for an invalid allowlist shape, count, or entry length.
 
-    It is the single rule of the same three routes as `validate_payload_task_env`:
-    creating and forking a task (`AdminCreateTaskRequest`), `POST
-    /admin/workers/{id}/command` and `POST /admin/workers/{id}/control-op`.
-    Without it, a bare `"example.com"` without the brackets would be stored and
-    signed by the other two, and the worker turns a value that is not a list of
-    strings into `None`: no egress restriction.
-
-    Absent (or `None`) is not validated: it is the legacy mode. If present (even
-    `[]`) it must be a list of strings; `[]` is strict mode, not absence. Shape
-    only: the semantics of each entry (exact host or subdomain wildcard) is
-    applied by the worker. Only at write time: rows already stored are still
-    served and run.
+    Task creation, fork, worker command, and control-op validate on write.
+    Workers still receive existing rows and interpret host and wildcard entries.
+    An absent field or `None` keeps legacy mode. An empty list sets strict mode.
     """
     egress = payload.get("egress_allowlist")
     if egress is None:
         return
     if not isinstance(egress, list) or not all(isinstance(x, str) for x in egress):
         raise ValueError("payload.egress_allowlist must be a list of strings")
+    if len(egress) > EGRESS_ALLOWLIST_MAX_ENTRIES:
+        raise ValueError(
+            f"payload.egress_allowlist may have at most {EGRESS_ALLOWLIST_MAX_ENTRIES} entries"
+        )
+    for index, entry in enumerate(egress):
+        if len(entry) > EGRESS_ALLOWLIST_ENTRY_MAX_LEN:
+            raise ValueError(
+                f"payload.egress_allowlist[{index}] is longer than "
+                f"{EGRESS_ALLOWLIST_ENTRY_MAX_LEN} characters"
+            )
 
 
 def looks_like_token(text: str) -> bool:

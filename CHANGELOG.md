@@ -7,8 +7,43 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Fixed
+
+- The worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
+  forms into every strict `task_env` task environment (task commands and venv
+  setup) when it runs with egress isolation, so a task that forgets to declare
+  them no longer fails with a DNS error. `make up client` marks the sidecar
+  topology with `ORCH_EGRESS_ISOLATION=1`; a worker created before this release
+  must be recreated to get the injection, and a worker with
+  `EGRESS_ISOLATION=0` passes its own proxy variables only to tasks that declare
+  them. Lowercase values come from the
+  uppercase values of the same worker; a declared lowercase name without its own
+  worker value takes the uppercase one. The worker logs one startup WARNING per
+  lowercase proxy name that differs from its uppercase name, and one warning per
+  execution (with the task id) when a strict task declares none of the proxy
+  names. No change without egress isolation or for tasks without `task_env`.
+  (#68)
+
 ### Added
 
+- Tasks can declare `task_env_required` as a subset of `task_env`. The worker
+  fails before virtual environment setup with exit code 2 if a required name
+  is unavailable. Missing optional names still generate a warning. The server
+  rejects required names the worker removes or sets itself (`PYTHONHOME`, the
+  cache and artifacts names) and the field on reserved commands; the worker
+  applies the same checks to tasks stored earlier (#28).
+- Workspace owners can see who created each share link and rotate active
+  links from **Share links**. Rotation revokes the old URL, creates a
+  replacement, and records both actions in the audit log (#98).
+- Build and smoke-test the server wheel in CI. Include it with the
+  checksummed GitHub release assets and document manual installation (#77).
+- `setup-scripts/debian13`: optional `TRUSTED_PROXY_RANGES` and
+  `CLIENT_IP_HEADER` in `setup.env` so the generated Caddyfile passes the real
+  client address when a CDN, WAF or proxy sits in front of Caddy. With the
+  ranges set, `06-caddy.sh` writes the trusted proxy chain and
+  `header_up X-Forwarded-For {client_ip}`, requires Caddy 2.8 or later and
+  rejects invalid ranges before replacing the Caddyfile. Unset, the Caddyfile
+  is unchanged (#82).
 - Workspace owners manage members from the **Members** section of
   `/admin/workspaces`: change role (`owner`/`member`), disable and enable a
   member in that workspace only, and remove a member. Any member can leave a
@@ -42,6 +77,20 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ### Security
 
+- Status pages and their summaries require HTTP cache revalidation. The
+  server-side snapshot cache still serves status data for valid links (#98).
+- Open log and artifact downloads stop at the next batch or chunk when the
+  original session, PAT or workspace access is revoked. Dashboard SSE also
+  closes on revocation before its next event or idle heartbeat. When the
+  access check itself fails (for example, a database error), the open response
+  is aborted, so a client sees a failed transfer and not a complete-looking
+  partial log (#98).
+- Workers can opt in to `ORCH_TASK_ISOLATION=uid` to separate task processes
+  from the worker credential in `state.json`. Keep
+  `ORCH_ENFORCE_ISOLATION=true` and recreate the worker with `make up client`
+  (or rerun `run-fleet.sh` after setting it in `EXTRA_ENV`). Recreation
+  reapplies ownership to the existing data volume and preserves enrollment.
+  The setting defaults to `off` (#88).
 - Consuming an invitation (signed-in join or new account registration) answers
   `410` when its issuer is no longer an enabled owner of the workspace or their
   account is locked (#97).
@@ -56,13 +105,51 @@ This project versions the system as a whole (server + client + CLI) under a sing
   post the workspace their form was rendered for. A form from another
   workspace, for example a tab opened before switching workspace in a second
   tab, is refused with `409` and changes nothing (#97).
+- Task secrets are bound to their workspace and name. The fingerprint is now
+  an HMAC over the workspace id, the name and the value, so the same value in
+  two workspaces (or under two names) shows different fingerprints. The stored
+  ciphertext is an envelope that names its workspace and secret: a ciphertext
+  copied to another row (manual SQL, partial restore) is refused at delivery
+  with `UndecryptableTaskSecrets` and the ERROR `task_secrets.misbound`, and
+  `rotate` refuses to rotate it. Rows written before this release keep
+  decrypting and are delivered unchanged (#70).
+- **Fingerprints change once.** Existing rows keep their old fingerprint
+  until the secret is set again or `orcaster-task-secrets-keys rotate` runs;
+  `rotate` also rewrites those rows as envelopes. Plan it as one rotation
+  after the upgrade (#70).
+- **Downgrade.** A server prior to this release cannot read envelopes: it
+  refuses those tasks with `UndecryptableTaskSecrets` instead of delivering a
+  wrong value. Every secret set or rotated on this release is an envelope, so
+  take a database backup before upgrading if you may need to roll back (#70).
+- The worker logs a WARNING at startup, and for each task that carries
+  secrets, when `ORCH_BASE_URL` is `http://` to a host that is not loopback or
+  the container host (`host.containers.internal`, `host.docker.internal`):
+  those secrets travel in cleartext. The warning never includes values. Tasks
+  still run in this release. New opt-in `ORCH_ALLOW_INSECURE_SECRETS=true`
+  accepts the risk and replaces the warnings with one startup INFO line (#70).
+
+### Deprecated
+
+- Running tasks with secrets over a cleartext `ORCH_BASE_URL` (`http://` to a
+  non-loopback host). A later release will fail such tasks unless the worker
+  sets `ORCH_ALLOW_INSECURE_SECRETS=true`. Switch the worker to `https://` or
+  set the opt-in before that release (#70).
 
 ### Changed
 
+- **API contract change:** `payload.egress_allowlist` accepts at most 256
+  entries of up to 255 characters each. Task creation, fork, worker command,
+  and control-op requests that exceed either limit return HTTP 422. Workers
+  still receive tasks already stored with oversized allowlists (#84).
 - Migration `0062_workspace_member_disable` adds
   `workspace_members.disabled_at` and the audit actions `remove_member`,
   `leave_workspace`, `disable_member`, `enable_member`, `change_member_role`,
   `disable_user` and `enable_user` (target kinds `member` and `user`).
+- The server accepts `cryptography>=50,<52`. `TaskSecretsKeyring` now wraps a
+  `MultiFernet` instead of subclassing it: cryptography 51 reimplemented Fernet
+  in Rust and `MultiFernet` can no longer be subclassed, so the server failed
+  to import. Tokens are unchanged; stored task secrets and share-link URLs
+  still decrypt.
 
 ### Fixed
 

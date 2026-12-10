@@ -43,6 +43,7 @@ WORKER_NAME   ?= orcaster-worker$(WORKER_SUFFIX)
 WORKER_IMAGE  ?= localhost/orcaster-worker:local
 WORKER_DATA   ?= orcaster-data$(WORKER_SUFFIX)
 WORKER_CACHE  ?= orcaster-cache$(WORKER_SUFFIX)
+WORKER_UID_CACHE := $(WORKER_CACHE)-uid
 # WORKER_ENV and WORKER_PUBKEY are resolved further down, next to CONFIG_DIR.
 WORKER_SRC    ?= $(abspath $(CLIENT_DIR))/src/orcaster_worker
 # Server Ed25519 pubkey: mandatory, the worker verifies the signature of every
@@ -466,6 +467,7 @@ SETUP_WORKER_DIR := setup-scripts/debian13-worker
 ifeq ($(EGRESS_ISOLATION),1)
 UP_CLIENT_DEPS      := up-proxy
 EGRESS_CLIENT_FLAGS := --network $(EGRESS_NET_IN) \
+    -e ORCH_EGRESS_ISOLATION=1 \
     -e HTTPS_PROXY=http://$(PROXY_NAME):$(PROXY_PORT) \
     -e HTTP_PROXY=http://$(PROXY_NAME):$(PROXY_PORT) \
     -e NO_PROXY=localhost,127.0.0.1 \
@@ -473,7 +475,7 @@ EGRESS_CLIENT_FLAGS := --network $(EGRESS_NET_IN) \
     -v $(EGRESS_VOL):/var/lib/orcaster-egress:rw,U
 else
 UP_CLIENT_DEPS      :=
-EGRESS_CLIENT_FLAGS :=
+EGRESS_CLIENT_FLAGS := -e ORCH_EGRESS_ISOLATION=0
 endif
 
 DEV_DB_URL := postgresql+asyncpg://$(PG_USER):$(PG_PASS)@127.0.0.1:$(PG_PORT)/$(PG_DB)
@@ -956,6 +958,25 @@ up-proxy: .podman-check .aardvark-check build-client egress-net
 	$(if $(strip $(WORKER_RO_MOUNTS)),@bash '$(RO_MOUNTS_CHECK)' --host '$(subst ','\'',$(strip $(WORKER_RO_MOUNTS)))' || { echo "ERROR: WORKER_RO_MOUNTS did not pass validation (reason above). The container $(WORKER_NAME) was not touched."; exit 1; })
 
 .NOTPARALLEL: up-client
+# Read the opt-in from the same env file that Podman receives, with Podman's
+# own rules (leading whitespace and CR dropped, last assignment wins): see
+# task-isolation-mode.sh. The file is not sourced. A line match on the raw
+# text selected a different mode than the worker received for an indented or
+# repeated assignment.
+TASK_ISOLATION_SH := $(patsubst %/,%,$(dir $(abspath $(firstword $(MAKEFILE_LIST)))))/setup-scripts/debian13-worker/task-isolation-mode.sh
+WORKER_TASK_UID := $(if $(UP_CLIENT_GOAL),$(shell bash '$(TASK_ISOLATION_SH)' '$(subst ','\'',$(WORKER_ENV))' 2>/dev/null))
+WORKER_TASK_UID_FLAGS = $(if $(WORKER_TASK_UID),--cap-add=SETUID --cap-add=SETGID -e ORCH_TASK_ISOLATION=uid)
+WORKER_STATE_MOUNT = $(WORKER_DATA):/var/lib/orcaster$(if $(WORKER_TASK_UID),:U)
+WORKER_CACHE_MOUNT = $(if $(WORKER_TASK_UID),$(WORKER_UID_CACHE):/var/cache/orcaster-task,$(WORKER_CACHE):/var/cache/orcaster)
+# TMPDIR of the worker process. By default it stays on the cache volume: the
+# ephemeral venvs are created there and weigh GBs. In UID mode that volume is
+# not mounted and the root filesystem is read-only, so the old path cannot be
+# created and the worker died at startup, before loading its credentials. The
+# venvs and the task's own TMPDIR then live in the task cache
+# (venv_manager.py), and the worker only needs a small private directory: the
+# $HOME tmpfs, mode 0700 and owned by the worker uid, which the task UID
+# cannot traverse.
+WORKER_TMPDIR = $(if $(WORKER_TASK_UID),/home/orcaster/tmp,/var/cache/orcaster/tmp)
 # No healthcheck. `podman healthcheck run` launches its command with
 # `podman exec`, which hands it the container's full environment
 # (ORCH_ENROLLMENT_TOKEN included), and that process is dumpable until its
@@ -979,6 +1000,7 @@ up-client: .worker-config-check .worker-ro-mounts-check .autostart-bus-check .po
 	    --env-file $(WORKER_ENV) \
 	    $(EGRESS_CLIENT_FLAGS) \
 	    --cap-drop=ALL \
+	    $(WORKER_TASK_UID_FLAGS) \
 	    --security-opt=no-new-privileges \
 	    --read-only \
 	    --mount type=tmpfs,dst=/home/orcaster,tmpfs-size=256m,tmpfs-mode=0700,U=true \
@@ -989,9 +1011,9 @@ up-client: .worker-config-check .worker-ro-mounts-check .autostart-bus-check .po
 	    -e PYTHONDONTWRITEBYTECODE=1 \
 	    -e PYTHONUNBUFFERED=1 \
 	    -e HOST_HOSTNAME="$$(hostname)" \
-	    -e TMPDIR=/var/cache/orcaster/tmp \
-	    -v $(WORKER_DATA):/var/lib/orcaster \
-	    -v $(WORKER_CACHE):/var/cache/orcaster \
+	    -e TMPDIR=$(WORKER_TMPDIR) \
+	    -v $(WORKER_STATE_MOUNT) \
+	    -v $(WORKER_CACHE_MOUNT) \
 	    -v $(WORKER_SRC):/app/src/orcaster_worker:ro \
 	    -v $(WORKER_PUBKEY):/var/lib/orcaster/ed25519.pub:ro,z$(if $(WORKER_RO_MOUNT_FLAGS), $(WORKER_RO_MOUNT_FLAGS)) \
 	    --no-healthcheck \
@@ -1197,7 +1219,7 @@ shell-client: .podman-check
 # (locked storage, broken state) still printed "removed" for that name. The
 # container loop reports each one separately, like the volume one.
 purge-client: .podman-check
-	@echo ">> Purging worker: containers $(WORKER_NAME) + $(PROXY_NAME), volumes $(WORKER_DATA), $(WORKER_CACHE), $(EGRESS_VOL), secret $(EGRESS_KEY_SECRET)"
+	@echo ">> Purging worker: containers $(WORKER_NAME) + $(PROXY_NAME), volumes $(WORKER_DATA), $(WORKER_CACHE), $(WORKER_UID_CACHE), $(EGRESS_VOL), secret $(EGRESS_KEY_SECRET)"
 	-@names=$$($(PODMAN) ps -a --format '{{.Names}}' | grep -E "^($(WORKER_NAME)|$(PROXY_NAME))$$" || true); \
 	if [ -n "$$names" ]; then \
 	    for n in $$names; do \
@@ -1210,7 +1232,7 @@ purge-client: .podman-check
 	else \
 	    echo "   (no container found)"; \
 	fi
-	-@for v in $(WORKER_DATA) $(WORKER_CACHE) $(EGRESS_VOL); do \
+	-@for v in $(WORKER_DATA) $(WORKER_CACHE) $(WORKER_UID_CACHE) $(EGRESS_VOL); do \
 	    if ! $(PODMAN) volume exists "$$v" >/dev/null 2>&1; then \
 	        echo "   (volume $$v does not exist)"; \
 	    elif $(PODMAN) volume rm "$$v" >/dev/null 2>&1; then \

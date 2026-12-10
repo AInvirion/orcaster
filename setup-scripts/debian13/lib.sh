@@ -427,6 +427,42 @@ server_env_passthrough_block() {
     printf '# installer knowing them.\n%s' "$lines"
 }
 
+# Succeeds if $1 is an IPv4 or IPv6 address, with an optional /prefix. The value
+# is written raw into the Caddyfile, so the character set is strict. IPv6 gets a
+# shape check only; `caddy validate` rejects the rest before the Caddyfile is
+# replaced.
+is_ip_or_cidr() {  # $1=value
+    local v="$1" addr prefix="" o
+    [ -n "$v" ] || return 1
+    addr="${v%%/*}"
+    if [ "$addr" != "$v" ]; then
+        prefix="${v#*/}"
+        [[ "$prefix" =~ ^[0-9]{1,3}$ ]] || return 1
+    fi
+    if [[ "$addr" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        local IFS=.
+        for o in $addr; do [ "$((10#$o))" -le 255 ] || return 1; done
+        [ -z "$prefix" ] || [ "$((10#$prefix))" -le 32 ] || return 1
+        return 0
+    fi
+    if [[ "$addr" =~ ^[0-9A-Fa-f:.]+$ && "$addr" == *:*:* && ${#addr} -le 45 ]]; then
+        [ -z "$prefix" ] || [ "$((10#$prefix))" -le 128 ] || return 1
+        return 0
+    fi
+    return 1
+}
+
+# Succeeds if the installed caddy is at least version $1.$2 (from `caddy version`,
+# for example "v2.8.4 h1:...").  $1=major  $2=minor
+caddy_version_at_least() {
+    local want_major="$1" want_minor="$2" out
+    out="$(caddy version 2>/dev/null | head -n1)" || return 1
+    [[ "$out" =~ ^v?([0-9]+)\.([0-9]+) ]] || return 1
+    local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}"
+    [ "$((10#$major))" -gt "$want_major" ] && return 0
+    [ "$((10#$major))" -eq "$want_major" ] && [ "$((10#$minor))" -ge "$want_minor" ]
+}
+
 # Installs an already validated Caddyfile: saves the current one as
 # "<dest>.prev" (cp -p, only if it exists) and replaces it with mv (atomic:
 # same directory). It does not reload caddy yet; that is

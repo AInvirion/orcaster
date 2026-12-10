@@ -219,7 +219,18 @@ while IFS=$'\t' read -r name state; do
     fi
 
     cache_root="$(runas podman exec "$name" printenv ORCH_ORCASTER_CACHE_ROOT 2>/dev/null)" || cache_root=""
-    [ -n "$cache_root" ] || cache_root="/var/cache/orcaster"
+    # Same default as the worker (config.py::resolved_cache_root): under UID
+    # isolation the implicit cache root is the task volume, a different mount
+    # with its own free space. Measuring the old path there reported the image
+    # filesystem while the worker's disk gate looked at the task volume.
+    if [ -z "$cache_root" ]; then
+        task_isolation="$(runas podman exec "$name" printenv ORCH_TASK_ISOLATION 2>/dev/null)" || task_isolation=""
+        if [ "$task_isolation" = "uid" ]; then
+            cache_root="/var/cache/orcaster-task"
+        else
+            cache_root="/var/cache/orcaster"
+        fi
+    fi
 
     min_free="$(runas podman exec "$name" printenv ORCH_ORCASTER_CACHE_MIN_FREE_FRACTION 2>/dev/null)" || min_free=""
     [ -n "$min_free" ] || min_free="0.20"

@@ -2118,7 +2118,7 @@ async def admin_control_op(
     """Send a control operation to a worker via a signed push task.
 
     Creates a push task with `command = control_op` aimed at the worker.
-    Only control_ops registered in `_RESERVED_COMMANDS` are valid
+    Only control_ops registered in `RESERVED_COMMANDS` are valid
     (validation in the schema).
     """
     import uuid as _uuid

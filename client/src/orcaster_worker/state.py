@@ -47,6 +47,31 @@ def load(state_dir: Path) -> Credentials | None:
     return Credentials(worker_id=str(wid), api_key=str(key))
 
 
+def protect_existing_state(state_dir: Path) -> None:
+    """Restrict the state volume in place before starting UID-isolated tasks."""
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(directory_fd, 0o700)
+        # An interrupted legacy save can leave a temporary credential file.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(_STATE_FILENAME + ".tmp", dir_fd=directory_fd)
+        try:
+            fd = os.open(
+                _STATE_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd
+            )
+        except FileNotFoundError:
+            return
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("state.json must be a regular file")
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory_fd)
+
+
 def save(state_dir: Path, creds: Credentials) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
     # Best-effort: on POSIX the directory is restricted too.

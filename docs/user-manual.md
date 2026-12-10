@@ -233,6 +233,11 @@ can skip it.
 <a id="starting-the-orchestrator-server"></a>
 ## Starting the Orchestrator Server
 
+For a manual installation, download the server wheel from the GitHub release
+and follow [Install the server wheel](releasing.md#install-the-server-wheel).
+The Debian 13 installer uses the server tarball. The quick start below uses
+a source checkout.
+
 ### Prerequisites
 
 | Component | Minimum version | Notes |
@@ -530,6 +535,17 @@ API key that the server issues to it in the persistent volume.
 > **About `ORCH_BASE_URL` from a container:**
 > If the server runs on the same host as the worker, do not use `localhost`.
 > Use `http://host.containers.internal:8000` (macOS / Linux with Podman).
+
+> **Task secrets need `https://` across a network:**
+> The server delivers the stored secrets of a task inside the poll response.
+> With `ORCH_BASE_URL=http://` to a host that is not loopback (`localhost`,
+> `127.0.0.1`, `::1`) or the container host (`host.containers.internal`,
+> `host.docker.internal`), they travel in cleartext. The worker then logs a
+> WARNING at startup and for each task that carries secrets; it never logs the
+> values. In this release the tasks still run. **A later release will fail
+> those tasks** unless the worker sets `ORCH_ALLOW_INSECURE_SECRETS=true`,
+> which accepts the risk (and in this release replaces the warnings with one
+> startup INFO line). Use an `https://` URL instead whenever you can.
 
 <a id="about-the-worker-identity-api_key"></a>
 ### About the worker identity (`api_key`)
@@ -1153,30 +1169,34 @@ make up client EGRESS_ISOLATION=0
 
 <a id="the-known-limit"></a>
 <a id="the-two-known-limits"></a>
-### The known limit
+### Proxy variables in strict `task_env` tasks
 
-**Proxy variables are not inherited in strict `task_env` mode.** If you declare
-`task_env` for a task, it starts with a clean environment: only the variables
-you listed are forwarded, plus a fixed base (for example `HOME`, `LANG`, `TZ`,
-`TMPDIR`, certificates). `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are **not**
-in that base. If your commands need to reach the Internet through the worker's
-proxy, you must declare those three variables explicitly in **Environment
-variables**; otherwise, any library that depends on those environment
-variables to route its connections will not find the proxy.
+**The worker injects the proxy variables into strict `task_env` tasks.** A task
+that declares `task_env` starts with a clean environment: the variables you
+listed plus a fixed base. When the worker runs with network isolation, it also
+adds `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, and their lowercase forms
+(`https_proxy`, `http_proxy`, `no_proxy`), whether or not you declare them. The
+lowercase values are copied from the uppercase ones of the same worker. This
+covers the task commands and the **installation of dependencies** (`uv pip
+install`). You do not need to list these names in **Environment variables**;
+listing them is harmless. The proxy still applies the task's
+`egress_allowlist`, so the task reaches only the allowed hosts.
 
-This limit also covers the **installation of dependencies** of the task: the
-`uv pip install` of the ephemeral venv runs with that same clean environment.
-If the task declares `task_env` and its `requirements` need network access (for
-example a package declared by URL), include `HTTPS_PROXY`, `HTTP_PROXY` and
-`NO_PROXY` in `task_env`; without them the installation fails within seconds
-with a DNS resolution error (for example `dns error` or `Name does not
-resolve`), not with a connection timeout, even if the domain is allowed in the
-`egress_allowlist`.
+Details: a declared lowercase name takes the lowercase value of the worker if it
+has one, and otherwise the uppercase value. A server secret with one of these
+names is refused. `ALL_PROXY` and `GIT_*` variables are not injected. Without
+network isolation, and for tasks without `task_env` (they inherit the worker
+environment), nothing changes: a proxy from the worker env file reaches a strict
+task only if the task declares it. A worker created before this release gets the
+injection after `make up client` recreates it. If a task declares none of the proxy names, the
+worker log records one warning with the task id; the task still runs.
 
-**A declared name that the worker does not have is not injected.** If
+**Missing optional names generate a worker warning.** If
 `task_env` lists a variable that the worker's environment does not have and that
-no stored secret of the task delivers, the task starts without it and does not
-fail because of that. The worker log records one warning per run, with the
+no stored secret of the task delivers, the task starts without it by default.
+With network isolation, the worker checks the uppercase equivalent before it
+reports a declared lowercase proxy name as missing.
+The worker log records one warning per run, with the
 task id (the same one that `orcaster task` shows, as `task_id=<id>`) and the
 missing names (names only, never values). A `task_env` entry that is not a
 valid variable name (for example `API_TOKEN=value`, written as in `podman -e`)
@@ -1187,6 +1207,35 @@ characters is not written, only counted. It is read by whoever operates the
 worker, not by whoever creates the task: the task's output does not include it.
 If a task fails because of a variable that it did declare, ask whoever operates
 the worker to look for that warning by the task id.
+
+**Missing required names fail the execution before setup.** Add
+`task_env_required` to a command batch payload to require selected names from
+`task_env`. For example, pass this JSON through `orcaster task create --payload`:
+
+```json
+{
+  "commands": ["./run"],
+  "task_env": ["API_TOKEN", "MODEL_PROVIDER"],
+  "task_env_required": ["API_TOKEN"]
+}
+```
+
+Here, a stored secret or the worker environment can supply `API_TOKEN`.
+If neither supplies it, the worker reports exit code 2 before creating the
+virtual environment or running commands. One line in the execution's stderr
+lists the missing required names. A missing `MODEL_PROVIDER` only generates a
+worker warning. Older workers ignore `task_env_required` and still run the
+task. Update the server and workers before relying on the requirement.
+
+The worker always sets `PATH` and `VIRTUAL_ENV` for a batch, so requiring them
+always succeeds. It removes `PYTHONHOME` and sets the cache and artifacts
+names itself (`ORCASTER_CACHE_DIR`, `ORCASTER_ARTIFACTS_DIR`, their
+`TASKORCH_*` aliases, `HF_HOME`, `PIP_CACHE_DIR` and `XDG_CACHE_HOME`), so the
+server rejects a requirement on any of them. `task_env_required` applies only
+to command batches: the server rejects it on a reserved command such as
+`__reload_config__`. A task stored before these rules that breaks them fails
+with exit code 2 and the stderr line `Invalid task environment configuration:
+payload.task_env_required`, which never repeats an entry.
 
 **An optional-by-design name warns on every run, and that is expected.** The
 warning does not tell a forgotten name apart from one that the task declares on
@@ -1778,8 +1827,8 @@ from 0. Neither message repeats what you typed.
 > This **per-task** isolation is independent of the network isolation that
 > the worker applies by default at the level of the whole host. See
 > [Isolating a Worker's Network (Egress)](#isolating-a-workers-network-egress)
-> for the known limit (proxy variables are not inherited in strict
-> `task_env` mode) and for how to turn it off.
+> for how the worker injects the proxy variables into strict `task_env`
+> tasks and for how to turn the isolation off.
 
 <details>
 <summary>Technical Information</summary>
@@ -1866,6 +1915,8 @@ error or cancellation), the live updates stop.
 the full output: **Download log** as plain text; **JSONL** with one event
 per line (useful for processing it). Both are available even while the
 execution is still alive (they download what was captured up to that moment).
+If you lose workspace access or your session ends, any log or artifact
+download in progress stops. The dashboard also closes its live connection.
 
 To go back, use the **← Task #N** link.
 
@@ -2603,11 +2654,11 @@ To check where a task got each variable from, look in the worker's log for the
 per-task line:
 
 ```text
-task_id=<id> task_env sources: server=[API_TOKEN] worker_env=[HTTPS_PROXY,HTTP_PROXY,NO_PROXY] missing=[] denied=[] ignored_server_secrets=[] refused_server=[]
+task_id=<id> task_env sources: server=[API_TOKEN] worker_env=[HTTPS_PROXY,HTTP_PROXY,NO_PROXY,https_proxy,http_proxy,no_proxy] missing=[] denied=[] ignored_server_secrets=[] refused_server=[]
 ```
 
 `server` are the values that came from the server, `worker_env` those that
-came from `EXTRA_ENV` and `missing` the declared names that exist
+came from the worker environment (the injected proxy names are listed here) and `missing` the declared names that exist
 in neither. If any of `server` is a secret scoped to that
 worker, the line ends with `server_worker_scoped=[GITHUB_TOKENS]`. The line only names variables, never values. A
 declared entry that is not a valid variable name (for example
@@ -2781,7 +2832,7 @@ key. See the details in
 | Message | Typical cause | What to do |
 |---------|---------------|------------|
 | `uv venv failed (exit=N): …` | Failure creating the virtual environment (for example, full disk). | Check the space in `/var/cache/orcaster` (see [Freeing disk when the worker fills up](#freeing-disk-when-the-worker-fills-up)). |
-| `uv pip install failed (exit=N): …` | Almost always a proxy `DENY` during package installation, or a DNS resolution error within seconds (`dns error`, `Name does not resolve`) if the task declares a strict `task_env` without the proxy variables. | Check `podman logs orcaster-proxy`. If there is a `DENY`: the **task's** allowlist already applies in this phase, so add the missing domain to the task's **Egress allowlist** (or the package index to the worker's base allowlist, if every task needs it). If there is no `DENY` and the error is a DNS one (`dns error`, `Name does not resolve`): add `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` to the task's `task_env` (see [The known limit](#the-known-limit)). |
+| `uv pip install failed (exit=N): …` | Almost always a proxy `DENY` during package installation, or a DNS resolution error within seconds (`dns error`, `Name does not resolve`) if the worker has no proxy configured for the task (for example a worker started without the proxy variables). | Check `podman logs orcaster-proxy`. If there is a `DENY`: the **task's** allowlist already applies in this phase, so add the missing domain to the task's **Egress allowlist** (or the package index to the worker's base allowlist, if every task needs it). If there is no `DENY` and the error is a DNS one (`dns error`, `Name does not resolve`): check that the worker runs with network isolation and has `HTTPS_PROXY` in its environment (see [Proxy variables in strict `task_env` tasks](#the-known-limit)); the worker injects them into the task. |
 
 ### The task ended `failed` with `exit_code=2`
 
@@ -3692,12 +3743,12 @@ last time was. The tooltip of both columns shows the exact value in UTC (see
 | **expired** | It expired by reaching its expiration date. |
 | **revoked** | Cancelled manually; it can no longer be used. |
 
-If your user is disabled, your tokens stop working (the API responds `401`)
-even if they remain **active**; the block applies to every request that
-arrives after the disabling, and a request already in progress may finish. They
-are not revoked: if the user is re-enabled, the same tokens work again, except
-those that are **expired** or **revoked** (they remain unusable) and those of a
-user who is no longer a member of the workspace (the API responds `403`).
+If your account is disabled, new API requests return `401` even if the tokens
+remain **active**. An open log download stops before the next batch. Other
+requests already in progress may finish. If the account is re-enabled, active
+tokens work again for workspaces where you still have access. Expired or revoked
+tokens stay unusable. The API returns `403` for a valid token without workspace
+membership.
 Whoever operates the server sees the rejection in the log as a warning
 (WARNING) per token at most every 5 minutes (per server process), with the
 count of rejected requests; the warning names the user and the token by its id
@@ -3853,10 +3904,20 @@ LF.
 
 The fingerprint is computed by the server with its own key, so it cannot be
 reproduced outside it: whoever obtains a copy of the database cannot test
-values against it. It is useful to see whether a secret changed (the
-fingerprint changes) or whether two secrets of the workspace have the same
-value (the fingerprint matches). It also changes when the operator rotates the
-server's keys, even if the value is the same.
+values against it. It covers the workspace, the name and the value, so it is
+useful to see whether a secret changed (the fingerprint changes), but equal
+values under two names, or in two workspaces, show different fingerprints. It
+also changes when the operator rotates the server's keys, even if the value is
+the same.
+
+The stored value is bound to its workspace and name. If a row is copied to
+another workspace or name (a manual SQL fix, a partial restore), the server
+does not deliver it: the task stays queued as with a secret that no key
+decrypts, and the log shows `task_secrets.misbound`. Set that secret again.
+
+Secrets set before version 2.1.0 keep working and keep their old fingerprint
+until they are set again or the operator runs `rotate`, which rebinds them and
+recomputes their fingerprints once.
 
 #### Deleting a secret (owner only)
 
@@ -4038,8 +4099,8 @@ follow progress without being given access to the dashboard. Only an **owner**
 can manage them. To open the page, click **Share links** in the top bar.
 
 Under the title you will see the legend *A share link gives a client a
-read-only public status page for this workspace, with no login. Revoke a link
-to cut access immediately.*
+read-only public status page for this workspace, with no login. Rotate a
+link to replace its URL, or revoke it to remove access.*
 
 ### Creating a share link
 
@@ -4059,10 +4120,11 @@ to cut access immediately.*
 
 ### Managing links
 
-The table lists the links with their **Label**, their **URL**, creation date
-(**Created**), the last time someone opened it (**Last seen**, or **never**)
-and their **Status** (**active** or **revoked**). Dates are shown in your local
-zone (UTC in the tooltip; see [Dates and times](#dates-and-times)).
+The table lists each link's **Label**, **URL**, **Created by**, **Created**
+date, **Last seen** date and **Status** (**active** or **revoked**).
+**Created by** shows **Unknown** when no creator is recorded. **Last seen**
+shows **never** until someone opens the link. Dates are shown in your local
+zone with UTC in the tooltip. See [Dates and times](#dates-and-times).
 
 In the **URL** column, an active link shows its address with a button to copy
 it. A revoked link never shows the URL. In the other cases you will see:
@@ -4073,9 +4135,16 @@ it. A revoked link never shows the URL. In the other cases you will see:
 | *URL not recoverable: encryption keys are not configured on this server* | The link was stored encrypted, but the server no longer has `TASK_SECRETS_KEYS_PATH` configured. |
 | *URL not decryptable with the configured keys; mint a new link* | No key in the file decrypts the stored URL (for example, the key it was created with was removed). The link still works. |
 
-To cut off access, click **Revoke** on the link's row and confirm (**Revoke
-share link?**). The client loses access immediately and the stored URL is
-deleted. This action cannot be undone.
+Share links have no expiry and remain active when a member leaves or loses
+access. To replace a link after offboarding an owner, use **Rotate** on each
+active link the former owner could access.
+
+1. Click **Rotate** on the link's row and confirm with **Rotate link**.
+2. Copy the replacement URL and send it to the current recipients. The old
+   URL stops working immediately and the replacement keeps the same label.
+
+To remove a link, click **Revoke** on its row and confirm with **Revoke link**.
+The client loses access immediately and the stored URL is deleted.
 
 ### What the person opening the link sees
 
@@ -4096,12 +4165,13 @@ link (or an invalid token) shows a generic not-found page.
 <details>
 <summary>Technical Information</summary>
 
-- Management page (**owner-only**): `GET /admin/share-links`; create:
-  `POST /admin/share-links`; revoke: `POST /admin/share-links/{id}/revoke`.
-- Public page (no auth): `GET /status/{token}`; the summary is refreshed with
-  `GET /status/{token}/summary` (10 s polling). Both routes respond
-  `Cache-Control: public, max-age=10`; the rest of the `/status/*` plane is
-  `no-store` by default.
+- Owners manage links at `GET /admin/share-links` and create them with
+  `POST /admin/share-links`. They revoke and rotate links with
+  `POST /admin/share-links/{id}/revoke` and `POST /admin/share-links/{id}/rotate`.
+- The public page is at `GET /status/{token}` and polls
+  `GET /status/{token}/summary` every 10 seconds. Both routes use
+  `Cache-Control: no-cache` on successful content to require revalidation.
+  The default for other `/status/*` responses is `no-store`.
 - Behind those two routes there is also a server cache with a configurable TTL
   (`STATUS_SNAPSHOT_CACHE_TTL_S`, 10 s by default): a real change in the data
   can take up to ~20 s to show on the page. The link resolution is outside that
@@ -4158,9 +4228,9 @@ and personal access tokens) is recorded in the Audit log.
 itself when enrolling with the token, not by an operator from the dashboard, so
 that row has no Actor.
 
-Minting and revoking a status page share link is also recorded, with the
-affected token as Target: these are the **mint_share_token** and
-**revoke_share_token** actions.
+The Audit log records **mint_share_token** and **revoke_share_token** with
+the affected token as Target. A rotation records both actions and links the
+original token to its replacement.
 
 If there are no records, the table shows **No admin actions recorded yet.**
 
@@ -4634,7 +4704,11 @@ secrets.
    share link URLs it re-encrypted (*rotated N task secret(s) and M share
    link URL(s) to the primary key*) and recomputes the fingerprints of the
    secrets, which depend on the primary key: after rotating, all the
-   fingerprints change even though the values are the same. Revoked share
+   fingerprints change even though the values are the same. Secrets stored
+   before version 2.1.0 are also rebound to their workspace and name. A
+   secret whose stored value belongs to another workspace or name (a copied
+   row) stops the rotation with *task secrets bound to another workspace or
+   name*: set it again or delete it. Revoked share
    links and those with no stored URL are not touched. If any secret or URL
    cannot be decrypted with any key in the file, or a URL cannot be
    re-encrypted, nothing changes and it names the affected ones as
@@ -5153,26 +5227,29 @@ In the dashboard itself, these indicators anticipate problems:
 - The status badge of each worker: **online**, **paused**, **offline**
   (see [Worker states](#worker-states)).
 
-If the server domain goes through Cloudflare, configuring the cache and rate
-limiting rules on `/status/*` is a security precondition, not an option:
-without them, every anonymous visit to a public status page runs a heavy
-query against PostgreSQL. Configure two rules on
-`URI Path starts with "/status/"`:
+If the server domain goes through Cloudflare, configure `/status/*` to honor
+the origin's cache policy and rate limit visits. Match the rules on
+`URI Path starts with "/status/"`.
 
 - **Cache Rule**: *Eligible for cache*, with Edge TTL *Use cache-control
-  header if present, bypass cache if not* (the origin emits
-  `Cache-Control: public, max-age=10` only on the `200` responses of the page
-  and the summary; the rest goes out `no-store`). In *Caching →
-  Configuration*, set Browser Cache TTL to **Respect Existing Headers**: the
-  zone default (4 hours) rewrites the `Cache-Control` the browser receives
-  and freezes the page refresh. Do not enable *Ignore query string*: the
-  summary changes with `?variant=`.
+  header if present, bypass cache if not*. The origin sends
+  `Cache-Control: no-cache` on the successful page and summary responses.
+  In *Caching → Configuration*, set Browser Cache TTL to **Respect Existing
+  Headers**. Keep the query string in the cache key because the summary
+  changes with `?variant=`.
 - **Rate Limiting Rule**: 20 requests every 10 seconds per IP; action
   *Block* for 10 s (or the minimum the plan allows). A legitimate visitor
   makes one request every 10 s.
 
-Revoking a share token cuts access at the origin instantly, but the edge may
-keep serving the last cached response for up to 10 seconds.
+With revalidation enabled, the next request for a revoked link is refused.
+The origin still uses a server-side snapshot cache for valid links.
+The edge no longer absorbs this traffic: with `no-cache`, Cloudflare either
+does not cache the response or revalidates it on every request, so each
+anonymous visit reaches the server and resolves the token against PostgreSQL.
+The server-side snapshot cache covers the expensive query, and the rate
+limiting rule is the only protection at the edge. Keep it enabled.
+Cached responses from before the upgrade can retain their earlier TTL until
+they expire or the cache is cleared.
 
 Signs that something is wrong:
 
@@ -5685,6 +5762,7 @@ There is no equivalent admin endpoint.
 | `ORCH_BASE_URL` | `http://localhost:8000` | URL of the orchestrator server. |
 | `ORCH_ENROLLMENT_TOKEN` | (empty) | Enrollment token; used only at the first startup. |
 | `ORCH_WORKER_NAME` | (empty) | Name shown in the dashboard. |
+| `ORCH_ALLOW_INSECURE_SECRETS` | `false` | `true` accepts that task secrets travel in cleartext over an `http://` `ORCH_BASE_URL` to a non-loopback host. Today it only silences the warnings; a later release fails those tasks without it. |
 | `ORCH_ED25519_PUBLIC_KEY_PATH` | `/var/lib/orcaster/ed25519.pub` | Path to the server public key, inside the container. |
 | `ORCH_LEASE_SECONDS` | `120` | Lease TTL requested in each poll. |
 | `ORCH_POLL_MIN_SECONDS` / `ORCH_POLL_MAX_SECONDS` | `1.0` / `30.0` | Range of the polling cadence. |

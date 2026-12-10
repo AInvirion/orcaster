@@ -43,7 +43,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from orcaster_worker.runner import kill_process_group
-from orcaster_worker.task_env import build_scrubbed_base_env, warn_missing_declared
+from orcaster_worker.task_cache import create_execution_run_dir
+from orcaster_worker.task_env import (
+    build_scrubbed_base_env,
+    warn_missing_declared,
+    warn_undeclared_proxy,
+)
+from orcaster_worker.task_user import start_task, stop_task, task_filesystem, task_fs_call
 
 log = logging.getLogger("orcaster.worker.venv_manager")
 
@@ -90,6 +96,7 @@ async def _spawn_uv(
     extra_env: dict[str, str] | None = None,
     task_env: list[str] | None = None,
     secrets: Mapping[str, str] | None = None,
+    task_scratch: Path | None = None,
 ) -> tuple[int, str, str]:
     popen_kwargs: dict[str, object] = {}
     if sys.platform == "win32":
@@ -103,13 +110,16 @@ async def _spawn_uv(
     if extra_env:
         env.update(extra_env)
 
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-        **popen_kwargs,
-    )
+    if task_scratch is not None:
+        proc = await start_task(*argv, env=env, cwd=str(task_scratch))
+    else:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            **popen_kwargs,
+        )
 
     communicate_task = asyncio.create_task(proc.communicate())
 
@@ -129,7 +139,10 @@ async def _spawn_uv(
 
     if abandon_task in done and communicate_task not in done:
         log.info("abandon during uv invocation; killing pid=%s", proc.pid)
-        await asyncio.to_thread(kill_process_group, proc, 1.0)
+        if task_scratch is not None:
+            await stop_task(proc, 1.0)
+        else:
+            await asyncio.to_thread(kill_process_group, proc, 1.0)
         with contextlib.suppress(Exception):
             await asyncio.wait_for(communicate_task, timeout=2.0)
         for p in pending:
@@ -180,6 +193,7 @@ async def ephemeral_venv(
     task_env: list[str] | None = None,
     secrets: Mapping[str, str] | None = None,
     abandon_event: asyncio.Event | None = None,
+    uid_cache_root: Path | None = None,
 ) -> AsyncIterator[VenvHandle]:
     """Create an ephemeral venv, install requirements, yield the handle, then clean up."""
     safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in execution_id)[:32]
@@ -196,20 +210,34 @@ async def ephemeral_venv(
     # same `secrets` as build_scrubbed_base_env: a name the server supplies is
     # injected and does not count as missing.
     warn_missing_declared(task_env, task_id=execution_id, secrets=secrets)
+    warn_undeclared_proxy(task_env, task_id=execution_id)
 
+    task_scratch: Path | None = None
+    task_dirs: dict[str, str] = {}
     try:
+        if uid_cache_root is not None:
+            with task_filesystem(True):
+                task_scratch = create_execution_run_dir(uid_cache_root, task_id=int(execution_id))
+                venv_path = task_scratch / "venv"
+                for name, subdir in (("HOME", "home"), ("TMPDIR", "tmp")):
+                    directory = task_scratch / subdir
+                    directory.mkdir(mode=0o700)
+                    task_dirs[name] = str(directory)
+            extra_env.update(task_dirs)
+        uid_spawn = {"task_scratch": task_scratch} if task_scratch is not None else {}
         rc, out, err = await _spawn_uv(
             [uv_bin, "venv", str(venv_path)],
             abandon_event=abandon_event,
             extra_env=extra_env,
             task_env=task_env,
             secrets=secrets,
+            **uid_spawn,
         )
         if rc != 0:
             raise VenvCreationError(f"uv venv failed (exit={rc}): {err.strip() or out.strip()}")
 
         python = _venv_python(venv_path)
-        if not python.exists():
+        if not task_fs_call(task_scratch is not None, python.exists):
             raise VenvCreationError(f"uv venv reported success but python not found at {python}")
 
         if requirements:
@@ -227,6 +255,7 @@ async def ephemeral_venv(
                 extra_env=extra_env,
                 task_env=task_env,
                 secrets=secrets,
+                **uid_spawn,
             )
             if rc != 0:
                 raise VenvInstallError(
@@ -234,6 +263,13 @@ async def ephemeral_venv(
                 )
 
         env = _build_env(venv_path, task_env, secrets=secrets)
+        env.update(task_dirs)
         yield VenvHandle(path=venv_path, python=python, env=env)
     finally:
-        await asyncio.to_thread(shutil.rmtree, venv_path, ignore_errors=True)
+        await asyncio.to_thread(
+            task_fs_call,
+            task_scratch is not None,
+            shutil.rmtree,
+            task_scratch if task_scratch is not None else venv_path,
+            ignore_errors=True,
+        )
