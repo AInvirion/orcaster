@@ -1191,10 +1191,12 @@ task only if the task declares it. A worker created before this release gets the
 injection after `make up client` recreates it. If a task declares none of the proxy names, the
 worker log records one warning with the task id; the task still runs.
 
-**Missing environment variables.** With network isolation, the worker checks
-the uppercase equivalent before it reports a declared lowercase proxy name as
-missing. If neither the worker nor a stored task secret supplies a value, the
-task starts without that variable. The worker log records one warning per run, with the
+**Missing optional names generate a worker warning.** If
+`task_env` lists a variable that the worker's environment does not have and that
+no stored secret of the task delivers, the task starts without it by default.
+With network isolation, the worker checks the uppercase equivalent before it
+reports a declared lowercase proxy name as missing.
+The worker log records one warning per run, with the
 task id (the same one that `orcaster task` shows, as `task_id=<id>`) and the
 missing names (names only, never values). A `task_env` entry that is not a
 valid variable name (for example `API_TOKEN=value`, written as in `podman -e`)
@@ -1205,6 +1207,35 @@ characters is not written, only counted. It is read by whoever operates the
 worker, not by whoever creates the task: the task's output does not include it.
 If a task fails because of a variable that it did declare, ask whoever operates
 the worker to look for that warning by the task id.
+
+**Missing required names fail the execution before setup.** Add
+`task_env_required` to a command batch payload to require selected names from
+`task_env`. For example, pass this JSON through `orcaster task create --payload`:
+
+```json
+{
+  "commands": ["./run"],
+  "task_env": ["API_TOKEN", "MODEL_PROVIDER"],
+  "task_env_required": ["API_TOKEN"]
+}
+```
+
+Here, a stored secret or the worker environment can supply `API_TOKEN`.
+If neither supplies it, the worker reports exit code 2 before creating the
+virtual environment or running commands. One line in the execution's stderr
+lists the missing required names. A missing `MODEL_PROVIDER` only generates a
+worker warning. Older workers ignore `task_env_required` and still run the
+task. Update the server and workers before relying on the requirement.
+
+The worker always sets `PATH` and `VIRTUAL_ENV` for a batch, so requiring them
+always succeeds. It removes `PYTHONHOME` and sets the cache and artifacts
+names itself (`ORCASTER_CACHE_DIR`, `ORCASTER_ARTIFACTS_DIR`, their
+`TASKORCH_*` aliases, `HF_HOME`, `PIP_CACHE_DIR` and `XDG_CACHE_HOME`), so the
+server rejects a requirement on any of them. `task_env_required` applies only
+to command batches: the server rejects it on a reserved command such as
+`__reload_config__`. A task stored before these rules that breaks them fails
+with exit code 2 and the stderr line `Invalid task environment configuration:
+payload.task_env_required`, which never repeats an entry.
 
 **An optional-by-design name warns on every run, and that is expected.** The
 warning does not tell a forgotten name apart from one that the task declares on

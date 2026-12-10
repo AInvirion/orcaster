@@ -102,7 +102,9 @@ from orcaster_worker.task_cache import (
 )
 from orcaster_worker.task_env import (
     describe_env_sources,
+    missing_declared_names,
     render_names,
+    required_env_names,
     warn_lowercase_proxy_mismatch,
 )
 from orcaster_worker.transport_security import secrets_sent_in_cleartext
@@ -542,6 +544,12 @@ def _extract_task_payload(
     return list(raw_reqs), list(raw_cmds), raw_timeout
 
 
+def _as_str_list(value: object) -> list[str] | None:
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return list(value)
+    return None
+
+
 def _extract_isolation_payload(
     payload: dict[str, Any],
 ) -> tuple[list[str] | None, list[str] | None]:
@@ -551,13 +559,8 @@ def _extract_isolation_payload(
     (even []). Malformed -> None (tolerant: the server already validates at creation;
     a worker must not crash because of a crooked payload)."""
 
-    def _as_str_list(v: object) -> list[str] | None:
-        if isinstance(v, list) and all(isinstance(x, str) for x in v):
-            return list(v)
-        return None
-
-    task_env = _as_str_list(payload["task_env"]) if "task_env" in payload else None
-    egress = _as_str_list(payload["egress_allowlist"]) if "egress_allowlist" in payload else None
+    task_env = _as_str_list(payload.get("task_env"))
+    egress = _as_str_list(payload.get("egress_allowlist"))
     return task_env, egress
 
 
@@ -1021,6 +1024,7 @@ async def _safe_complete_poll(
     status: str,
     exit_code: int | None,
     cancelled_reason: str | None = None,
+    missing_required_env: bool = False,
 ) -> None:
     try:
         await api.complete(
@@ -1029,6 +1033,7 @@ async def _safe_complete_poll(
             exit_code=exit_code,
             status=status,
             cancelled_reason=cancelled_reason,
+            missing_required_env=missing_required_env,
         )
         log.info(
             "Completed task_id=%s status=%s exit_code=%s",
@@ -1117,14 +1122,36 @@ async def _dispatch_poll_task(
     # fails the task here unless ORCH_ALLOW_INSECURE_SECRETS=true.
     _warn_if_task_secrets_in_cleartext(settings, task)
 
-    # 4. Reserved (in-process control op).
+    # 4. Reserved (in-process control op). It runs without a command
+    # environment, so a required subset could never be checked: reject it
+    # instead of reporting success (rows stored before the server rule).
     effective_command = task.command if task.command is not None else "run_batch"
     if effective_command in RESERVED_COMMANDS:
+        if isinstance(task.payload, dict) and "task_env_required" in task.payload:
+            await _reject_required_env_config(api, settings, task)
+            return
         await _run_reserved(api, settings, task)
         return
 
     # 5. Work task -> subprocess (ephemeral venv + dispatch_run_batch).
     await _run_external(api, settings, busy, stop, task)
+
+
+_INVALID_REQUIRED_ENV = "Invalid task environment configuration: payload.task_env_required\n"
+
+
+async def _reject_required_env_config(
+    api: OrchestratorAPI,
+    settings: Settings,
+    task: PollTaskPayload,
+) -> None:
+    """Fail a task whose ``task_env_required`` the worker cannot enforce.
+
+    Names only the field, never an entry: a stored entry may be a secret pasted
+    in place of a name."""
+    log.warning("task_id=%s rejected: invalid payload.task_env_required", task.task_id)
+    await _emit_synthetic_output(api, settings, task, stderr=_INVALID_REQUIRED_ENV)
+    await _safe_complete_poll(api, task, status="failed", exit_code=2, missing_required_env=True)
 
 
 async def _run_reserved(
@@ -1226,6 +1253,23 @@ async def _run_external(
         )
         return
     requirements, commands, timeout_seconds = parsed
+
+    required = required_env_names(task.payload)
+    if required is None:
+        await _reject_required_env_config(api, settings, task)
+        return
+    missing, _ = missing_declared_names(required, secrets=task.secrets)
+    if missing:
+        await _emit_synthetic_output(
+            api,
+            settings,
+            task,
+            stderr=f"Missing required task environment variables: {render_names(missing, ', ')}\n",
+        )
+        await _safe_complete_poll(
+            api, task, status="failed", exit_code=2, missing_required_env=True
+        )
+        return
 
     # Single streamer for the whole execution: venv setup + run_batch share
     # the same seq counter and the same backlog channel. It is created before

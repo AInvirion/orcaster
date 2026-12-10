@@ -31,6 +31,7 @@ from orcaster_server.env_names import (
     RESERVED_SECRET_NAMES,
     RESERVED_SECRET_PREFIXES,
     RESERVED_SECRET_SUFFIXES,
+    WORKER_REMOVABLE_ENV_NAMES,
     is_valid_env_name,
     validate_task_env_entries,
 )
@@ -75,6 +76,11 @@ def test_reserved_names_match_worker() -> None:
     assert set(worker["RESERVED_ENV_NAMES"]) == set(RESERVED_SECRET_NAMES)
     assert tuple(worker["RESERVED_ENV_PREFIXES"]) == RESERVED_SECRET_PREFIXES
     assert tuple(worker["RESERVED_ENV_SUFFIXES"]) == RESERVED_SECRET_SUFFIXES
+
+
+def test_worker_removable_names_match_worker() -> None:
+    worker = _literal_constants(WORKER_TASK_ENV)
+    assert set(worker["WORKER_REMOVABLE_ENV_NAMES"]) == set(WORKER_REMOVABLE_ENV_NAMES)
 
 
 def test_reserved_lists_are_uppercase() -> None:
