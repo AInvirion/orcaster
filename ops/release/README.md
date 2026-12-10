@@ -17,7 +17,7 @@ needs no git credential.
 
 Different from the tarball deploy: one GitHub release per tag `vX.Y.Z`
 publishes every component, each asset named after its component
-(`orcaster-server-*`, `orcaster-worker-*`, `orcaster_worker-*.whl`,
+(`orcaster-server-*`, `orcaster-worker-*`, `orcaster_server-*.whl`, `orcaster_worker-*.whl`,
 `orcaster-cli-*`, `orcaster-<version>-checksums.txt`). It is run by
 `.github/workflows/release.yml` only in `AInvirion/orcaster`; in any other
 repository with the same tags the job is skipped. The full procedure is in
@@ -39,7 +39,8 @@ repository with the same tags the job is skipped. The full procedure is in
 - `build-components.sh vX.Y.Z OUT_DIR [--ref REF]`: writes the server and
   worker assets to `OUT_DIR`: `orcaster-server-X.Y.Z.tar.gz` and
   `orcaster-worker-X.Y.Z.tar.gz` (the same bytes, one `make-release.sh` run)
-  and `orcaster_worker-X.Y.Z-py3-none-any.whl`. Fails unless the tag equals
+  plus `orcaster_server-X.Y.Z-py3-none-any.whl` and
+  `orcaster_worker-X.Y.Z-py3-none-any.whl` built from that tree. Fails unless the tag equals
   `version` in `server/pyproject.toml` and `client/pyproject.toml`, and when
   `OUT_DIR` is not empty. Needs `uv` and git >= 2.37.
 - `release-body.sh vX.Y.Z [CHANGELOG.md]`: prints the release notes:
@@ -52,7 +53,7 @@ repository with the same tags the job is skipped. The full procedure is in
 - `check-archives.sh DIST VERSION COMPONENTS`: opens the CLI archives in `DIST`
   and fails if any lacks `LICENSE`, `NOTICE`, `THIRD_PARTY`, `README.md` and the
   binary or is not named `orcaster-cli-<version>-<os>-<arch>`, if `COMPONENTS`
-  lacks one of the three component files or holds any other file, or if
+  lacks a component bundle or wheel or holds any other file, or if
   `orcaster-<version>-checksums.txt` does not list every one of them with its
   SHA-256.
 - `check-goreleaser-config.sh [GORELEASER_YAML]`: fails if the file has a

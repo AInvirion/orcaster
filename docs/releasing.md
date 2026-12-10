@@ -13,6 +13,7 @@ For a version `X.Y.Z`:
 | Asset | Component | What it is | Who consumes it |
 |---|---|---|---|
 | `orcaster-server-X.Y.Z.tar.gz` | Server | The repository tree with the `orcaster/` prefix and a `RELEASE` manifest | The Debian 13 installer (`setup-scripts/debian13`) |
+| `orcaster_server-X.Y.Z-py3-none-any.whl` | Server | Python wheel with the server, migrations and web assets | `pip install` |
 | `orcaster-worker-X.Y.Z.tar.gz` | Worker | The same bytes as the server bundle | `ops/release/install-release.sh` on a worker host |
 | `orcaster_worker-X.Y.Z-py3-none-any.whl` | Worker | Python wheel of the worker (the pip name is `orcaster-worker`; PEP 427 file names use an underscore) | `pip install` |
 | `orcaster-cli-X.Y.Z-<os>-<arch>.tar.gz` (`.zip` for Windows) | CLI | The `orcaster` binary with `LICENSE`, `NOTICE`, `THIRD_PARTY` and `README.md` | Operators and scripts |
@@ -20,6 +21,9 @@ For a version `X.Y.Z`:
 | `orcaster-X.Y.Z-checksums.txt` | All | SHA-256 of every other asset: CLI archives, SBOMs, server and worker files | Download verification |
 
 CLI platforms: linux, darwin and windows on amd64 and arm64; freebsd on amd64.
+
+The `orcaster-server` and `orcaster-worker` wheels are available exclusively
+as GitHub Release assets.
 
 ## Versioning
 
@@ -125,8 +129,8 @@ Nothing is published unless all of these hold:
 - the `## [X.Y.Z]` section of `CHANGELOG.md` exists and is not empty;
 - every CLI archive is named `orcaster-cli-X.Y.Z-<os>-<arch>` and holds
   `LICENSE`, `NOTICE`, `THIRD_PARTY`, `README.md` and the binary at its root;
-- the component directory holds exactly the server bundle, the worker bundle
-  and the worker wheel;
+- the component directory holds exactly the server and worker bundles and
+  their wheels, built from the same release tree;
 - `orcaster-X.Y.Z-checksums.txt` lists every archive and component file with
   its SHA-256.
 
@@ -149,7 +153,8 @@ gh attestation verify <file> -R AInvirion/orcaster
 ## Installing each component
 
 - Server: extract `orcaster-server-X.Y.Z.tar.gz` and follow
-  [setup-scripts/debian13/README.md](../setup-scripts/debian13/README.md).
+  [the Debian 13 installer guide](../setup-scripts/debian13/README.md), or
+  [install the server wheel](#install-the-server-wheel) for a manual setup.
 - Worker: install `orcaster-worker-X.Y.Z.tar.gz` with
   `ops/release/install-release.sh` and follow
   [setup-scripts/debian13-worker/README.md](../setup-scripts/debian13-worker/README.md).
@@ -157,3 +162,48 @@ gh attestation verify <file> -R AInvirion/orcaster
   see the CLI section of the [README](../README.md#7-run-a-first-task).
 
 The install commands for each component are also in the notes of every release.
+
+### Install the server wheel
+
+1. Download the wheel and [verify its checksum](#verifying-downloads). In
+   the directory with the download, create a Python 3.13+ virtual
+   environment and install the wheel.
+
+   ```sh
+   python3.13 -m venv .venv
+   . .venv/bin/activate
+   python -m pip install ./orcaster_server-X.Y.Z-py3-none-any.whl
+   ```
+
+2. In the server's working directory, put the settings in a private `.env`
+   file or export them in the environment. Set `DATABASE_URL` to your
+   PostgreSQL connection URL using `postgresql+asyncpg://`. Set
+   `ED25519_PRIVATE_KEY_PATH` to the path of the server's private signing
+   key. For a new server, generate that key with OpenSSL and keep it for
+   future starts.
+
+   ```sh
+   (umask 077; openssl genpkey -algorithm ED25519 -out server-ed25519.key)
+   ```
+
+   Set `ARTIFACTS_ROOT` to a directory the server user can write to.
+   See [the server settings template](../server/.env.example) for other
+   settings. The default listener is `127.0.0.1:8000`. Open
+   `http://localhost:8000` in the browser. To change the listener, export
+   `HOST` and `PORT`. For a remote deployment, set `WEBAUTHN_ORIGIN` to
+   the public HTTPS origin and `WEBAUTHN_RP_ID` to its domain so sign-in and
+   invitation links use that address.
+
+3. Apply the packaged migrations with `orcaster-migrate`. Start the server
+   with `orcaster-server`. To issue the first owner's invitation, run
+   `orcaster-bootstrap-owner` from the same working directory and virtual
+   environment.
+
+   ```sh
+   orcaster-migrate
+   orcaster-server
+   ```
+
+   See the [first-owner setup](user-manual.md#bootstrapping-the-first-owner)
+   for the passkey registration steps. The Debian 13 installer continues to
+   use the server tarball.

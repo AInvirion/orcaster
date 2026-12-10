@@ -47,6 +47,7 @@ teardown() {
     [[ "$output" == *"orcaster-worker-1.2.3.tar.gz"* ]]
     [[ "$output" == *"orcaster-cli-1.2.3-"* ]]
     [[ "$output" == *"orcaster-1.2.3-checksums.txt"* ]]
+    [[ "$output" == *"orcaster_server-1.2.3-py3-none-any.whl"* ]]
 }
 
 @test "release-body: ends with the CHANGELOG section of the version" {

@@ -506,7 +506,9 @@ async def test_set_secret_prg_flash_and_audit(
     page = await authed_admin_client.get("/admin/secrets", headers=NO_HTMX)
     assert page.status_code == 200
     assert "Secret API_TOKEN saved." in page.text
-    expected = TaskSecretsKeyring([keys_file.read_text().strip().encode()]).fingerprint(VALUE)
+    expected = TaskSecretsKeyring([keys_file.read_text().strip().encode()]).fingerprint(
+        VALUE, workspace_id=DEFAULT_WORKSPACE_ID, name="API_TOKEN"
+    )
     assert expected in page.text
     assert VALUE[-4:] not in page.text
     # updated_by: the owner's display_name (no email).
@@ -540,8 +542,14 @@ async def test_set_multiline_pem_keeps_line_breaks(
     assert resp.status_code == 303, resp.text
     page = await authed_admin_client.get("/admin/secrets", headers=NO_HTMX)
     ring = TaskSecretsKeyring([keys_file.read_text().strip().encode()])
-    assert ring.fingerprint("\n".join(lines)) in page.text
-    assert ring.fingerprint("\r\n".join(lines)) not in page.text
+    assert (
+        ring.fingerprint("\n".join(lines), workspace_id=DEFAULT_WORKSPACE_ID, name="SSH_KEY")
+        in page.text
+    )
+    assert (
+        ring.fingerprint("\r\n".join(lines), workspace_id=DEFAULT_WORKSPACE_ID, name="SSH_KEY")
+        not in page.text
+    )
     _assert_no_value(page, "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC")
 
 

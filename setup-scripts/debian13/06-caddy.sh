@@ -77,10 +77,18 @@ if [ -n "${TRUSTED_PROXY_RANGES:-}" ]; then
     CLIENT_IP_HEADER="${CLIENT_IP_HEADER:-X-Forwarded-For}"
     [[ "$CLIENT_IP_HEADER" =~ ^[A-Za-z0-9-]+$ ]] || \
         die "CLIENT_IP_HEADER must be a header name of letters, digits and hyphens (got: '$CLIENT_IP_HEADER')."
-    for range in $TRUSTED_PROXY_RANGES; do
+    # Split on spaces, tabs and line breaks without pathname expansion, validate
+    # each range and render them joined by single spaces: a quoted setup.env
+    # value with a line break would otherwise put a range on a Caddyfile line
+    # of its own.
+    IFS=$' \t\n' read -r -d '' -a proxy_ranges <<< "$TRUSTED_PROXY_RANGES" || true
+    [ "${#proxy_ranges[@]}" -gt 0 ] || \
+        die "TRUSTED_PROXY_RANGES has no address or CIDR range. $CADDYFILE is left unchanged."
+    for range in "${proxy_ranges[@]}"; do
         is_ip_or_cidr "$range" || \
             die "TRUSTED_PROXY_RANGES has an invalid address or CIDR range: '$range'. $CADDYFILE is left unchanged."
     done
+    TRUSTED_PROXY_RANGES="${proxy_ranges[*]}"
     caddy_version_at_least 2 8 || \
         die "TRUSTED_PROXY_RANGES needs Caddy 2.8 or later (client_ip_headers, trusted_proxies_strict, {client_ip}); installed: $(caddy version 2>/dev/null | head -n1). Upgrade Caddy or unset TRUSTED_PROXY_RANGES. The current Caddyfile is left unchanged."
     SERVERS_BLOCK="

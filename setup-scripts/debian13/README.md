@@ -401,6 +401,10 @@ only by Caddy. With the variable unset the Caddyfile is the same as before.
   stops with an error on an older one and leaves the current Caddyfile intact.
 - An invalid range stops 06 before the Caddyfile is replaced.
 - Keep the ranges current: you maintain them, the installer does not fetch them.
+  Trust only addresses your edge uses. A range stays trusted until you remove
+  it, so if the provider retires or reassigns it, whoever holds it next and can
+  reach Caddy can choose the client address that the rate limit and session
+  records use. Remove retired ranges promptly and re-run 06.
 - With a `CLIENT_IP_HEADER` other than `X-Forwarded-For`, the edge must set that
   header itself and never pass a client-supplied value through.
 - After enabling it, rate-limit keys and session addresses change from the edge

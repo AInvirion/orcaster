@@ -28,8 +28,15 @@ def test_key_id_vector_is_stable():
 
 
 def test_fingerprint_vector_is_stable():
+    # HMAC over `workspace_id 0x00 name 0x00 value` (#70); the key derivation
+    # (label) is unchanged.
     ring = TaskSecretsKeyring([_KEY])
-    assert ring.fingerprint("s3cret-value") == "hmac-sha256:84f0a93cead0"
+    assert (
+        ring.fingerprint(
+            "s3cret-value", workspace_id="00000000-0000-0000-0000-000000000001", name="API_TOKEN"
+        )
+        == "hmac-sha256:3cecc99ace81"
+    )
 
 
 def test_stored_share_link_ciphertext_still_decrypts():

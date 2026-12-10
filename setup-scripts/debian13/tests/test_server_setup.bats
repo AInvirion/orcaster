@@ -1668,3 +1668,183 @@ CLIENT_IP_HEADER="X Bad{"'
     run env CADDY_STUB_VERSION="v2.7.9 h1:x" PATH="$PATH" bash -c 'source "$0"; caddy_version_at_least 2 8' "$BATS_TEST_DIRNAME/../lib.sh"
     [ "$status" -ne 0 ]
 }
+
+@test "06-caddy: TRUSTED_PROXY_RANGES split over several lines renders one trusted_proxies line" {
+    # A quoted setup.env value may hold line breaks between valid ranges. Each
+    # range is validated and all of them land on the same Caddyfile directive.
+    run_06 'TRUSTED_PROXY_RANGES="203.0.113.0/24
+	2001:db8::/32
+198.51.100.7"'
+    [ "$rc" -eq 0 ] || { cat "$STUB_DIR/err"; return 1; }
+    [ "$(grep -c 'trusted_proxies static' "$CADDYFILE_OVERRIDE")" = "1" ]
+    grep -Fqx '        trusted_proxies static 203.0.113.0/24 2001:db8::/32 198.51.100.7' "$CADDYFILE_OVERRIDE"
+    # No range was left alone on a line of its own.
+    ! grep -Eq '^[[:space:]]*(2001:db8::/32|198\.51\.100\.7)[[:space:]]*$' "$CADDYFILE_OVERRIDE"
+}
+
+# --- 06-caddy.sh with a real Caddy (#82) -------------------------------------
+# The stubbed tests above never parse the Caddyfile. These run the real binary:
+# REAL_CADDY names it (default: caddy on PATH). Without one they skip, unless
+# ORCASTER_REQUIRE_REAL_CADDY=1 (CI), which turns the absence into a failure.
+# The integration tests also need the server virtualenv for the probe app:
+# ORCASTER_SERVER_PYTHON, default server/.venv/bin/python of this checkout.
+
+real_caddy_or_skip() {
+    REAL_CADDY="${REAL_CADDY:-$(command -v caddy || true)}"
+    if [ -z "$REAL_CADDY" ] || [ ! -x "$REAL_CADDY" ]; then
+        if [ "${ORCASTER_REQUIRE_REAL_CADDY:-0}" = "1" ]; then
+            echo "ORCASTER_REQUIRE_REAL_CADDY=1 but no real caddy (REAL_CADDY='${REAL_CADDY}')" >&2
+            return 1
+        fi
+        skip "no real caddy binary (set REAL_CADDY)"
+    fi
+    # Caddy keeps its state under HOME/XDG dirs: isolate them per test.
+    export HOME="$BATS_TEST_TMPDIR/caddy-home"
+    export XDG_DATA_HOME="$HOME/data" XDG_CONFIG_HOME="$HOME/config"
+    mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+    # Recorded in the TAP output so a run shows which Caddy it validated against.
+    echo "# real caddy: $("$REAL_CADDY" version | head -n1)" >&3
+}
+
+server_python_or_skip() {
+    SERVER_PYTHON="${ORCASTER_SERVER_PYTHON:-$BATS_TEST_DIRNAME/../../../server/.venv/bin/python}"
+    if [ ! -x "$SERVER_PYTHON" ] || ! "$SERVER_PYTHON" -c 'import uvicorn, orcaster_server.auth.rate_limit' 2>/dev/null; then
+        if [ "${ORCASTER_REQUIRE_REAL_CADDY:-0}" = "1" ]; then
+            echo "ORCASTER_REQUIRE_REAL_CADDY=1 but no server virtualenv at '$SERVER_PYTHON'" >&2
+            return 1
+        fi
+        skip "no server virtualenv (set ORCASTER_SERVER_PYTHON)"
+    fi
+}
+
+free_port() {
+    "$SERVER_PYTHON" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+# Polls $1 until it answers (up to about 15 s).
+wait_http() {  # $1=url
+    local i
+    for i in $(seq 1 150); do
+        curl -fsS -o /dev/null "$1" 2>/dev/null && return 0
+        sleep 0.1
+    done
+    echo "no answer from $1" >&2
+    return 1
+}
+
+# Starts the probe app under uvicorn with the flags of the systemd unit
+# (05-systemd.sh) and no FORWARDED_ALLOW_IPS: only 127.0.0.1 is trusted.
+start_probe() {  # $1=port
+    env -u FORWARDED_ALLOW_IPS "$SERVER_PYTHON" -m uvicorn client_ip_probe:app \
+        --app-dir "$BATS_TEST_DIRNAME/fixtures" \
+        --host 127.0.0.1 --port "$1" --no-access-log \
+        >"$BATS_TEST_TMPDIR/probe.log" 2>&1 3>&- &
+    echo "$!" >> "$BATS_TEST_TMPDIR/pids"
+    wait_http "http://127.0.0.1:$1/" || { cat "$BATS_TEST_TMPDIR/probe.log"; return 1; }
+}
+
+# Runs the installed Caddyfile with the real Caddy. The only change to the
+# generated file is `admin off` in the global block, so the test does not
+# take the admin port 2019 of the machine.
+start_real_caddy() {  # $1=site port
+    awk '{ print } /^\{$/ && !done { print "    admin off"; done = 1 }' \
+        "$CADDYFILE_OVERRIDE" > "$BATS_TEST_TMPDIR/Caddyfile.run"
+    "$REAL_CADDY" run --config "$BATS_TEST_TMPDIR/Caddyfile.run" --adapter caddyfile \
+        >"$BATS_TEST_TMPDIR/caddy.log" 2>&1 3>&- &
+    echo "$!" >> "$BATS_TEST_TMPDIR/pids"
+    wait_http "http://127.0.0.1:$1/" || { cat "$BATS_TEST_TMPDIR/caddy.log"; return 1; }
+}
+
+teardown() {
+    local pid
+    if [ -f "$BATS_TEST_TMPDIR/pids" ]; then
+        while read -r pid; do
+            kill "$pid" 2>/dev/null || true
+        done < "$BATS_TEST_TMPDIR/pids"
+    fi
+}
+
+# Renders the Caddyfile for a local run: Caddy on http://127.0.0.1:$CADDY_PORT,
+# upstream on $APP_PORT, plus the extra setup.env lines in $1.
+run_06_local() {  # $1=extra setup.env lines
+    CADDY_PORT="$(free_port)"
+    APP_PORT="$(free_port)"
+    run_06 "DOMAIN=\"http://127.0.0.1:${CADDY_PORT}\"
+BIND_PORT=\"${APP_PORT}\"
+$1"
+    [ "$rc" -eq 0 ] || { cat "$STUB_DIR/err"; return 1; }
+}
+
+# The address and key the app saw for one request through Caddy.
+via_edge() {  # $@=extra curl arguments
+    curl -fsS "$@" "http://127.0.0.1:${CADDY_PORT}/auth/login/begin"
+}
+
+@test "06-caddy: real caddy validate accepts the default and the trust chain Caddyfiles" {
+    real_caddy_or_skip
+    run_06 ''
+    [ "$rc" -eq 0 ] || { cat "$STUB_DIR/err"; return 1; }
+    run "$REAL_CADDY" validate --config "$CADDYFILE_OVERRIDE" --adapter caddyfile
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+
+    rm -rf "$BATS_TEST_TMPDIR/stubs" "$BATS_TEST_TMPDIR/etc" "$BATS_TEST_TMPDIR/home"
+    run_06 'TRUSTED_PROXY_RANGES="203.0.113.0/24 2001:db8::/32 198.51.100.7"'
+    [ "$rc" -eq 0 ] || { cat "$STUB_DIR/err"; return 1; }
+    grep -Fq 'trusted_proxies_strict' "$CADDYFILE_OVERRIDE"
+    run "$REAL_CADDY" validate --config "$CADDYFILE_OVERRIDE" --adapter caddyfile
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+
+    rm -rf "$BATS_TEST_TMPDIR/stubs" "$BATS_TEST_TMPDIR/etc" "$BATS_TEST_TMPDIR/home"
+    run_06 'TRUSTED_PROXY_RANGES="203.0.113.0/24"
+CLIENT_IP_HEADER="CF-Connecting-IP"'
+    [ "$rc" -eq 0 ] || { cat "$STUB_DIR/err"; return 1; }
+    run "$REAL_CADDY" validate --config "$CADDYFILE_OVERRIDE" --adapter caddyfile
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "06-caddy: through real caddy and a trusted edge the app keys the real client, not the leftmost value" {
+    real_caddy_or_skip
+    server_python_or_skip
+    # The edge is curl on 127.0.0.1, inside the trusted range. It appends the
+    # client address to X-Forwarded-For like a CDN: "<client-supplied>, <real>".
+    run_06_local 'TRUSTED_PROXY_RANGES="127.0.0.1/32"'
+    start_probe "$APP_PORT"
+    start_real_caddy "$CADDY_PORT"
+
+    run via_edge -H 'X-Forwarded-For: 198.51.100.10, 203.0.113.9'
+    [ "$status" -eq 0 ] && [ "$output" = "203.0.113.9 203.0.113.9" ] || { echo "got: $output"; return 1; }
+    first="$output"
+    # The client changes the leftmost value: same address, same key.
+    run via_edge -H 'X-Forwarded-For: 198.51.100.99, 203.0.113.9'
+    [ "$status" -eq 0 ] && [ "$output" = "$first" ] || { echo "got: $output"; return 1; }
+    run via_edge -H 'X-Forwarded-For: 203.0.113.9'
+    [ "$status" -eq 0 ] && [ "$output" = "$first" ] || { echo "got: $output"; return 1; }
+    # A second real client behind the same edge gets a key of its own.
+    run via_edge -H 'X-Forwarded-For: 198.51.100.10, 203.0.113.50'
+    [ "$status" -eq 0 ] && [ "$output" = "203.0.113.50 203.0.113.50" ] || { echo "got: $output"; return 1; }
+}
+
+@test "06-caddy: through real caddy a peer outside the ranges keeps its own address" {
+    real_caddy_or_skip
+    server_python_or_skip
+    # curl on 127.0.0.1 is NOT in the trusted range here: its X-Forwarded-For
+    # is ignored and the key is the peer address.
+    run_06_local 'TRUSTED_PROXY_RANGES="203.0.113.0/24"'
+    start_probe "$APP_PORT"
+    start_real_caddy "$CADDY_PORT"
+
+    run via_edge -H 'X-Forwarded-For: 198.51.100.10, 203.0.113.9'
+    [ "$status" -eq 0 ] && [ "$output" = "127.0.0.1 127.0.0.1" ] || { echo "got: $output"; return 1; }
+}
+
+@test "06-caddy: through real caddy CLIENT_IP_HEADER is read and a client X-Forwarded-For is not" {
+    real_caddy_or_skip
+    server_python_or_skip
+    run_06_local 'TRUSTED_PROXY_RANGES="127.0.0.1/32"
+CLIENT_IP_HEADER="CF-Connecting-IP"'
+    start_probe "$APP_PORT"
+    start_real_caddy "$CADDY_PORT"
+
+    run via_edge -H 'CF-Connecting-IP: 203.0.113.9' -H 'X-Forwarded-For: 198.51.100.10'
+    [ "$status" -eq 0 ] && [ "$output" = "203.0.113.9 203.0.113.9" ] || { echo "got: $output"; return 1; }
+}
