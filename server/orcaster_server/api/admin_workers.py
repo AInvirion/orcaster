@@ -14,7 +14,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +23,12 @@ from orcaster_server.audit import record_admin_action
 from orcaster_server.auth.router import safe_admin_path
 from orcaster_server.db import get_session
 from orcaster_server.deps import WorkspaceContext, require_workspace_owner
-from orcaster_server.env_names import validate_payload_egress_allowlist, validate_payload_task_env
+from orcaster_server.env_names import (
+    reject_required_env_for_reserved_command,
+    validate_payload_egress_allowlist,
+    validate_payload_task_env,
+)
+from orcaster_server.schemas.tasks import RESERVED_COMMANDS
 from orcaster_server.signing import (
     get_private_key,
     is_signing_configured,
@@ -174,6 +179,13 @@ class _CommandBody(BaseModel):
             validate_payload_task_env(v)
             validate_payload_egress_allowlist(v)
         return v
+
+    @model_validator(mode="after")
+    def _reject_required_env_for_reserved(self) -> _CommandBody:
+        """A reserved command runs in-process and never checks required names."""
+        if self.command in RESERVED_COMMANDS:
+            reject_required_env_for_reserved_command(self.payload)
+        return self
 
 
 # --- Endpoints --------------------------------------------------------------

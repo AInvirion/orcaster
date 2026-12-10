@@ -8,11 +8,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from orcaster_server.task_secrets.keyring import TaskSecretsKeyring, key_id
+from orcaster_server.task_secrets.keyring import TaskSecretsKeyring, key_id, open_secret
 from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
 
 
@@ -67,10 +67,14 @@ async def test_rotate_reencrypts_with_primary(
     only_new = Fernet(new_key)
     for name, ct, fp in rows:
         value = f"value-{name}-0123456789"
-        assert only_new.decrypt(bytes(ct)).decode() == value
+        assert (
+            open_secret(only_new, bytes(ct), workspace_id=DEFAULT_WORKSPACE_ID, name=name) == value
+        )
         # The fingerprint is recomputed with the new primary key.
         assert fp != before[name]
-        assert fp == TaskSecretsKeyring([new_key]).fingerprint(value)
+        assert fp == TaskSecretsKeyring([new_key]).fingerprint(
+            value, workspace_id=DEFAULT_WORKSPACE_ID, name=name
+        )
 
 
 @pytest.mark.asyncio
@@ -206,7 +210,9 @@ def test_rotate_keys_file_overrides_unexpandable_env_path(
     seen: dict[str, str] = {}
 
     async def _fake_rotate(engine, ring):
-        seen["fp"] = ring.fingerprint("probe-value-123")
+        seen["fp"] = ring.fingerprint(
+            "probe-value-123", workspace_id=DEFAULT_WORKSPACE_ID, name="P"
+        )
         return task_secrets_keys.RotateResult(task_secrets=3, share_links=0)
 
     monkeypatch.setattr(task_secrets_keys, "rotate_all", _fake_rotate)
@@ -220,7 +226,9 @@ def test_rotate_keys_file_overrides_unexpandable_env_path(
         )
         == 0
     )
-    assert seen["fp"] == TaskSecretsKeyring([key]).fingerprint("probe-value-123")
+    assert seen["fp"] == TaskSecretsKeyring([key]).fingerprint(
+        "probe-value-123", workspace_id=DEFAULT_WORKSPACE_ID, name="P"
+    )
     out = capsys.readouterr().out
     assert "3" in out and key.decode() not in out
 
@@ -621,7 +629,10 @@ async def test_rotate_keys_file_rotates_when_server_file_has_the_primary(
 
     assert await task_secrets_keys._rotate(str(copy), None) == 0
     rows = await _secret_rows(db_session)
-    assert [Fernet(new_key).decrypt(ct).decode() for _, ct, _ in rows] == ["value-A-0123456789"]
+    assert [
+        open_secret(MultiFernet([Fernet(new_key)]), ct, workspace_id=DEFAULT_WORKSPACE_ID, name="A")
+        for _, ct, _ in rows
+    ] == ["value-A-0123456789"]
     out = capsys.readouterr().out
     ids = f"{key_id(new_key)},{key_id(old_key)}"
     assert f"keys file primary key id: {key_id(new_key)} (2 key(s): {ids})" in out
@@ -672,7 +683,10 @@ async def test_rotate_keys_file_with_unreadable_server_path_needs_confirmation(
     assert await task_secrets_keys._rotate(str(copy), new_id) == 0
     rows = await _secret_rows(db_session)
     assert rows != before
-    assert [Fernet(new_key).decrypt(ct).decode() for _, ct, _ in rows] == ["value-A-0123456789"]
+    assert [
+        open_secret(MultiFernet([Fernet(new_key)]), ct, workspace_id=DEFAULT_WORKSPACE_ID, name="A")
+        for _, ct, _ in rows
+    ] == ["value-A-0123456789"]
     captured = capsys.readouterr()
     _assert_no_key_material(message + captured.out + captured.err, old_key, new_key)
 

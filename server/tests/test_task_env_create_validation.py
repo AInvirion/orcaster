@@ -155,8 +155,24 @@ def _assert_no_echo(resp: Response, *fragments: str) -> None:
             {"task_env": ["OK"], "task_env_required": None},
             "payload.task_env_required must be a list of strings",
         ),
+        (
+            {"task_env": ["OK", "PYTHONHOME"], "task_env_required": ["OK", "PYTHONHOME"]},
+            "payload.task_env_required[1] may not require a variable the worker can remove",
+        ),
+        (
+            {"task_env": ["HF_HOME"], "task_env_required": ["HF_HOME"]},
+            "payload.task_env_required[0] may not require a variable the worker can remove",
+        ),
     ],
-    ids=["not-declared", "invalid-name", "no-task-env", "null-task-env", "null-required"],
+    ids=[
+        "not-declared",
+        "invalid-name",
+        "no-task-env",
+        "null-task-env",
+        "null-required",
+        "pythonhome",
+        "cache",
+    ],
 )
 async def test_task_env_required_rejected_without_echo(
     authed_admin_client: AsyncClient, route: str, fields: dict, message: str
@@ -164,9 +180,11 @@ async def test_task_env_required_rejected_without_echo(
     resp = await _submit_payload(authed_admin_client, route, {"commands": ["echo hi"], **fields})
     _assert_no_echo(resp, MARK)
     assert message in resp.json()["detail"][0]["msg"]
+    if "the worker can remove" in message:
+        assert fields["task_env_required"][-1] not in resp.text
 
 
-@pytest.mark.parametrize("required", [[], ["API_TOKEN"]])
+@pytest.mark.parametrize("required", [[], ["API_TOKEN"], ["PATH", "VIRTUAL_ENV"]])
 async def test_task_env_required_is_stored(
     authed_admin_client: AsyncClient, required: list[str]
 ) -> None:
@@ -174,7 +192,7 @@ async def test_task_env_required_is_stored(
         authed_admin_client,
         payload={
             "commands": ["echo hi"],
-            "task_env": ["API_TOKEN", "MODEL_PROVIDER"],
+            "task_env": ["API_TOKEN", "MODEL_PROVIDER", "PATH", "VIRTUAL_ENV"],
             "task_env_required": required,
         },
     )

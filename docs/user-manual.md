@@ -233,6 +233,11 @@ can skip it.
 <a id="starting-the-orchestrator-server"></a>
 ## Starting the Orchestrator Server
 
+For a manual installation, download the server wheel from the GitHub release
+and follow [Install the server wheel](releasing.md#install-the-server-wheel).
+The Debian 13 installer uses the server tarball. The quick start below uses
+a source checkout.
+
 ### Prerequisites
 
 | Component | Minimum version | Notes |
@@ -530,6 +535,17 @@ API key that the server issues to it in the persistent volume.
 > **About `ORCH_BASE_URL` from a container:**
 > If the server runs on the same host as the worker, do not use `localhost`.
 > Use `http://host.containers.internal:8000` (macOS / Linux with Podman).
+
+> **Task secrets need `https://` across a network:**
+> The server delivers the stored secrets of a task inside the poll response.
+> With `ORCH_BASE_URL=http://` to a host that is not loopback (`localhost`,
+> `127.0.0.1`, `::1`) or the container host (`host.containers.internal`,
+> `host.docker.internal`), they travel in cleartext. The worker then logs a
+> WARNING at startup and for each task that carries secrets; it never logs the
+> values. In this release the tasks still run. **A later release will fail
+> those tasks** unless the worker sets `ORCH_ALLOW_INSECURE_SECRETS=true`,
+> which accepts the risk (and in this release replaces the warnings with one
+> startup INFO line). Use an `https://` URL instead whenever you can.
 
 <a id="about-the-worker-identity-api_key"></a>
 ### About the worker identity (`api_key`)
@@ -1206,6 +1222,16 @@ virtual environment or running commands. One line in the execution's stderr
 lists the missing required names. A missing `MODEL_PROVIDER` only generates a
 worker warning. Older workers ignore `task_env_required` and still run the
 task. Update the server and workers before relying on the requirement.
+
+The worker always sets `PATH` and `VIRTUAL_ENV` for a batch, so requiring them
+always succeeds. It removes `PYTHONHOME` and sets the cache and artifacts
+names itself (`ORCASTER_CACHE_DIR`, `ORCASTER_ARTIFACTS_DIR`, their
+`TASKORCH_*` aliases, `HF_HOME`, `PIP_CACHE_DIR` and `XDG_CACHE_HOME`), so the
+server rejects a requirement on any of them. `task_env_required` applies only
+to command batches: the server rejects it on a reserved command such as
+`__reload_config__`. A task stored before these rules that breaks them fails
+with exit code 2 and the stderr line `Invalid task environment configuration:
+payload.task_env_required`, which never repeats an entry.
 
 **An optional-by-design name warns on every run, and that is expected.** The
 warning does not tell a forgotten name apart from one that the task declares on
@@ -3872,10 +3898,20 @@ LF.
 
 The fingerprint is computed by the server with its own key, so it cannot be
 reproduced outside it: whoever obtains a copy of the database cannot test
-values against it. It is useful to see whether a secret changed (the
-fingerprint changes) or whether two secrets of the workspace have the same
-value (the fingerprint matches). It also changes when the operator rotates the
-server's keys, even if the value is the same.
+values against it. It covers the workspace, the name and the value, so it is
+useful to see whether a secret changed (the fingerprint changes), but equal
+values under two names, or in two workspaces, show different fingerprints. It
+also changes when the operator rotates the server's keys, even if the value is
+the same.
+
+The stored value is bound to its workspace and name. If a row is copied to
+another workspace or name (a manual SQL fix, a partial restore), the server
+does not deliver it: the task stays queued as with a secret that no key
+decrypts, and the log shows `task_secrets.misbound`. Set that secret again.
+
+Secrets set before version 2.1.0 keep working and keep their old fingerprint
+until they are set again or the operator runs `rotate`, which rebinds them and
+recomputes their fingerprints once.
 
 #### Deleting a secret (owner only)
 
@@ -4653,7 +4689,11 @@ secrets.
    share link URLs it re-encrypted (*rotated N task secret(s) and M share
    link URL(s) to the primary key*) and recomputes the fingerprints of the
    secrets, which depend on the primary key: after rotating, all the
-   fingerprints change even though the values are the same. Revoked share
+   fingerprints change even though the values are the same. Secrets stored
+   before version 2.1.0 are also rebound to their workspace and name. A
+   secret whose stored value belongs to another workspace or name (a copied
+   row) stops the rotation with *task secrets bound to another workspace or
+   name*: set it again or delete it. Revoked share
    links and those with no stored URL are not touched. If any secret or URL
    cannot be decrypted with any key in the file, or a URL cannot be
    re-encrypted, nothing changes and it names the affected ones as
@@ -5704,6 +5744,7 @@ There is no equivalent admin endpoint.
 | `ORCH_BASE_URL` | `http://localhost:8000` | URL of the orchestrator server. |
 | `ORCH_ENROLLMENT_TOKEN` | (empty) | Enrollment token; used only at the first startup. |
 | `ORCH_WORKER_NAME` | (empty) | Name shown in the dashboard. |
+| `ORCH_ALLOW_INSECURE_SECRETS` | `false` | `true` accepts that task secrets travel in cleartext over an `http://` `ORCH_BASE_URL` to a non-loopback host. Today it only silences the warnings; a later release fails those tasks without it. |
 | `ORCH_ED25519_PUBLIC_KEY_PATH` | `/var/lib/orcaster/ed25519.pub` | Path to the server public key, inside the container. |
 | `ORCH_LEASE_SECONDS` | `120` | Lease TTL requested in each poll. |
 | `ORCH_POLL_MIN_SECONDS` / `ORCH_POLL_MAX_SECONDS` | `1.0` / `30.0` | Range of the polling cadence. |

@@ -560,11 +560,82 @@ async def test_missing_required_env_stops_before_venv(
     assert api.completes[0]["missing_required_env"] is True
 
 
+@pytest.mark.parametrize(
+    ("declared", "required"),
+    [
+        (["PYTHONHOME"], ["PYTHONHOME"]),
+        (["HF_HOME"], ["HF_HOME"]),
+        (["REGION"], ["MODEL_PROVIDER"]),
+        (None, []),
+        (["REGION"], "MODEL_PROVIDER"),
+        (["ORCH_HIDDEN"], ["ORCH_HIDDEN"]),
+        (["hf_legacy_token"], ["hf_legacy_token"]),
+    ],
+    ids=["pythonhome", "cache", "undeclared", "no-declaration", "malformed", "denied", "token"],
+)
+async def test_invalid_required_env_stops_before_venv(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    declared: list[str] | None,
+    required: list[str] | str,
+) -> None:
+    from orcaster_worker import main as main_mod
+
+    for name in ("PYTHONHOME", "HF_HOME", "MODEL_PROVIDER", "hf_legacy_token"):
+        monkeypatch.setenv(name, "worker-value")
+    api = _CaptureAPI()
+    task = _task(
+        payload={
+            "requirements": [],
+            "commands": ["echo hi"],
+            "task_env": declared,
+            "task_env_required": required,
+        },
+    )
+    with patch("orcaster_worker.main.ephemeral_venv") as venv:
+        await main_mod._run_external(api, settings, main_mod.BusyState(), asyncio.Event(), task)
+
+    venv.assert_not_called()
+    assert _joined(api.events, "stderr").splitlines() == [
+        "Invalid task environment configuration: payload.task_env_required",
+    ]
+    assert len(api.completes) == 1
+    assert api.completes[0]["status"] == "failed"
+    assert api.completes[0]["exit_code"] == 2
+    assert api.completes[0]["missing_required_env"] is True
+
+
+async def test_reserved_command_rejects_legacy_required_env(settings: Settings) -> None:
+    from orcaster_worker import main as main_mod
+
+    api = _CaptureAPI()
+    task = _task(
+        command="__reload_config__",
+        payload={"task_env": ["MODEL_PROVIDER"], "task_env_required": ["MODEL_PROVIDER"]},
+    )
+    with (
+        patch("orcaster_worker.main._verify_poll_task_signature", return_value=True),
+        patch("orcaster_worker.main._run_reserved") as reserved,
+    ):
+        await main_mod._dispatch_poll_task(
+            api, settings, main_mod.BusyState(), asyncio.Event(), task
+        )
+
+    reserved.assert_not_called()
+    assert _joined(api.events, "stderr").splitlines() == [
+        "Invalid task environment configuration: payload.task_env_required",
+    ]
+    assert api.completes[-1]["status"] == "failed"
+    assert api.completes[-1]["missing_required_env"] is True
+
+
+@pytest.mark.parametrize("generated", [[], ["VIRTUAL_ENV", "PATH"]], ids=["sources", "generated"])
 async def test_required_env_accepts_stored_secret_and_worker_value(
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     tmp_path: Path,
+    generated: list[str],
 ) -> None:
     from orcaster_worker import main as main_mod
     from orcaster_worker import venv_manager
@@ -577,12 +648,19 @@ async def test_required_env_accepts_stored_secret_and_worker_value(
     monkeypatch.delenv("API_TOKEN", raising=False)
     monkeypatch.delenv("ORCASTER_TEST_OPTIONAL", raising=False)
     monkeypatch.setenv("ORCASTER_TEST_REQUIRED", "worker-value")
+    for name in generated:
+        monkeypatch.delenv(name, raising=False)
     task = _task(
         payload={
             "requirements": [],
             "commands": ["echo hi"],
-            "task_env": ["API_TOKEN", "ORCASTER_TEST_REQUIRED", "ORCASTER_TEST_OPTIONAL"],
-            "task_env_required": ["API_TOKEN", "ORCASTER_TEST_REQUIRED"],
+            "task_env": [
+                "API_TOKEN",
+                "ORCASTER_TEST_REQUIRED",
+                "ORCASTER_TEST_OPTIONAL",
+                *generated,
+            ],
+            "task_env_required": ["API_TOKEN", "ORCASTER_TEST_REQUIRED", *generated],
         },
         secrets={"API_TOKEN": SECRET},
     )
@@ -601,10 +679,13 @@ async def test_required_env_accepts_stored_secret_and_worker_value(
     assert env["API_TOKEN"] == SECRET
     assert env["ORCASTER_TEST_REQUIRED"] == "worker-value"
     assert "ORCASTER_TEST_OPTIONAL" not in env
+    for name in generated:
+        assert env[name]
     warnings = [message for message in caplog.messages if "name(s) absent" in message]
     assert len(warnings) == 1
     assert "ORCASTER_TEST_OPTIONAL" in warnings[0]
     assert "API_TOKEN" not in warnings[0]
+    assert all(name not in warnings[0] for name in generated)
     assert api.completes[-1]["status"] == "completed"
 
 

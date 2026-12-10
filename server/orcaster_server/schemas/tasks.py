@@ -14,7 +14,11 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_valida
 from pydantic import ValidationError as PydanticValidationError
 
 from orcaster_server.eligibility import validate_eligibility
-from orcaster_server.env_names import validate_payload_egress_allowlist, validate_payload_task_env
+from orcaster_server.env_names import (
+    reject_required_env_for_reserved_command,
+    validate_payload_egress_allowlist,
+    validate_payload_task_env,
+)
 from orcaster_server.models import TaskStatus
 from orcaster_server.task_outcomes import parse_outcomes_block
 
@@ -560,7 +564,7 @@ class AdminRetryTaskResponse(BaseModel):
 
 # --- Control-op: POST /admin/workers/{id}/control-op ---------------------
 
-_RESERVED_COMMANDS: frozenset[str] = frozenset({"__reload_config__"})
+RESERVED_COMMANDS: frozenset[str] = frozenset({"__reload_config__"})
 
 
 class AdminControlOpRequest(BaseModel):
@@ -577,18 +581,19 @@ class AdminControlOpRequest(BaseModel):
     @field_validator("payload")
     @classmethod
     def _validate_isolation_fields(cls, v: dict) -> dict:
-        """Apply the same isolation validation as when creating a task."""
+        """Apply the same isolation validation as when creating a task.
+
+        Every control op is a reserved command, so a required subset is refused."""
         validate_payload_task_env(v)
         validate_payload_egress_allowlist(v)
+        reject_required_env_for_reserved_command(v)
         return v
 
     @field_validator("control_op")
     @classmethod
     def _validate_control_op(cls, v: str) -> str:
-        if v not in _RESERVED_COMMANDS:
-            raise ValueError(
-                f"unknown control_op '{v}'; valid values: {sorted(_RESERVED_COMMANDS)}"
-            )
+        if v not in RESERVED_COMMANDS:
+            raise ValueError(f"unknown control_op '{v}'; valid values: {sorted(RESERVED_COMMANDS)}")
         return v
 
 
