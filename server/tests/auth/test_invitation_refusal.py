@@ -308,3 +308,53 @@ async def test_register_complete_of_an_unusable_invitation_is_410_without_insert
     assert res.json() == {"ok": False, "reason": state}
     assert user_inserts.count == 0
     assert await _count("users") == 0
+
+
+@pytest.mark.asyncio
+async def test_register_complete_with_postgres_infinity_and_negative_infinity(
+    app_client, user_inserts
+):
+    # -infinity → 410 expired without creating a user
+    ws_dead = await _workspace()
+    dead_token = await _invite({"workspace_id": ws_dead, "role": "member"})
+    begin_dead = await _begin(app_client, dead_token)
+    body_dead, _ = await _attest(app_client, begin_dead)
+    async with _sm()() as s:
+        await s.execute(
+            text(
+                "UPDATE invitations SET expires_at = '-infinity'::timestamptz WHERE token_hash = :h"
+            ),
+            {"h": hash_token(dead_token)},
+        )
+        await s.commit()
+
+    dead_res = await app_client.post(
+        f"/auth/accept/{dead_token}/register/complete", content=body_dead
+    )
+    assert dead_res.status_code == 410
+    assert dead_res.json() == {"ok": False, "reason": "expired"}
+    assert user_inserts.count == 0
+    assert await _count("users") == 0
+
+    # infinity → 200 creates user and consumes invitation
+    ws_live = await _workspace()
+    live_token = await _invite({"workspace_id": ws_live, "role": "owner"})
+    begin_live = await _begin(app_client, live_token)
+    body_live, _ = await _attest(app_client, begin_live)
+    async with _sm()() as s:
+        await s.execute(
+            text(
+                "UPDATE invitations SET expires_at = 'infinity'::timestamptz WHERE token_hash = :h"
+            ),
+            {"h": hash_token(live_token)},
+        )
+        await s.commit()
+
+    live_res = await app_client.post(
+        f"/auth/accept/{live_token}/register/complete", content=body_live
+    )
+    assert live_res.status_code == 200, live_res.text
+    assert live_res.json()["ok"] is True
+    assert user_inserts.count == 1
+    assert await _count("users") == 1
+    assert await _accepted_at(live_token) is not None

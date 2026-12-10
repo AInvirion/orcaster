@@ -7,7 +7,6 @@ import json
 import logging
 import re
 import uuid
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -233,7 +232,7 @@ def build_router(
         # Expiry is evaluated first: for an expired one the callback is not
         # called (no extra queries and no warnings with the role of a malformed
         # payload in the log).
-        expired = inv.expires_at <= datetime.now(UTC)
+        expired = inv_service.is_expired(inv)
         description = (
             None
             if expired or config.describe_invitation is None
