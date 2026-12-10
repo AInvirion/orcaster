@@ -105,6 +105,7 @@ from orcaster_worker.task_env import (
     missing_declared_names,
     render_names,
     required_env_names,
+    warn_lowercase_proxy_mismatch,
 )
 from orcaster_worker.transport_security import secrets_sent_in_cleartext
 from orcaster_worker.venv_manager import (
@@ -2593,6 +2594,7 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     # basicConfig only so that the ERROR reaches the log with formatting.
     make_process_non_dumpable()
     _take_egress_key_from_environ(settings)
+    warn_lowercase_proxy_mismatch()
 
     # Local logs mask the secrets of the task in progress.
     install_log_redaction()
