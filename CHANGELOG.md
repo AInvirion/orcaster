@@ -22,6 +22,17 @@ This project versions the system as a whole (server + client + CLI) under a sing
   or a flush runs, is still discarded and delivered on a later `idle` poll. No
   server or config change. (#23)
 
+- Accepting an invitation (`POST /auth/accept/{token}/join` and
+  `register/complete`) now reads the workspace row `FOR SHARE` and holds it
+  until the acceptance commits or rolls back, so a workspace disabled
+  concurrently either refuses the invitation with `410` or is disabled after
+  the new membership exists. `register/complete` also re-checks the refusal
+  after consuming the invitation, like `join`; a late refusal answers the same
+  `410` with `reason` `refused` and creates no user, credential, session or
+  membership. The read-only invitation page takes no lock. Response codes and
+  `reason` values do not change; an update of `workspaces` (operator disable,
+  member actions) may now wait for one in-flight acceptance. (#53, #58)
+
 - The worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
   forms into every strict `task_env` task environment (task commands and venv
   setup) when it runs with egress isolation, so a task that forgets to declare

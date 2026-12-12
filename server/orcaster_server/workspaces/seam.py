@@ -131,6 +131,13 @@ async def is_invitation_refused(db: AsyncSession, inv: Invitation) -> bool:
     the UUID and never raises because of the payload content. A payload that does
     not describe a workspace (e.g. the `{}` of the dev flow) is not refused here:
     `on_invitation_accepted` handles that.
+
+    Only the accept routes call it, inside their transaction: the workspace row
+    is read `FOR SHARE` and stays locked until the acceptance commits or rolls
+    back, so a concurrent disable either lands first (410) or waits for the new
+    membership (issue #53). The routes call it before consuming the invitation,
+    so the lock order (workspace, then invitation) matches the member actions
+    that hold the workspace mutex and then revoke invitations.
     """
     payload = inv.payload
     if not isinstance(payload, dict):
@@ -138,7 +145,7 @@ async def is_invitation_refused(db: AsyncSession, inv: Invitation) -> bool:
     workspace_id = payload.get("workspace_id")
     if not isinstance(workspace_id, str):
         return False
-    if await service.is_workspace_disabled(db, workspace_id):
+    if await service.is_workspace_disabled(db, workspace_id, lock=True):
         return True
     return await is_invitation_issuer_invalid(db, inv)
 

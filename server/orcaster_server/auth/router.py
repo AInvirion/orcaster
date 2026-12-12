@@ -293,9 +293,18 @@ def build_router(
         # DB session, so it is passed as is to the callback. Only the HTTP
         # session row is missing, which the callback contract also receives.
         sess = await db.get(Session, hash_token(request.cookies[config.cookie_name]))
-        state, inv = await inv_service.consume_invitation(db, token, user_id=user.id)
-        if state is inv_service.InvitationState.OK and await _refused(db, inv):
-            state = inv_service.InvitationState.REFUSED
+        # The host check runs before the consumption (it may lock the workspace
+        # row until the commit, before the invitation row: the same order as the
+        # member actions) and again after it, on the consumed row.
+        peeked = await inv_service.peek_invitation(db, token)
+        if inv_service.invitation_state(
+            peeked
+        ) is inv_service.InvitationState.OK and await _refused(db, peeked):
+            state, inv = inv_service.InvitationState.REFUSED, peeked
+        else:
+            state, inv = await inv_service.consume_invitation(db, token, user_id=user.id)
+            if state is inv_service.InvitationState.OK and await _refused(db, inv):
+                state = inv_service.InvitationState.REFUSED
         if state is not inv_service.InvitationState.OK:
             # The rollback also undoes the consumption if the host refused it.
             await db.rollback()
@@ -393,7 +402,8 @@ def build_router(
         if verification is None:
             return JSONResponse({"ok": False}, status_code=status.HTTP_400_BAD_REQUEST)
         # 2. Invitation state, before creating anything. Same 410 and `reason`
-        #    as the consumption below.
+        #    as the consumption below. The host check may lock the workspace row
+        #    until the commit (before the invitation row: see `accept_join`).
         inv = await inv_service.peek_invitation(db, token)
         pre_state = inv_service.invitation_state(inv)
         if pre_state is inv_service.InvitationState.OK and await _refused(db, inv):
@@ -411,6 +421,10 @@ def build_router(
         # 4. Consume the invitation. The conditional UPDATE loses the race if
         #    another ceremony already accepted it → early return rolls back user+cred.
         state, inv = await inv_service.consume_invitation(db, token, user_id=uid)
+        #    Re-check the host refusal after the consumption, as `accept_join`
+        #    does: a refusal here also rolls back the user, credential and consume.
+        if state is inv_service.InvitationState.OK and await _refused(db, inv):
+            state = inv_service.InvitationState.REFUSED
         if state is not inv_service.InvitationState.OK:
             return JSONResponse(
                 {"ok": False, "reason": state.value}, status_code=status.HTTP_410_GONE

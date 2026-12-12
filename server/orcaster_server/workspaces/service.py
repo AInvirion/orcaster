@@ -147,9 +147,14 @@ async def get_workspace_name(db: AsyncSession, workspace_id: str) -> str | None:
     return res.scalar_one_or_none()
 
 
-async def is_workspace_disabled(db: AsyncSession, workspace_id: str) -> bool:
+async def is_workspace_disabled(db: AsyncSession, workspace_id: str, *, lock: bool = False) -> bool:
     """True if the workspace exists and is disabled; False if it does not exist or
     the id is not a UUID.
+
+    `lock=True` reads the row `FOR SHARE`, held until the caller commits or rolls
+    back: an UPDATE of the row (e.g. setting `disabled_at`) waits for that
+    transaction, so an invitation acceptance either sees the disable or commits
+    before it. The read-only accept page does not lock.
 
     Unlike `get_workspace_name`, it does NOT require the canonical form: `{...}`,
     `urn:uuid:...` and the form without hyphens point to the same workspace and
@@ -162,7 +167,10 @@ async def is_workspace_disabled(db: AsyncSession, workspace_id: str) -> bool:
         parsed = uuid.UUID(workspace_id)
     except ValueError:
         return False
-    res = await db.execute(select(Workspace.disabled_at).where(Workspace.id == str(parsed)))
+    stmt = select(Workspace.disabled_at).where(Workspace.id == str(parsed))
+    if lock:
+        stmt = stmt.with_for_update(read=True)
+    res = await db.execute(stmt)
     return res.scalar_one_or_none() is not None
 
 
