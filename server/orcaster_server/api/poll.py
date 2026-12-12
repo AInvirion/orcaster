@@ -54,6 +54,7 @@ from orcaster_server.task_secrets import service as task_secrets
 from orcaster_server.task_secrets.gate import (
     TASK_SECRETS_MIN_WORKER_VERSION_STR,
     TASK_SECRETS_REFUSAL_WINDOW_SECONDS,
+    payload_uses_stored_secrets_sql,
     task_uses_stored_secrets_sql,
     worker_recently_refused_sql,
     worker_supports_task_secrets,
@@ -176,13 +177,22 @@ _POLLING_WORKER_SATISFIES_TASK = capability_match_sql(
     capabilities="SELECT capabilities FROM workers WHERE id = :worker_id",
 )
 
-# "The candidate task `t` uses stored secrets of its workspace". Single source:
-# `orcaster_server/task_secrets/gate.py`. The three picks use it under
-# `:exclude_stored_secrets`, which the handler computes per poll: a worker below
-# the version floor does not receive those tasks (it would ignore them and run
-# without them), and neither does a push that arrives in a `busy` poll (see
-# step 4).
+# The any-scope predicate for the fairness yield and operator warnings.
 _TASK_USES_STORED_SECRETS = task_uses_stored_secrets_sql("t")
+# Below the version floor or for a busy push, exclude stored rows of any scope.
+# A refusal fallback only excludes workspace rows and the polling worker's rows.
+_EXCLUDE_STORED_SECRETS = "CAST(:exclude_stored_secrets AS boolean)"
+_TASK_PASSES_SECRETS_FILTER = (
+    f"(NOT ({_EXCLUDE_STORED_SECRETS} OR CAST(:exclude_applicable_secrets AS boolean)) "
+    "OR NOT "
+    + payload_uses_stored_secrets_sql(
+        payload_ref="t.payload",
+        workspace_ref="t.workspace_id",
+        worker_ref="CAST(:worker_id AS uuid)",
+        include_other_workers_ref=_EXCLUDE_STORED_SECRETS,
+    )
+    + ")"
+)
 # "The candidate task `t` declares any of the names in `:exclude_secret_names`".
 # After refusing a delivery because a secret cannot be decrypted, the poll picks
 # again without the tasks that declare that name: a blocked task does not hold
@@ -232,8 +242,7 @@ _SQL_POLL_PICK_PUSH = text(
        -- through the secrets checks (including the refusal when the keys are
        -- missing: the task stays `queued`). It goes in the selection's WHERE:
        -- filtering afterwards would leave the next push untried.
-       AND (NOT CAST(:exclude_stored_secrets AS boolean)
-            OR NOT {_TASK_USES_STORED_SECRETS})
+       AND {_TASK_PASSES_SECRETS_FILTER}
        -- Names whose delivery was just refused in this poll.
        AND NOT {_TASK_DECLARES_EXCLUDED_NAME}
        AND NOT EXISTS (
@@ -293,8 +302,7 @@ _SQL_POLL_CLAIM_PREASSIGNED = text(
            -- A worker below the version floor does not claim a task that
            -- uses stored secrets. Its execution stays `assigned` (housekeeping
            -- expires it) and the worker moves on to the next pre-assigned one.
-           AND (NOT CAST(:exclude_stored_secrets AS boolean)
-                OR NOT {_TASK_USES_STORED_SECRETS})
+           AND {_TASK_PASSES_SECRETS_FILTER}
            -- Names whose delivery was just refused in this poll.
            AND NOT {_TASK_DECLARES_EXCLUDED_NAME}
          ORDER BY t.priority DESC, e.assigned_at
@@ -398,8 +406,7 @@ _SQL_POLL_CLAIM_OPEN_LOCK = text(
        -- A worker below the version floor does not claim a task that uses
        -- stored secrets; it moves on to the next candidate (same reason as the
        -- budget and capabilities pre-filters: filter in the selection).
-       AND (NOT CAST(:exclude_stored_secrets AS boolean)
-            OR NOT {_TASK_USES_STORED_SECRETS})
+       AND {_TASK_PASSES_SECRETS_FILTER}
        -- Names whose delivery was just refused in this poll.
        AND NOT {_TASK_DECLARES_EXCLUDED_NAME}
        -- Fairness yield bounded to the candidate task's pool
@@ -967,8 +974,8 @@ async def _report_refusal(
 _CLAIM_SAVEPOINT = "poll_claim"
 
 # How many times a single poll picks again excluding the refused names before
-# excluding every task that uses stored secrets. It bounds the work of a poll
-# when there are many distinct names that cannot be decrypted.
+# excluding every task that uses stored secrets applicable to the worker.
+# It bounds the work of a poll when many distinct names cannot be decrypted.
 _MAX_NAME_EXCLUSION_PICKS = 3
 
 # Mark of the last secrets refusal for this worker; read by the fairness-yield
@@ -993,14 +1000,15 @@ _SQL_POLL_MARK_SECRETS_REFUSED = text(
 
 # Short, per-process memory of each worker's last refusal. While it lasts, that
 # worker's poll goes straight to the pick that excludes what cannot be delivered
-# (all tasks with stored secrets if the keys are missing; those that declare the
-# undecryptable names if not) and skips the claim, refusal and rollback round,
+# (tasks with applicable stored secrets if the keys are missing, or tasks that
+# declare undecryptable names) and skips the claim, refusal and rollback round,
 # which with a long queue of blocked tasks would repeat on every poll, also in
 # those that deliver another task and come back within a second. When it
 # expires, the next poll tries the normal pick again: that is how it detects that
 # the secret was set again or deleted, with a delay of at most
 # `REFUSAL_MEMORY_SECONDS`. A change of the keys file is checked on every poll
-# with memory (one `stat`), and discards it. At 0 the memory is off.
+# with names memory (one `stat`). After a successful reload, each worker
+# discards its memory on its next poll. At 0 the memory is off.
 # Module constant so tests can adjust it; the dict is cleared entirely when it
 # passes its cap, which at most brings a trial round forward.
 REFUSAL_MEMORY_SECONDS = 30.0
@@ -1014,6 +1022,7 @@ class _RefusalMemory(NamedTuple):
     keys_missing: bool
     names: frozenset[str]
     exclude_all: bool
+    keyring_generation: int
 
 
 _refusal_memory: dict[str, _RefusalMemory] = {}
@@ -1050,8 +1059,8 @@ async def _pick_and_build(
     """Steps 4-6 of the poll (push, pre-assigned, open claim) and the payload of the pick.
 
     `exclude_stored_secrets` excludes, in the three picks, the tasks that use
-    stored secrets (second attempt after a refusal). A worker below the floor
-    and a push in `busy` also exclude them.
+    stored secrets applicable to this worker (fallback after a refusal).
+    A worker below the floor and a push in `busy` exclude secrets of any scope.
     `exclude_secret_names` additionally excludes those that declare any of those
     names (the ones of a delivery just refused).
     """
@@ -1064,9 +1073,8 @@ async def _pick_and_build(
                 {
                     "worker_id": worker.id,
                     "workspace_id": worker.workspace_id,
-                    "exclude_stored_secrets": exclude_stored_secrets
-                    or (not secrets_capable)
-                    or busy,
+                    "exclude_stored_secrets": (not secrets_capable) or busy,
+                    "exclude_applicable_secrets": exclude_stored_secrets,
                     "exclude_secret_names": exclude_secret_names,
                 },
             )
@@ -1117,7 +1125,8 @@ async def _pick_and_build(
                         "worker_id": worker.id,
                         "lease_seconds": body.lease_seconds,
                         "workspace_id": worker.workspace_id,
-                        "exclude_stored_secrets": (not secrets_capable) or exclude_stored_secrets,
+                        "exclude_stored_secrets": not secrets_capable,
+                        "exclude_applicable_secrets": exclude_stored_secrets,
                         "exclude_secret_names": exclude_secret_names,
                     },
                 )
@@ -1142,7 +1151,8 @@ async def _pick_and_build(
                         # Disk-gate threshold for the fairness-yield
                         # exclusion term (see the SQL).
                         "claim_min_free_fraction": (app_settings.worker_claim_min_free_fraction),
-                        "exclude_stored_secrets": (not secrets_capable) or exclude_stored_secrets,
+                        "exclude_stored_secrets": not secrets_capable,
+                        "exclude_applicable_secrets": exclude_stored_secrets,
                         "exclude_secret_names": exclude_secret_names,
                     },
                 )
@@ -1390,7 +1400,7 @@ async def worker_poll(
     #     `_MAX_NAME_EXCLUSION_PICKS` times: those that use other, healthy
     #     secrets keep going out;
     # (3) without keys (no stored secret can be delivered) or once (2) is
-    #     exhausted, a last pick without any task that uses stored secrets.
+    #     exhausted, a last pick without tasks that use applicable stored secrets.
     attempt = _Attempt()
     refusals: list[_Refusal] = []
     if new_status != "paused" and storage_paused is None and not disk_gated:
@@ -1422,15 +1432,19 @@ async def worker_poll(
                     exclude_all = True
                 else:
                     memory = None
-            elif task_secrets_keyring.reload_keyring_if_changed():
-                # The keys file changed: what was remembered no longer holds.
-                memory = None
             else:
-                blocked_names = set(memory.names)
-                exclude_all = memory.exclude_all
+                task_secrets_keyring.reload_keyring_if_changed()
+                if memory.keyring_generation != task_secrets_keyring.keyring_generation():
+                    memory = None
+                else:
+                    blocked_names = set(memory.names)
+                    exclude_all = memory.exclude_all
             if memory is None:
                 _refusal_memory.pop(worker_key, None)
 
+        # Capture this before awaiting delivery. Another poll can reload the
+        # ring while an attempt using the previous keys is still in flight.
+        keyring_generation = task_secrets_keyring.keyring_generation()
         attempt = await _try(exclude_all=exclude_all, names=sorted(blocked_names))
         if (
             memory is None
@@ -1438,6 +1452,7 @@ async def worker_poll(
             and not _keys_missing(attempt.refusal)
             and task_secrets_keyring.reload_keyring_if_changed()
         ):
+            keyring_generation = task_secrets_keyring.keyring_generation()
             attempt = await _try(exclude_all=False, names=[])
         picks = 0
         while (
@@ -1470,6 +1485,7 @@ async def worker_poll(
                     or (memory is not None and memory.keys_missing),
                     names=frozenset(blocked_names),
                     exclude_all=exclude_all,
+                    keyring_generation=keyring_generation,
                 ),
             )
         if refusals or memory is not None:

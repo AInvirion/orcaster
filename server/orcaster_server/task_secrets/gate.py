@@ -107,7 +107,13 @@ def worker_supports_task_secrets_sql(version_ref: str) -> str:
     )
 
 
-def payload_uses_stored_secrets_sql(*, payload_ref: str, workspace_ref: str) -> str:
+def payload_uses_stored_secrets_sql(
+    *,
+    payload_ref: str,
+    workspace_ref: str,
+    worker_ref: str | None = None,
+    include_other_workers_ref: str = "false",
+) -> str:
     """SQL predicate "the payload declares a name with a stored secret".
 
     `payload_ref` is an SQL expression that evaluates to the task's JSONB
@@ -117,23 +123,28 @@ def payload_uses_stored_secrets_sql(*, payload_ref: str, workspace_ref: str) -> 
     and `@>` over `jsonb_build_array(name)` matches only equal string elements.
     A task without `task_env` (legacy mode) does not use server secrets.
 
-    Scope: it counts rows of any scope, workspace-wide or of any worker, without
-    looking at `s.worker_id`. This is deliberately conservative: a worker below
+    By default it counts rows of any scope. This is deliberately conservative: a worker below
     the floor is left out of every task whose name has any stored row, even if
     the row belongs to another worker and would not apply to it. That way the
     predicate does not depend on the worker making the poll (the `all_available`
     snapshots do not have it) and never delivers to an old worker a task that
     another capable one would have received with its secret.
 
-    Single source of the "task" half of the gate: the poll picks use it (via
-    `task_uses_stored_secrets_sql`) and so do the `all_available` snapshots,
-    which read the payload of the task just inserted or re-queued.
+    With a UUID expression in `worker_ref`, count workspace-wide rows and that
+    worker's rows. The boolean expression `include_other_workers_ref` lets the
+    poll select either scope with a single lookup.
     """
     payload = f"({payload_ref})"
+    scope = ""
+    if worker_ref is not None:
+        scope = (
+            f"AND ({include_other_workers_ref} OR s.worker_id IS NULL "
+            f"OR s.worker_id = {worker_ref}) "
+        )
     return (
         "EXISTS ("
         "SELECT 1 FROM task_secrets s "
-        f"WHERE s.workspace_id = ({workspace_ref}) "
+        f"WHERE s.workspace_id = ({workspace_ref}) {scope}"
         f"AND jsonb_typeof({payload} -> 'task_env') = 'array' "
         f"AND {payload} -> 'task_env' @> jsonb_build_array(s.name))"
     )
