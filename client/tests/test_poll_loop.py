@@ -1725,3 +1725,93 @@ def test_startup_logs_flush_markers(settings: Settings, caplog: pytest.LogCaptur
     text = caplog.text
     assert f"'{_DISK_MARKER}', 'b'" in text
     assert "startup: flush markers used: (none)" in text
+
+
+# --- Push task delivered on a `busy` poll whose executor finished mid-request --
+
+
+async def _busy_poll_finishing_executor(
+    settings: Settings, monkeypatch, *, task_payload: dict, flushing: bool = False
+) -> tuple[list[int], list[str]]:
+    """Runs a loop whose first poll reports `busy` and is answered with a push task
+    after the executor finished during the request. Returns (dispatched, statuses)."""
+    import orcaster_worker.main as main_mod
+
+    dispatched: list[int] = []
+
+    async def fake_dispatch(api, settings_, busy_, stop_, task):  # noqa: ANN001
+        dispatched.append(task.task_id)
+
+    monkeypatch.setattr(main_mod, "_dispatch_poll_task", fake_dispatch)
+
+    busy = BusyState()
+    finish = asyncio.Event()
+
+    async def old_executor() -> None:
+        await finish.wait()
+
+    busy.task_id = 1
+    busy.lease_token = "old-lease"
+    busy.executor_task = asyncio.create_task(old_executor())
+    if flushing:
+        release = asyncio.Event()
+        busy.cache_flush_task = asyncio.create_task(release.wait())
+
+    statuses: list[str] = []
+    calls = 0
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        statuses.append(json.loads(request.read())["status"])
+        if calls == 1:
+            finish.set()  # the executor finishes while the poll is in flight
+            await asyncio.sleep(0.05)
+            body = {
+                **_empty_resp(next_poll=1),
+                "task": _make_task_dict(delivery_mode="push", payload=task_payload),
+            }
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, json=_empty_resp(next_poll=1))
+
+    respx.post(POLL_URL).mock(side_effect=answer)
+    async with OrchestratorAPI(BASE, worker_id=WID, api_key="k") as api:
+        stop = asyncio.Event()
+        loop_task = asyncio.create_task(poll_loop(api, settings, busy, stop))
+        for _ in range(50):
+            if dispatched or calls >= 3:
+                break
+            await asyncio.sleep(0.02)
+        stop.set()
+        await asyncio.wait_for(loop_task, timeout=2.0)
+    return dispatched, statuses
+
+
+@respx.mock
+async def test_busy_poll_runs_push_task_without_task_env_after_executor_finished(
+    settings: Settings, monkeypatch
+) -> None:
+    dispatched, statuses = await _busy_poll_finishing_executor(
+        settings, monkeypatch, task_payload={"args": ["hi"]}
+    )
+    assert statuses[0] == "busy"
+    assert dispatched == [7]
+
+
+@respx.mock
+async def test_busy_poll_discards_push_task_with_task_env_names(
+    settings: Settings, monkeypatch
+) -> None:
+    dispatched, statuses = await _busy_poll_finishing_executor(
+        settings, monkeypatch, task_payload={"task_env": ["API_TOKEN"]}
+    )
+    assert statuses[0] == "busy"
+    assert dispatched == []
+
+
+@respx.mock
+async def test_busy_poll_discards_push_task_while_flushing(settings: Settings, monkeypatch) -> None:
+    dispatched, _ = await _busy_poll_finishing_executor(
+        settings, monkeypatch, task_payload={"args": ["hi"]}, flushing=True
+    )
+    assert dispatched == []

@@ -2298,11 +2298,11 @@ async def test_cache_gc_loop_runs_a_pass_when_woken(settings: Settings, tmp_path
 
 
 @respx.mock
-async def test_task_received_on_busy_poll_is_ignored_even_if_executor_finished(
+async def test_task_with_task_env_received_on_busy_poll_is_ignored_even_if_executor_finished(
     settings: Settings,
 ) -> None:
-    """A poll that reported `busy` discards the task it receives, even if the executor
-    finished while the poll was in flight.
+    """A poll that reported `busy` discards a task that declares `task_env` names, even
+    if the executor finished while the poll was in flight (#23: one without names runs).
 
     The server does not attach secrets to a push delivered to a `busy` poll; if the
     worker ran it anyway, it would run without its secrets. It discards it and the lease
@@ -2327,6 +2327,7 @@ async def test_task_received_on_busy_poll_is_ignored_even_if_executor_finished(
             busy.task_id = None
             busy.lease_token = None
             task = _make_task_payload(task_id=2, lease_token="lease-2")
+            task["payload"]["task_env"] = ["API_TOKEN"]
         return httpx.Response(
             200, json={"task": task, "cancel_signals": [], "next_poll_after_seconds": 1}
         )

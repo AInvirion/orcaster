@@ -127,3 +127,29 @@ def test_worker_without_the_variable_runs_strict(monkeypatch):
 def test_explicit_false_keeps_legacy_inheritance(monkeypatch):
     env = _task_env_for("false", monkeypatch)
     assert env == _WORKER_ENV
+
+
+def test_malformed_task_env_string_does_not_log_its_value(caplog):
+    """A `NAME=value` string in a malformed `task_env` must not reach the log."""
+    with caplog.at_level("DEBUG", logger="orcaster.worker"):
+        result = _resolve_isolation({"task_env": "API_TOKEN=abc123"}, enforce=True)
+    assert result == ([], [])
+    assert caplog.records
+    assert all("abc123" not in r.getMessage() for r in caplog.records)
+    assert any("treating as strict ([])" in r.getMessage() for r in caplog.records)
+
+
+def test_malformed_task_env_list_does_not_log_its_items(caplog):
+    with caplog.at_level("DEBUG", logger="orcaster.worker"):
+        result = _resolve_isolation({"task_env": ["API_TOKEN=abc123", 5]}, enforce=True)
+    assert result == ([], [])
+    assert caplog.records
+    assert all("abc123" not in r.getMessage() for r in caplog.records)
+
+
+def test_malformed_egress_allowlist_does_not_log_its_items(caplog):
+    with caplog.at_level("DEBUG", logger="orcaster.worker"):
+        result = _resolve_isolation({"egress_allowlist": ["secret.test", 5]}, enforce=True)
+    assert result == ([], [])
+    assert all("secret.test" not in r.getMessage() for r in caplog.records)
+    assert any("egress_allowlist" in r.getMessage() for r in caplog.records)
