@@ -51,6 +51,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
   (`https://xn--bcher-kva.example`), so passkey login and cookie-authenticated
   writes no longer fail with 403. A Unicode host that cannot be converted fails
   startup naming `WEBAUTHN_ORIGIN`; ASCII values are unchanged. (#86)
+- `WEBAUTHN_RP_ID` gets the same conversion, so an internationalized RP ID
+  matches the one browsers hash into the passkey; a value with a scheme, port,
+  path or credentials now fails startup. Startup logs a warning when the RP ID is
+  neither the `WEBAUTHN_ORIGIN` host nor a parent domain of it. `idna` is now a
+  direct server dependency. (#86)
 
 - The worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
   forms into every strict `task_env` task environment (task commands and venv

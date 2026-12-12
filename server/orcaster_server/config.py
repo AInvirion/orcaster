@@ -19,6 +19,67 @@ def _bad_origin(env_name: str, raw: str, reason: str) -> ValueError:
     )
 
 
+def _ascii_host(host: str) -> str:
+    """ASCII (punycode) form of a host, as a browser uses it.
+
+    UTS 46 non-transitional processing, like browsers (`Bücher.Example` ->
+    `xn--bcher-kva.example`, `ß` kept). An ASCII host is returned unchanged.
+    Raises `idna.IDNAError` or `UnicodeError` if the host cannot be converted.
+    """
+    if host.isascii():
+        return host
+    return idna.encode(host, uts46=True, transitional=False).decode("ascii")
+
+
+def _bad_rp_id(raw: str, reason: str) -> ValueError:
+    """Startup error for `WEBAUTHN_RP_ID`, with the received value and the fix."""
+    return ValueError(
+        f"WEBAUTHN_RP_ID={raw!r} is not a valid relying party ID ({reason}). "
+        "Expected a domain without scheme, port or path, e.g. `orcaster.example.com`."
+    )
+
+
+def canonical_rp_id(value: str) -> str:
+    """Canonical form of `WEBAUTHN_RP_ID`, or `ValueError` with the reason.
+
+    The RP ID is sent to the browser in the passkey options and hashed into the
+    authenticator data, and the `webauthn` library compares that hash with the
+    hash of this value. Browsers work with the ASCII form of the domain, so a
+    Unicode RP ID would never match: it is converted like the `WEBAUTHN_ORIGIN`
+    host (see `_ascii_host`) and lowercased. A value with a scheme, port, path or
+    credentials never worked as an RP ID and is refused at startup.
+    """
+    raw = value
+    rp_id = value.strip().rstrip(".").lower()
+    if not rp_id:
+        raise _bad_rp_id(raw, "empty")
+    for sep, what in (("://", "a scheme"), ("/", "a path"), (":", "a port"), ("@", "credentials")):
+        if sep in rp_id:
+            raise _bad_rp_id(raw, f"an RP ID has no {what}")
+    try:
+        return _ascii_host(rp_id)
+    except (idna.IDNAError, UnicodeError) as exc:
+        raise _bad_rp_id(raw, f"domain cannot be converted to ASCII: {exc}") from exc
+
+
+def webauthn_rp_id_mismatch(rp_id: str, origin: str) -> str | None:
+    """Why passkeys cannot work with this RP ID and origin, or None if they can.
+
+    A browser refuses passkey options whose RP ID is neither the origin's host
+    nor a parent domain of it. Both values are expected in canonical form. This
+    is a warning and not a startup error: a server reached on an IP address, for
+    example, still serves workers and the API without passkeys.
+    """
+    host = urlsplit(origin).hostname or ""
+    if host == rp_id or host.endswith("." + rp_id):
+        return None
+    return (
+        f"WEBAUTHN_RP_ID={rp_id!r} is neither the host of WEBAUTHN_ORIGIN={origin!r} "
+        f"nor a parent domain of it (host {host!r}): browsers will refuse passkey "
+        "registration and login"
+    )
+
+
 def canonical_origin(value: str, *, env_name: str) -> str:
     """Canonical form of an origin, or `ValueError` with the reason.
 
@@ -73,11 +134,10 @@ def canonical_origin(value: str, *, env_name: str) -> str:
     if port == _ORIGIN_DEFAULT_PORTS[parts.scheme]:
         # A browser omits the default port, so writing it would not match.
         port = None
-    if not host.isascii():
-        try:
-            host = idna.encode(host, uts46=True, transitional=False).decode("ascii")
-        except (idna.IDNAError, UnicodeError) as exc:
-            raise _bad_origin(env_name, raw, f"host cannot be converted to ASCII: {exc}") from exc
+    try:
+        host = _ascii_host(host)
+    except (idna.IDNAError, UnicodeError) as exc:
+        raise _bad_origin(env_name, raw, f"host cannot be converted to ASCII: {exc}") from exc
     # `hostname` returns an IPv6 address without brackets; in an origin they are required.
     netloc = f"[{host}]" if ":" in host else host
     if port is not None:
@@ -108,7 +168,10 @@ class Settings(BaseSettings):
     # name that is not installed stops startup.
     plugins: str = Field(default="", alias="ORCASTER_PLUGINS")
 
-    # WebAuthn (auth module). rp_id = domain without scheme or port.
+    # WebAuthn (auth module). rp_id = domain without scheme or port; validated and
+    # converted to its ASCII (punycode) form when Settings is built: see
+    # `canonical_rp_id`. It should be the WEBAUTHN_ORIGIN host or a parent domain of
+    # it; otherwise startup logs a WARNING (see `webauthn_rp_id_mismatch`).
     webauthn_rp_id: str = Field(default="localhost", alias="WEBAUTHN_RP_ID")
     webauthn_rp_name: str = Field(default="Orcaster", alias="WEBAUTHN_RP_NAME")
     # Validated and normalized when Settings is built: see `canonical_origin`. A
@@ -280,6 +343,12 @@ class Settings(BaseSettings):
     def _canonical_webauthn_origin(cls, value: str) -> str:
         """Fail startup if `WEBAUTHN_ORIGIN` is not a usable origin."""
         return canonical_origin(value, env_name="WEBAUTHN_ORIGIN")
+
+    @field_validator("webauthn_rp_id", mode="after")
+    @classmethod
+    def _canonical_webauthn_rp_id(cls, value: str) -> str:
+        """Fail startup if `WEBAUTHN_RP_ID` is not a usable domain."""
+        return canonical_rp_id(value)
 
     @model_validator(mode="after")
     def _artifact_upload_body_limit_is_positive(self) -> "Settings":
