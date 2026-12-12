@@ -1,6 +1,7 @@
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import idna
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -35,6 +36,13 @@ def canonical_origin(value: str, *, env_name: str) -> str:
     without guessing the operator's intent: path, query, fragment, userinfo or
     another scheme. Such a value never worked; the failure becomes loud and happens
     at startup, instead of a per-request 403 that does not name the cause.
+
+    A non-ASCII host is converted to the ASCII (punycode) form a browser sends in
+    `Origin`, with UTS 46 non-transitional processing like browsers
+    (`https://Bücher.Example` -> `https://xn--bcher-kva.example`); a host that cannot
+    be converted is refused. ASCII hosts and IP literals are left as they are. An
+    empty query or fragment (`https://host?`, `https://host#`) is accepted and
+    dropped, like the trailing slash.
     """
     raw = value.strip()
     # The trailing slash is the only part of the path that can be removed without
@@ -65,6 +73,11 @@ def canonical_origin(value: str, *, env_name: str) -> str:
     if port == _ORIGIN_DEFAULT_PORTS[parts.scheme]:
         # A browser omits the default port, so writing it would not match.
         port = None
+    if not host.isascii():
+        try:
+            host = idna.encode(host, uts46=True, transitional=False).decode("ascii")
+        except (idna.IDNAError, UnicodeError) as exc:
+            raise _bad_origin(env_name, raw, f"host cannot be converted to ASCII: {exc}") from exc
     # `hostname` returns an IPv6 address without brackets; in an origin they are required.
     netloc = f"[{host}]" if ":" in host else host
     if port is not None:

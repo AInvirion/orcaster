@@ -46,6 +46,12 @@ This project versions the system as a whole (server + client + CLI) under a sing
   stored only for other workers. Reloading the keys file clears remembered
   decryption refusals for every worker on its next poll. (#78, #40)
 
+- `WEBAUTHN_ORIGIN` with an internationalized domain (e.g. `https://bücher.example`)
+  is now converted to the punycode form browsers send in `Origin`
+  (`https://xn--bcher-kva.example`), so passkey login and cookie-authenticated
+  writes no longer fail with 403. A Unicode host that cannot be converted fails
+  startup naming `WEBAUTHN_ORIGIN`; ASCII values are unchanged. (#86)
+
 - The worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
   forms into every strict `task_env` task environment (task commands and venv
   setup) when it runs with egress isolation, so a task that forgets to declare

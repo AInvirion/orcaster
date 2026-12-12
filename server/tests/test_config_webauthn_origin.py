@@ -145,3 +145,47 @@ def test_canonical_origin_is_idempotent() -> None:
     """Normalizing an already canonical value does not change it."""
     for _, expected in NORMALIZED:
         assert canonical_origin(expected, env_name="WEBAUTHN_ORIGIN") == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://Bücher.Example",
+        "https://bücher.example",
+        "https://xn--bcher-kva.example",
+        "https://XN--BCHER-KVA.example:443/",
+    ],
+)
+def test_internationalized_host_becomes_punycode(value: str) -> None:
+    """Unicode and punycode spellings give the origin a browser sends."""
+    assert canonical_origin(value, env_name="WEBAUTHN_ORIGIN") == "https://xn--bcher-kva.example"
+
+
+def test_internationalized_host_keeps_port_and_non_transitional_sharp_s() -> None:
+    """UTS 46 non-transitional: `ß` is kept (punycode), not mapped to `ss`."""
+    assert (
+        canonical_origin("http://Faß.de:8080", env_name="WEBAUTHN_ORIGIN")
+        == "http://xn--fa-hia.de:8080"
+    )
+
+
+def test_internationalized_host_matches_browser_origin(monkeypatch) -> None:
+    monkeypatch.setenv("WEBAUTHN_ORIGIN", "https://bücher.example")
+    settings = Settings()
+    assert same_origin(_post_from("https://xn--bcher-kva.example"), settings.webauthn_origin)
+
+
+@pytest.mark.parametrize("value", ["https://ü..example", "https://-ü.example"])
+def test_unconvertible_unicode_host_is_refused(monkeypatch, value: str) -> None:
+    with pytest.raises(ValueError, match="WEBAUTHN_ORIGIN"):
+        canonical_origin(value, env_name="WEBAUTHN_ORIGIN")
+    monkeypatch.setenv("WEBAUTHN_ORIGIN", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()
+    assert "WEBAUTHN_ORIGIN" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("value", ["https://host?", "https://host#"])
+def test_empty_query_or_fragment_is_dropped(value: str) -> None:
+    """An empty `?` or `#` is accepted and dropped (`urlsplit` reports it absent)."""
+    assert canonical_origin(value, env_name="WEBAUTHN_ORIGIN") == "https://host"
