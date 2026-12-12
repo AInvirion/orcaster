@@ -65,6 +65,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   neither the `WEBAUTHN_ORIGIN` host nor a parent domain of it. `idna` is now a
   direct server dependency. (#86)
 
+- `orcaster task output <id>` now defaults to the most recently assigned
+  execution across workers. `orcaster task get` shows execution UUIDs for use
+  with `task output --execution`. (#64)
+
 - The worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
   forms into every strict `task_env` task environment (task commands and venv
   setup) when it runs with egress isolation, so a task that forgets to declare

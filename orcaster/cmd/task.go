@@ -137,11 +137,10 @@ var taskForkCmd = &cobra.Command{
 var taskOutputCmd = &cobra.Command{
 	Use:   "output [<id>]",
 	Short: "Fetch the stdout/stderr log of a task's execution",
-	Long: "Fetches a log. By default it targets a task by id and serves its latest\n" +
-		"execution (use --attempt to pick another). Alternatively, pass\n" +
-		"--execution <uuid> to fetch one specific execution directly by its UUID\n" +
-		"(handy for drilling down into a signature from `orcaster insights failures`).\n" +
-		"The two modes are mutually exclusive: pass a task id OR --execution, not both.",
+	Long: "Fetches the log of the most recently assigned execution for a task ID.\n" +
+		"Use --attempt to select by per-worker index.\n\n" +
+		"For a specific execution, use --execution <uuid> without a task ID or --attempt.\n" +
+		"Find execution UUIDs in `orcaster task get` or `orcaster insights failures`.",
 	Args: cobra.MaximumNArgs(1),
 	RunE: runTaskOutput,
 }
@@ -211,7 +210,8 @@ func init() {
 	rf.BoolVar(&retryJSON, "json", false, "output raw JSON instead of a table")
 
 	of := taskOutputCmd.Flags()
-	of.IntVar(&outputAttempt, "attempt", 0, "execution attempt to fetch (default: latest); not valid with --execution")
+	of.IntVar(&outputAttempt, "attempt", 0,
+		"1-based attempt index on a worker (default: latest assignment across workers). Use --execution to select by UUID.")
 	of.StringVar(&outputFormat, "format", "text", "output format: text|jsonl")
 	of.StringVarP(&outputFile, "output", "o", "", "write to file instead of stdout")
 	of.StringVar(&outputExecution, "execution", "", "fetch one execution by its UUID instead of a task id")
@@ -980,7 +980,7 @@ func printTaskDetail(out io.Writer, d *api.TaskDetail) {
 	}
 	fmt.Fprintln(out, "\nExecutions:")
 	w := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(w, "ATTEMPT\tWORKER\tSTATUS\tEXIT\tFINISHED")
+	fmt.Fprintln(w, "ATTEMPT\tWORKER\tSTATUS\tEXIT\tFINISHED\tEXECUTION ID")
 	for _, e := range d.Executions {
 		exit := "-"
 		if e.ExitCode != nil {
@@ -990,7 +990,7 @@ func printTaskDetail(out io.Writer, d *api.TaskDetail) {
 		if e.FinishedAt != nil && !e.FinishedAt.IsZero() {
 			finished = e.FinishedAt.Format("2006-01-02 15:04:05")
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\n", e.AttemptIndex, e.WorkerID, e.Status, exit, finished)
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\n", e.AttemptIndex, e.WorkerID, e.Status, exit, finished, e.ID)
 	}
 	_ = w.Flush()
 }

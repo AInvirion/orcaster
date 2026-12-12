@@ -207,7 +207,7 @@ _LIST_CHILDREN_FIELDS: tuple[str, ...] = tuple(TaskChildRow.model_fields)
 
 _SQL_TASK_EXECUTIONS = text(
     """
-    SELECT worker_id::text AS worker_id, status::text AS status, attempt_index,
+    SELECT id::text AS id, worker_id::text AS worker_id, status::text AS status, attempt_index,
            assigned_at, started_at, finished_at, exit_code, outcome
       FROM task_executions
      WHERE task_id = :id
@@ -220,7 +220,7 @@ _SQL_TASK_BELONGS = text("SELECT id FROM tasks WHERE id = :id AND workspace_id =
 
 _SQL_LATEST_EXECUTION = text(
     "SELECT id::text AS id FROM task_executions "
-    "WHERE task_id = :id ORDER BY attempt_index DESC, id DESC LIMIT 1"
+    "WHERE task_id = :id ORDER BY assigned_at DESC NULLS LAST, id DESC LIMIT 1"
 )
 
 _SQL_EXECUTION_BY_ATTEMPT = text(
@@ -583,9 +583,12 @@ async def get_task_output(
 ) -> StreamingResponse:
     """Output (stdout/stderr log) of an execution of the task.
 
-    Without `attempt` it serves the one with the highest `attempt_index`;
-    `attempt` (1-based) picks another. `format=text` (default) = raw log;
-    `jsonl` = one event per line. Missing or cross-tenant task → 404. Task with
+    Without `attempt` it serves the latest assignment (missing timestamps sort
+    last and the largest execution UUID breaks ties). `attempt` is the 1-based
+    index on a worker. If several workers match, the largest UUID wins. Use
+    `GET /api/v1/executions/{execution_id}/output` to select a specific execution.
+    Use `format=text` (default) for the raw log or `jsonl` for one event per line.
+    Missing or cross-tenant task → 404. Task with
     no executions or execution with no events → 200 with an empty body. PAT
     auth, like the rest of `/api/v1`. gzip in transit (`Content-Encoding:
     gzip`).

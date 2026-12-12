@@ -151,6 +151,7 @@ type TaskListResponse struct {
 // produced a result. It has no omitempty, like TaskSummary's: the detail route has
 // no opt-in fields.
 type TaskExecutionSummary struct {
+	ID           string  `json:"id"`
 	WorkerID     string  `json:"worker_id"`
 	Status       string  `json:"status"`
 	AttemptIndex int     `json:"attempt_index"`

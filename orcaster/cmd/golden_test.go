@@ -400,6 +400,7 @@ func TestTaskGetJSONCarriesOutcome(t *testing.T) {
 }
 
 func TestGoldenTaskGet(t *testing.T) {
+	const executionID = "07c04892-0052-49fe-ac33-f3cf8232063d"
 	const body = `{
 		"id": 195, "status": "cancelled", "target_mode": "count", "target_count": 2,
 		"done": 0, "total": 1, "priority": 0, "retry_count": 1, "child_count": 2,
@@ -409,7 +410,7 @@ func TestGoldenTaskGet(t *testing.T) {
 		"run_at": null, "auto_retry_policy": null,
 		"last_error": null, "cancelled_reason": "superseded by fork",
 		"executions": [
-			{"worker_id": "w-abc", "status": "failed", "attempt_index": 0,
+			{"id": "` + executionID + `", "worker_id": "w-abc", "status": "failed", "attempt_index": 0,
 			 "assigned_at": "2026-06-02T16:25:10Z", "started_at": "2026-06-02T16:25:11Z",
 			 "finished_at": "2026-06-02T16:25:40Z", "exit_code": 1}
 		]
@@ -422,6 +423,13 @@ func TestGoldenTaskGet(t *testing.T) {
 	var buf bytes.Buffer
 	printTaskDetail(&buf, detail)
 	assertGolden(t, "task_get", buf.Bytes())
+	buf.Reset()
+	if err := printJSON(&buf, detail); err != nil {
+		t.Fatalf("printJSON: %v", err)
+	}
+	if !bytes.Contains(buf.Bytes(), []byte(`"id": "`+executionID+`"`)) {
+		t.Errorf("task get --json omitted execution ID:\n%s", buf.String())
+	}
 }
 
 func TestGoldenTaskGetForkedChild(t *testing.T) {

@@ -3,13 +3,14 @@
 `GET /api/v1/tasks/{id}/output` serves the stdout/stderr of an execution via PAT,
 reusing the on-demand gzip builder of the dashboard download. Inherits the
 multi-tenant isolation of PatContext: cross-tenant -> 404. Attempt selection:
-latest by default, `--attempt N` (1-based) to choose another.
+latest assignment by default, `--attempt N` for a per-worker attempt index.
 """
 
 from __future__ import annotations
 
 import json
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from httpx import AsyncClient
@@ -72,21 +73,35 @@ async def _seed_worker_default() -> str:
     return await _seed_worker(DEFAULT_WORKSPACE_ID)
 
 
-async def _seed_execution(task_id: int, worker_id: str, attempt: int) -> str:
+async def _seed_execution(
+    task_id: int,
+    worker_id: str,
+    attempt: int,
+    *,
+    execution_id: str | None = None,
+    assigned_at: datetime | None = None,
+) -> str:
     """Insert an execution and return its UUID (to seed output_events)."""
     engine = create_async_engine(_db_url())
     try:
         async with engine.begin() as conn:
-            exec_id = (
-                await conn.execute(
-                    text(
-                        "INSERT INTO task_executions (task_id, worker_id, status, attempt_index) "
-                        "VALUES (:t, :w, 'completed', :a) RETURNING id::text"
-                    ),
-                    {"t": task_id, "w": worker_id, "a": attempt},
-                )
-            ).scalar_one()
-            return str(exec_id)
+            execution_id = execution_id or str(uuid.uuid4())
+            await conn.execute(
+                text(
+                    "INSERT INTO task_executions "
+                    "(id, task_id, worker_id, status, attempt_index, assigned_at) "
+                    "VALUES (:id, :t, :w, 'completed', :a, "
+                    "COALESCE(CAST(:assigned_at AS timestamptz), now()))"
+                ),
+                {
+                    "id": execution_id,
+                    "t": task_id,
+                    "w": worker_id,
+                    "a": attempt,
+                    "assigned_at": assigned_at,
+                },
+            )
+            return execution_id
     finally:
         await engine.dispose()
 
@@ -109,7 +124,7 @@ async def _insert_output_events(execution_id: str, events: list[tuple[int, str, 
 
 @pytest.mark.asyncio
 async def test_output_text_latest_attempt(app_client: AsyncClient) -> None:
-    """Without --attempt it serves the one with the highest attempt_index, as raw text."""
+    """Without --attempt it serves the latest assignment as raw text."""
     token, _ = await mint_pat_via_app()
     task_id = await _create_task(app_client, token)
     w = await _seed_worker_default()
@@ -123,6 +138,38 @@ async def test_output_text_latest_attempt(app_client: AsyncClient) -> None:
     assert resp.headers["content-encoding"] == "gzip"
     assert resp.headers["content-type"].startswith("text/plain")
     assert resp.text == "one\ntwo\n"  # httpx decompresses via Content-Encoding
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_worker_attempts", [1, 2])
+async def test_output_latest_assignment_across_workers(
+    app_client: AsyncClient, first_worker_attempts: int
+) -> None:
+    token, _ = await mint_pat_via_app()
+    task_id = await _create_task(app_client, token)
+    first_worker = await _seed_worker_default()
+    retry_worker = await _seed_worker_default()
+    for attempt in range(1, first_worker_attempts + 1):
+        older = await _seed_execution(
+            task_id,
+            first_worker,
+            attempt,
+            execution_id=f"ffffffff-ffff-4fff-bfff-fffffffffff{attempt}",
+            assigned_at=datetime(2026, 6, 1, 0, attempt, tzinfo=UTC),
+        )
+        await _insert_output_events(older, [(1, "stdout", f"older attempt {attempt}\n")])
+    newer = await _seed_execution(
+        task_id,
+        retry_worker,
+        1,
+        execution_id="11111111-1111-4111-8111-111111111111",
+        assigned_at=datetime(2026, 6, 1, 0, 3, tzinfo=UTC),
+    )
+    await _insert_output_events(newer, [(1, "stdout", "newer retry\n")])
+
+    resp = await app_client.get(f"/api/v1/tasks/{task_id}/output", headers=_bearer(token))
+    assert resp.status_code == 200, resp.text
+    assert resp.text == "newer retry\n"
 
 
 @pytest.mark.asyncio
@@ -144,17 +191,25 @@ async def test_output_explicit_attempt(app_client: AsyncClient) -> None:
 
 @pytest.mark.asyncio
 async def test_output_attempt_with_multiple_workers_same_index(app_client: AsyncClient) -> None:
-    """Fan-out: several workers share attempt_index=1. `?attempt=1` must not
-    give a 500 (MultipleResultsFound); it serves one execution, deterministic per DB
-    state (ORDER BY id DESC LIMIT 1). Since `task_executions.id` is a random UUID
-    (gen_random_uuid), which worker wins cannot be assumed: it is enough that the
-    output is that of ONE execution (no crash and no concatenation)."""
+    """Explicit selection keeps the largest UUID when workers share an index."""
     token, _ = await mint_pat_via_app()
     task_id = await _create_task(app_client, token)
     w1 = await _seed_worker_default()
     w2 = await _seed_worker_default()
-    e1 = await _seed_execution(task_id, w1, attempt=1)
-    e2 = await _seed_execution(task_id, w2, attempt=1)
+    e1 = await _seed_execution(
+        task_id,
+        w1,
+        attempt=1,
+        execution_id="ffffffff-ffff-4fff-bfff-ffffffffffff",
+        assigned_at=datetime(2026, 6, 1, tzinfo=UTC),
+    )
+    e2 = await _seed_execution(
+        task_id,
+        w2,
+        attempt=1,
+        execution_id="11111111-1111-4111-8111-111111111111",
+        assigned_at=datetime(2026, 6, 2, tzinfo=UTC),
+    )
     await _insert_output_events(e1, [(1, "stdout", "worker-one\n")])
     await _insert_output_events(e2, [(1, "stdout", "worker-two\n")])
 
@@ -162,8 +217,7 @@ async def test_output_attempt_with_multiple_workers_same_index(app_client: Async
         f"/api/v1/tasks/{task_id}/output", headers=_bearer(token), params={"attempt": 1}
     )
     assert resp.status_code == 200, resp.text
-    # Random UUID -> we do not assume which wins; exactly one execution, no merge.
-    assert resp.text in ("worker-one\n", "worker-two\n"), resp.text
+    assert resp.text == "worker-one\n"
 
 
 @pytest.mark.asyncio
