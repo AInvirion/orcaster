@@ -2943,9 +2943,9 @@ free poll receives it, without **Retry**. There are limits:
   the open distribution: nothing is refused to it and its assignment is not
   protected. It expires after the task's `claim_timeout_seconds` (3600 s by
   default), like that of any busy worker.
-- An assignment that has already expired, or that expires through the
-  previous case, requires cancelling the
-  task with **Cancel task** and retrying it with **Retry**.
+- An expired assignment makes the task **failed** once the rest of the
+  snapshot is terminal. Use **Retry** once the task has failed, or use
+  **Cancel task** followed by **Retry** while the task is still dispatching.
 
 Because of the refusal the server sets no deadline on a queued task; a task
 that has its own expiry (`expires_at`) stops being picked after that instant,
@@ -2990,10 +2990,9 @@ as always.
   refusal ceases.
 - The same mark criterion (less than 120 s), together with the task declaring
   some name in `task_env`, makes housekeeping not expire the assignment of
-  that task to that worker through `claim_timeout_seconds`. If it expired, the
-  closing rule for `all-available` tasks counts the expired run as terminal
-  and another worker's `/complete` would close the task as **failed**, and
-  besides the worker would not receive it when the keys return. The condition
+  that task to that worker through `claim_timeout_seconds`. An expiry would
+  make the assignment terminal and cause the task to close as **failed** once
+  the rest of the snapshot is terminal. The condition
   does not check whether stored secrets remain: deleting the last one, which
   is the way to unblock the task, does not remove the protection while the
   mark is still current. When the worker stops polling or the refusal ceases,
@@ -4049,7 +4048,8 @@ secret delete` works as usual, because deleting does not need the keys.
   floor; if that leaves an `all:<ids>` with no workers, the task closes
   **failed** (`no_eligible_workers`). If the secret is stored after the task is
   created, the assignment of the older worker stays unclaimed until it expires
-  through `claim_timeout_seconds` (residual case).
+  through `claim_timeout_seconds`. The task closes **failed** once that
+  assignment expires and all other executions in the snapshot are terminal.
 - A task sent directly to a worker (`delivery_mode` `push`) that uses stored
   secrets is not delivered in a poll in which the worker reports being busy: it
   stays queued until a poll in which it is free. In a busy poll the server

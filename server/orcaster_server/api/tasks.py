@@ -44,12 +44,7 @@ from orcaster_server.artifacts_store import (
 from orcaster_server.audit import record_admin_action
 from orcaster_server.config import settings as app_settings
 from orcaster_server.db import get_session
-from orcaster_server.models import (
-    TERMINAL_EXECUTION_STATUSES,
-    TERMINAL_NON_EXPIRED_EXECUTION_STATUSES,
-    Worker,
-    sql_status_set,
-)
+from orcaster_server.models import Worker
 from orcaster_server.schemas.tasks import (
     AutoRetryPolicy,
     TaskArtifactOut,
@@ -59,6 +54,7 @@ from orcaster_server.schemas.tasks import (
     TaskOutputRequest,
 )
 from orcaster_server.sse_notify import dashboard_notifier
+from orcaster_server.task_close import _SQL_MAYBE_CLOSE_TASK
 from orcaster_server.task_outcomes import classify_terminal
 from orcaster_server.worker_auth import require_worker_by_key
 
@@ -213,32 +209,6 @@ _SQL_GET_TASK_PAYLOAD = text(
     "SELECT payload FROM tasks WHERE id = :task_id AND workspace_id = :workspace_id"
 )
 
-# Task close: for target_mode='count', success requires EXACTLY target_count
-# (nominal fan-out) 'completed' executions. Failure is decided against
-# `attempt_budget` (attempt budget; born = target_count and each retry bumps
-# it +1): if the budget is exhausted in real terminals (`completed`/`failed`/
-# `cancelled`, the SAME non-expired set as the claim predicate) without
-# reaching target_count successes -> 'failed'. A later retry reopens the task
-# (reset to queued + budget bump), so a successful retry-after-failure DOES
-# close 'completed' (completed reaches the nominal even with earlier failed
-# ones in the history).
-# `expired` does NOT count for the close (full claim/close symmetry): a crash
-# returns its slot and the task stays open for the recovery re-claim instead
-# of closing prematurely with N-1 successes.
-# If terminal_non_expired >= attempt_budget then active = 0 (because of the
-# claim cap: non_expired <= attempt_budget), so the close never leaves an
-# orphan in-flight execution. For 'all_available' the task closes when all the
-# executions of the CURRENT snapshot are terminal (including `expired`: the
-# snapshot is fixed and there is no re-claim to wait for); success only if the
-# WHOLE snapshot ended 'completed', analogous to the exact success of
-# count-mode and consistent with the sticky conversion, which already required
-# the complete snapshot. The current snapshot is the executions with
-# `snapshot_epoch = tasks.snapshot_epoch` (migration 0033): the admin retry
-# re-snapshots while keeping the terminal history (migration 0014), so without
-# the epoch scope `completed = total` would be unreachable after a retry. The
-# `total_epoch > 0` guard avoids a spurious 'completed' close if the close runs
-# with the current epoch still without executions (e.g. a late complete from an
-# old epoch after a retry whose re-snapshot came out empty).
 # When the worker reports status='cancelled' (outer timeout, cooperative
 # cancel, etc.) we propagate the close to `tasks` with `cancelled_reason`
 # persisted. Idempotent against the admin cancel: if the task is already
@@ -258,146 +228,6 @@ _SQL_CLOSE_TASK_CANCELLED = text(
     RETURNING 1
     """
 )
-
-# Task close. `completed` includes closes with an outcome
-# (closes_as='completed'): for count-mode and all_available a success with a
-# nuance IS a success. `tasks.outcome` on close:
-#   - completed: NULL if at least one completed execution has NO outcome
-#     (a plain success wins); if every successful execution has an outcome,
-#     the most recent one (current epoch in all_available).
-#   - failed: the outcome of the last failed attempt (NULL if it declared none).
-# The rest of the semantics (budget, epoch, expired) is unchanged.
-#
-# Counting window of the count-mode close: the NATIVE count is cumulative over
-# the whole history, but a task CONVERTED by the sticky auto-retry
-# (`converted_from='all_available'`) keeps the epoch scope of its origin mode.
-# Without that, the `completed` of already closed epochs would reach
-# `target_count` and close `completed` a task whose worker kept failing in the
-# current epoch. The window choice lives in the `scoped` CTE (`*_scoped`
-# columns), which is the ONLY source of that decision for the three count
-# branches (status, outcome, completed_at); misaligning them would leave, e.g.,
-# a `completed_at` set on a task that is not closed.
-_SQL_MAYBE_CLOSE_TASK = text(
-    f"""
-    WITH agg AS (
-        SELECT t.id, t.target_mode, t.target_count, t.attempt_budget,
-               t.converted_from,
-               count(*) FILTER (WHERE e.status IN
-                   {sql_status_set(TERMINAL_NON_EXPIRED_EXECUTION_STATUSES)})
-                   AS terminal_non_expired,
-               count(*) FILTER (WHERE e.status = 'completed') AS completed,
-               count(*) FILTER (WHERE e.status = 'completed' AND e.outcome IS NULL)
-                   AS completed_plain,
-               count(*) FILTER (WHERE e.snapshot_epoch = t.snapshot_epoch
-                                  AND e.status IN
-                   {sql_status_set(TERMINAL_EXECUTION_STATUSES)})
-                   AS terminal_epoch,
-               count(*) FILTER (WHERE e.snapshot_epoch = t.snapshot_epoch
-                                  AND e.status = 'completed')
-                   AS completed_epoch,
-               count(*) FILTER (WHERE e.snapshot_epoch = t.snapshot_epoch
-                                  AND e.status = 'completed' AND e.outcome IS NULL)
-                   AS completed_plain_epoch,
-               count(*) FILTER (WHERE e.snapshot_epoch = t.snapshot_epoch)
-                   AS total_epoch
-          FROM tasks t
-          LEFT JOIN task_executions e ON e.task_id = t.id
-         WHERE t.id = :task_id
-         GROUP BY t.id
-    ),
-    scoped AS (
-        -- Counting window of the count-mode close. With a provenance mark
-        -- (`all_available`) it counts the current epoch; without a mark
-        -- (native count, including everything created before migration 0050)
-        -- it accumulates the whole history.
-        SELECT a.*,
-               CASE WHEN a.converted_from = 'all_available'
-                    THEN a.completed_epoch ELSE a.completed END AS completed_scoped,
-               CASE WHEN a.converted_from = 'all_available'
-                    THEN a.completed_plain_epoch
-                    ELSE a.completed_plain END AS completed_plain_scoped
-          FROM agg a
-    )
-    UPDATE tasks t
-       SET status = CASE
-              WHEN a.target_mode = 'count' AND a.completed_scoped >= a.target_count
-                   THEN 'completed'::task_status
-              WHEN a.target_mode = 'count'
-                   AND a.terminal_non_expired >= a.attempt_budget
-                   THEN 'failed'::task_status
-              WHEN a.target_mode = 'all_available' AND a.total_epoch > 0
-                   AND a.terminal_epoch = a.total_epoch
-                   AND a.completed_epoch = a.total_epoch
-                   THEN 'completed'::task_status
-              WHEN a.target_mode = 'all_available' AND a.total_epoch > 0
-                   AND a.terminal_epoch = a.total_epoch
-                   AND a.completed_epoch < a.total_epoch
-                   THEN 'failed'::task_status
-              ELSE t.status
-           END,
-           outcome = CASE
-              -- plain success present: outcome NULL (preferred)
-              WHEN (a.target_mode = 'count' AND a.completed_scoped >= a.target_count
-                    AND a.completed_plain_scoped > 0)
-                OR (a.target_mode = 'all_available' AND a.total_epoch > 0
-                    AND a.terminal_epoch = a.total_epoch
-                    AND a.completed_epoch = a.total_epoch
-                    AND a.completed_plain_epoch > 0)
-                   THEN NULL
-              -- completed close with outcomes only: the most recent
-              -- execution's. Same window as the count: in a converted task
-              -- the outcome comes from the current epoch, like the
-              -- all_available branch below; without a mark, full history.
-              WHEN a.target_mode = 'count' AND a.completed_scoped >= a.target_count
-                   THEN (SELECT e2.outcome FROM task_executions e2
-                          WHERE e2.task_id = t.id AND e2.status = 'completed'
-                            AND e2.outcome IS NOT NULL
-                            AND (a.converted_from IS DISTINCT FROM 'all_available'
-                                 OR e2.snapshot_epoch = t.snapshot_epoch)
-                          ORDER BY e2.finished_at DESC NULLS LAST LIMIT 1)
-              WHEN a.target_mode = 'all_available' AND a.total_epoch > 0
-                   AND a.terminal_epoch = a.total_epoch
-                   AND a.completed_epoch = a.total_epoch
-                   THEN (SELECT e2.outcome FROM task_executions e2
-                          WHERE e2.task_id = t.id
-                            AND e2.snapshot_epoch = t.snapshot_epoch
-                            AND e2.status = 'completed' AND e2.outcome IS NOT NULL
-                          ORDER BY e2.finished_at DESC NULLS LAST LIMIT 1)
-              -- failed close: the outcome of the last failed attempt. Scoped
-              -- to the current epoch (t.snapshot_epoch) like the successful
-              -- close above: for count-mode the epoch never bumps (always 0),
-              -- so the scope changes nothing; for all_available it keeps a
-              -- failed execution of an ALREADY CLOSED/re-snapshotted epoch
-              -- from overwriting the outcome of the current epoch.
-              WHEN (a.target_mode = 'count'
-                    AND a.terminal_non_expired >= a.attempt_budget)
-                OR (a.target_mode = 'all_available' AND a.total_epoch > 0
-                    AND a.terminal_epoch = a.total_epoch
-                    AND a.completed_epoch < a.total_epoch)
-                   THEN (SELECT e3.outcome FROM task_executions e3
-                          WHERE e3.task_id = t.id
-                            AND e3.snapshot_epoch = t.snapshot_epoch
-                            AND e3.status = 'failed'
-                          ORDER BY e3.finished_at DESC NULLS LAST LIMIT 1)
-              ELSE t.outcome
-           END,
-           completed_at = CASE
-              WHEN t.status NOT IN ('completed','failed','cancelled')
-               AND ((a.target_mode = 'count'
-                     AND (a.completed_scoped >= a.target_count
-                          OR a.terminal_non_expired >= a.attempt_budget))
-                 OR (a.target_mode = 'all_available' AND a.total_epoch > 0
-                     AND a.terminal_epoch = a.total_epoch))
-              THEN now()
-              ELSE t.completed_at
-           END
-      FROM scoped a
-     WHERE t.id = a.id
-       AND t.workspace_id = :workspace_id
-       AND t.status NOT IN ('completed','failed','cancelled')
-    """
-)
-
 
 # --- Sticky auto-retry ---------------------------------------------------
 
@@ -447,8 +277,9 @@ async def _maybe_auto_retry(
     workspace_id: str,
     body: TaskCompleteRequest,
     classified_status: str,
+    outcome: str | None,
 ) -> bool:
-    """Try to apply the sticky auto-retry policy.
+    """Lock the task for rollup and try to apply the sticky auto-retry policy.
 
     Returns True if the task was re-queued (the terminal paths
     `_SQL_CLOSE_TASK_CANCELLED` / `_SQL_MAYBE_CLOSE_TASK` must not run in this
@@ -469,6 +300,11 @@ async def _maybe_auto_retry(
         .mappings()
         .first()
     )
+    # A successful outcome still needs the task lock so the rollup reads a
+    # fresh execution snapshot after any concurrent housekeeping expiry.
+    # It is exempt from auto-retry even if its exit code is retryable.
+    if outcome is not None and classified_status == "completed":
+        return False
     if row is None or row["auto_retry_policy"] is None:
         return False
 
@@ -673,28 +509,14 @@ async def close_execution_core(
     # terminal close. The current execution is already terminal through
     # `_SQL_COMPLETE`; the next `/poll` will insert a new execution with an
     # incremented attempt_index.
-    #
-    # Guard: an outcome with closes_as='completed' NEVER enters the retry
-    # matrix, even if `retryable_exit_codes` lists its exit_code.
-    # `classified_status` is literally 'completed' (the nuance lives in
-    # `outcome`), and `applies_to` WOULD match it if the operator configured
-    # that exit_code as retryable, reopening a task that already succeeded.
-    # This guard keeps the invariant: the retry matrix is only evaluated when
-    # the close is NOT a success with a nuance. An outcome with
-    # closes_as='failed' (custom, via payload.outcomes) DOES enter the matrix,
-    # since it behaves as a real failure, so the guard only excludes the
-    # completed+outcome combination.
-    retried = (
-        await _maybe_auto_retry(
-            session=session,
-            task_id=task_id,
-            worker_id=str(worker.id),
-            workspace_id=str(worker.workspace_id),
-            body=body,
-            classified_status=classified_status,
-        )
-        if not (outcome is not None and classified_status == "completed")
-        else False
+    retried = await _maybe_auto_retry(
+        session=session,
+        task_id=task_id,
+        worker_id=str(worker.id),
+        workspace_id=str(worker.workspace_id),
+        body=body,
+        classified_status=classified_status,
+        outcome=outcome,
     )
     if retried:
         return str(row.id)

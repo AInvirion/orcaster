@@ -10,7 +10,7 @@ Periodic `asyncio` task that the FastAPI lifespan launches at startup:
   active claims.
 - Timeout of pre-assignments (`assigned` whose
   `assigned_at + tasks.claim_timeout_seconds < now()`) -> `status='expired'`.
-  Identical to step 2 of the canonical claim SQL.
+  Closes affected `all_available` tasks when their current snapshot is terminal.
 - Reconcile of the `workspace_artifact_usage` counter every
   `ARTIFACT_USAGE_RECONCILE_PASSES` passes: full the first time in each
   process, and bounded to the workspaces with recent activity afterwards
@@ -56,6 +56,8 @@ from orcaster_server.dispatch_eligibility import (
     task_ref_for_alias,
     worker_is_eligible_sql,
 )
+from orcaster_server.models import ACTIVE_EXECUTION_STATUSES, sql_status_set
+from orcaster_server.task_close import _SQL_MAYBE_CLOSE_TASK
 from orcaster_server.task_secrets.gate import (
     payload_declares_task_env_sql,
     worker_recently_refused_sql,
@@ -229,10 +231,9 @@ _RELAX_STICKY_POOL_SQL = text(
 # its worker keeps being refused secret delivery (a recent
 # `workers.task_secrets_refused_at` mark, which its own poll renews). That worker
 # is indeed asking for the task: it is the server that cannot hand it over. If it
-# expired, `_SQL_MAYBE_CLOSE_TASK` would count it as terminal and another
-# worker's `/complete` would close the task as `failed` for lack of the keys,
-# which is what this exemption avoids; and even without that, the worker would
-# not receive it once the keys return. When the worker stops polling, or the
+# expired, the task close check would count it as terminal and could close the
+# task as `failed` for lack of the keys. The exemption keeps the assignment
+# available when the keys return. When the worker stops polling, or the
 # refusal ceases, the mark ages and the expiry runs as usual.
 #
 # The condition on the task is the `task_env` declaration and not the existence
@@ -273,6 +274,33 @@ _EXPIRE_ASSIGNED_SQL = text(
             )
             AND {payload_declares_task_env_sql("t.payload")}
        )
+    RETURNING t.id AS task_id
+    """
+)
+
+# Include snapshots with older expired executions to recover tasks left open by
+# previous versions. Newly affected tasks also need the close check if a worker
+# is completing concurrently. Lock before aggregating in a separate statement.
+# Skip locks held by other operations (such as cancel, which locks the task
+# before its executions). A later pass can still pick up the committed expiry.
+_LOCK_TASKS_AFTER_EXPIRY_SQL = text(
+    f"""
+    SELECT t.id, t.workspace_id
+      FROM tasks t
+     WHERE t.target_mode = 'all_available'
+       AND t.status = 'dispatching'
+       AND EXISTS (
+            SELECT 1 FROM task_executions e
+             WHERE e.task_id = t.id AND e.snapshot_epoch = t.snapshot_epoch
+               AND e.status = 'expired'
+       )
+       AND (t.id = ANY(CAST(:expired_task_ids AS bigint[])) OR NOT EXISTS (
+            SELECT 1 FROM task_executions e
+             WHERE e.task_id = t.id AND e.snapshot_epoch = t.snapshot_epoch
+               AND e.status IN {sql_status_set(ACTIVE_EXECUTION_STATUSES)}
+       ))
+     ORDER BY t.id
+     FOR NO KEY UPDATE OF t SKIP LOCKED
     """
 )
 
@@ -443,9 +471,22 @@ async def _count_expired_leases(engine: AsyncEngine) -> int:
 
 
 async def _expire_assigned(engine: AsyncEngine, in_grace: bool = False) -> int:
+    closed = 0
     async with engine.begin() as conn:
         result = await conn.execute(_EXPIRE_ASSIGNED_SQL, {"in_grace": in_grace})
-        return result.rowcount or 0
+        expired_task_ids = result.scalars().all()
+        candidates = await conn.execute(
+            _LOCK_TASKS_AFTER_EXPIRY_SQL, {"expired_task_ids": sorted(set(expired_task_ids))}
+        )
+        for task_id, workspace_id in candidates:
+            result = await conn.execute(
+                _SQL_MAYBE_CLOSE_TASK, {"task_id": task_id, "workspace_id": workspace_id}
+            )
+            if result.scalar_one_or_none() in ("completed", "failed"):
+                closed += 1
+    if closed:
+        logger.info("housekeeping: closed %d all-available tasks after execution expiry", closed)
+    return len(expired_task_ids)
 
 
 async def _relax_sticky_pool(engine: AsyncEngine) -> int:

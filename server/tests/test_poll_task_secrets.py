@@ -1495,8 +1495,7 @@ async def test_refusal_mark_throttle_is_stamped_only_when_the_update_wrote(
 
 # ---------------------------------------------------------------------------
 # A refused pre-assignment does not expire while the refusal lasts. Once
-# expired, `_SQL_MAYBE_CLOSE_TASK` counts it as terminal and another worker's
-# `/complete` would close the task as `failed`: the same defect as the refusal, by another route.
+# expired, the task closes as `failed` once its snapshot is terminal.
 # ---------------------------------------------------------------------------
 
 
@@ -1533,6 +1532,11 @@ async def test_refused_preassigned_execution_is_not_expired_while_the_refusal_la
     try:
         assert await _expire_assigned(engine) == 0
         assert await _exec_statuses(migrated_db_url, task_id) == ["assigned"]
+        assert await _rows(
+            migrated_db_url,
+            "SELECT status, completed_at FROM tasks WHERE id = :task_id",
+            {"task_id": task_id},
+        ) == [{"status": "dispatching", "completed_at": None}]
 
         # Without a recent refusal (the worker stopped polling), it expires as usual.
         await _exec(
@@ -1543,6 +1547,11 @@ async def test_refused_preassigned_execution_is_not_expired_while_the_refusal_la
         )
         assert await _expire_assigned(engine) == 1
         assert await _exec_statuses(migrated_db_url, task_id) == ["expired"]
+        assert await _rows(
+            migrated_db_url,
+            "SELECT status FROM tasks WHERE id = :task_id",
+            {"task_id": task_id},
+        ) == [{"status": "failed"}]
     finally:
         await engine.dispose()
 
