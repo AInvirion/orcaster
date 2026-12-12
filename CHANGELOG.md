@@ -7,6 +7,12 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Fixed
+
+- Worker output batches now account for JSON event overhead. When the server
+  returns `413`, the worker splits the batch in order and logs any event that
+  is still rejected on its own before continuing the drain (#43).
+
 ## [2.0.3] - 2026-12-12
 
 ### Fixed

@@ -9,6 +9,7 @@ Auth: `X-API-Key` header on every authenticated call. The key is obtained in
 
 Errors: raises `httpx.HTTPStatusError` on unexpected 4xx/5xx responses; the
 409 semantics (lease lost in complete/output) are translated to `LeaseLostError`.
+The output and artifact endpoints translate 413 to endpoint-specific errors.
 """
 
 from __future__ import annotations
@@ -170,6 +171,10 @@ async def _with_retry[T](
 
 class LeaseLostError(RuntimeError):
     """`complete` returned 409: the lease was revoked/expired."""
+
+
+class OutputTooLargeError(RuntimeError):
+    """The output endpoint returned 413: the batch exceeds a limit."""
 
 
 class ArtifactsTooLargeError(RuntimeError):
@@ -353,7 +358,8 @@ class OrchestratorAPI:
         (``UNIQUE(execution_id, seq)``): resending the same batch after a
         network timeout does not duplicate rows. ``202`` guarantees the batch is
         persisted; ``409`` means the lease is no longer ours → ``LeaseLostError``
-        (the streamer's sender discards the backlog)."""
+        (the streamer's sender discards the backlog). ``413`` raises
+        ``OutputTooLargeError`` so the sender can split the batch."""
         body = {"lease_token": lease_token, "events": events}
         r = await self._post(
             f"/v1/tasks/{task_id}/output",
@@ -362,6 +368,8 @@ class OrchestratorAPI:
         )
         if r.status_code == 409:
             raise LeaseLostError(f"lease lost for task {task_id}")
+        if r.status_code == 413:
+            raise OutputTooLargeError(f"output batch too large for task {task_id}")
         r.raise_for_status()  # 202 Accepted
 
     async def upload_artifacts(

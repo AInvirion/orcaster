@@ -7,20 +7,22 @@ time of the read.
 Reliability:
 
 * ``feed()`` only ENQUEUES (producer). A single asyncio "sender" task
-  (consumer) drains the queue in FIFO order: it builds a batch and dequeues it
-  only after a server ``2xx`` (batch persisted).
+  (consumer) drains the queue in FIFO order and dequeues each batch after a
+  server ``2xx`` (batch persisted).
 * Transient error (network, 5xx/429 once the internal retries of ``api.output``
   are exhausted): own exponential backoff (1 s → 30 s, jitter) and retry of the
   SAME batch. Nothing is discarded.
+* ``OutputTooLargeError`` (413): the sender splits the batch and sends each
+  half in order. A rejected single event is logged and discarded.
 * ``LeaseLostError`` (409): the attempt is no longer ours → the backlog (RAM +
   spill) is discarded and the streamer is dead; a later ``feed()`` is a no-op.
 * Backlog: RAM queue bounded to ``buffer_max_bytes``; once exceeded, new events
   are appended to a ``.jsonl`` file (spill). With no spill available, a hard RAM
   cap of 2× applies and events are dropped with a logged error (degraded mode).
 * ``aclose()`` drains everything pending (re-invocable: a later ``feed`` is
-  drained by the next ``aclose``). Without a deadline, ``aclose()`` blocks until
-  the server answers (2xx or 409); if the server is down it retries
-  indefinitely — which is why ALL production paths pass ``drain_deadline``:
+  drained by the next ``aclose``). Without a deadline, ``aclose()`` waits for
+  the sender to finish and retries indefinitely during an outage. Production
+  paths pass ``drain_deadline``:
   short on shutdown/synthetic streams, derived from the lease timeout on the
   final drain of the happy path (the real reliability window). With
   ``drain_deadline`` it cuts off in time and loses the rest — the same policy
@@ -55,7 +57,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from orcaster_worker.api import LeaseLostError, OrchestratorAPI
+from orcaster_worker.api import LeaseLostError, OrchestratorAPI, OutputTooLargeError
 from orcaster_worker.secret_redaction import SecretRedactor
 
 log = logging.getLogger("orcaster.worker.output_streamer")
@@ -63,6 +65,9 @@ log = logging.getLogger("orcaster.worker.output_streamer")
 # Maximum batch when draining the backlog (internal constant, not config): keeps
 # requests bounded without slowing the drain below the healthy-case 8 KiB pace.
 _DRAIN_BATCH_MAX_BYTES = 256 * 1024
+# Allow for event metadata, JSON field names, and separators. Text escaping
+# can expand UTF-8 up to sixfold, bounding a batch to 1.5 MiB plus the wrapper.
+_EVENT_JSON_OVERHEAD_BYTES = 128
 # Sender backoff on a transient error.
 _BACKOFF_BASE_SECONDS = 1.0
 _BACKOFF_MAX_SECONDS = 30.0
@@ -358,38 +363,29 @@ class OutputStreamer:
                         await asyncio.wait_for(self._wakeup.wait(), timeout=remaining)
                 if self._dead:
                     return
-            batch, batch_bytes = self._peek_batch()
-            if not batch:
-                continue
-            await self._send_with_retry(batch)
-            if self._dead:
-                return
-            self._dequeue(len(batch), batch_bytes)
+            await self._send_with_retry(self._peek_batch())
 
-    def _peek_batch(self) -> tuple[list[dict[str, Any]], int]:
-        """First events of the queue up to _DRAIN_BATCH_MAX_BYTES, WITHOUT
-        dequeuing them (the pop happens only after the 2xx confirmation)."""
+    def _peek_batch(self) -> list[dict[str, Any]]:
+        """Collect a batch using text bytes plus a per-event JSON allowance."""
         batch: list[dict[str, Any]] = []
         total = 0
         for ev in self._queue:
-            size = _ev_size(ev)
+            size = _ev_size(ev) + _EVENT_JSON_OVERHEAD_BYTES
             if batch and total + size > _DRAIN_BATCH_MAX_BYTES:
                 break
             batch.append(ev)
             total += size
-        return batch, total
+        return batch
 
-    def _dequeue(self, n: int, nbytes: int) -> None:
+    def _dequeue(self, n: int) -> None:
         for _ in range(n):
-            self._queue.popleft()
-        self._queue_bytes -= nbytes
+            self._queue_bytes -= _ev_size(self._queue.popleft())
 
     async def _send_with_retry(self, batch: list[dict[str, Any]]) -> None:
         attempt = 0
         while not self._dead:
             try:
                 await self._api.output(self._task_id, lease_token=self._lease_token, events=batch)
-                return
             except LeaseLostError:
                 log.warning(
                     "lease lost for task_id=%s; discarding output backlog (%d events queued)",
@@ -397,6 +393,22 @@ class OutputStreamer:
                     len(self._queue),
                 )
                 self._abort()
+                return
+            except OutputTooLargeError:
+                if len(batch) > 1:
+                    mid = len(batch) // 2
+                    await self._send_with_retry(batch[:mid])
+                    await self._send_with_retry(batch[mid:])
+                else:
+                    event = batch[0]
+                    encoded = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+                    log.error(
+                        "output event rejected (413); dropping task_id=%s seq=%s encoded_bytes=%d",
+                        self._task_id,
+                        event["seq"],
+                        len(encoded.encode("utf-8")),
+                    )
+                    self._dequeue(1)
                 return
             except Exception as e:  # noqa: BLE001 — transitorio (red/5xx agotados)
                 attempt += 1
@@ -412,6 +424,9 @@ class OutputStreamer:
                     len(batch),
                 )
                 await asyncio.sleep(delay)
+            else:
+                self._dequeue(len(batch))
+                return
 
     def _abort(self) -> None:
         """409: the attempt is no longer ours. Discard everything and kill the streamer."""
@@ -427,8 +442,8 @@ class OutputStreamer:
     async def aclose(self, *, drain_deadline: float | None = None) -> None:
         """Drain the whole backlog and stop the sender.
 
-        Without a deadline it blocks until the server answers (2xx or 409); if
-        the server is down it retries indefinitely. With ``drain_deadline``
+        Without a deadline it waits for the sender to finish and retries
+        indefinitely during an outage. With ``drain_deadline``
         (shutdown / synthetic diagnostics) it cuts off in time and loses the
         rest. Re-invocable: a later ``feed()`` is drained by the next
         ``aclose()``."""
