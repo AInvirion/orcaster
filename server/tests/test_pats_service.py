@@ -174,6 +174,28 @@ async def test_resolve_expired_is_invalid(db_session):
     assert res.state is PatState.INVALID
 
 
+@pytest.mark.parametrize("state", ["revoked", "expired"])
+async def test_resolve_revoked_or_expired_pat_of_disabled_user_writes_no_line(
+    db_session, disabled_warning, caplog, state
+):
+    # Revoked and expired are checked before the owner: such a PAT of a
+    # disabled user is a plain INVALID and writes no disabled-user line.
+    user_id = await _make_member(db_session, role="member")
+    expires_at = datetime.now(UTC) - timedelta(seconds=1) if state == "expired" else None
+    token = await mint_pat(
+        db_session, user_id=user_id, workspace_id=DEFAULT_WORKSPACE_ID, expires_at=expires_at
+    )
+    await db_session.commit()
+    if state == "revoked":
+        await db_session.execute(text("UPDATE personal_access_tokens SET revoked_at = now()"))
+        await db_session.commit()
+    await _set_disabled(db_session, user_id, True)
+
+    with caplog.at_level(logging.WARNING, logger="orcaster_server.pats.service"):
+        assert (await resolve_pat(db_session, token)).state is PatState.INVALID
+    assert not [r for r in caplog.records if r.name == "orcaster_server.pats.service"]
+
+
 async def test_resolve_non_member_is_forbidden(db_session):
     # User with a PAT but no current membership (removed from the workspace).
     user_id = await _make_member(db_session, role="member")
@@ -233,7 +255,7 @@ async def test_resolve_disabled_owner_logs_one_bounded_warning_per_window(
         msg = first[0].getMessage()
         assert user_id in msg and pat_id in msg
         assert token not in msg and hash_token(token) not in msg
-        assert "1 request" in msg
+        assert "; 1 request(s) since the last line" in msg
 
         # Within the window nothing more is emitted, even as requests keep arriving.
         clock.now += pats_service.DISABLED_WARNING_INTERVAL_S - 1
@@ -246,7 +268,7 @@ async def test_resolve_disabled_owner_logs_one_bounded_warning_per_window(
         await resolve_pat(db_session, token)
     lines = [r.getMessage() for r in caplog.records if r.name == "orcaster_server.pats.service"]
     assert len(lines) == 2
-    assert "51 request" in lines[1]
+    assert "; 51 request(s) since the last line" in lines[1]
     assert user_id in lines[1] and pat_id in lines[1] and token not in lines[1]
 
 

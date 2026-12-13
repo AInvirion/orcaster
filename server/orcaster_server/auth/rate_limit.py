@@ -180,6 +180,8 @@ class BeginRateLimiter:
         clock: Callable[[], float] = time.monotonic,
         max_clients: int = MAX_TRACKED_CLIENTS,
     ) -> None:
+        self.group_per_minute = 0
+        self.group_burst = 1
         self.configure(per_minute, burst, group_per_minute, group_burst)
         self._clock = clock
         self._clients = _BucketSet(max_clients)
@@ -200,15 +202,29 @@ class BeginRateLimiter:
         group_per_minute: int | None = None,
         group_burst: int | None = None,
     ) -> None:
-        """Omitted per-network level parameters keep their value."""
+        """Omitted per-network level parameters keep their value.
+
+        Same rules as `AuthConfig`: rates are integers `>= 0` (0 disables the
+        level) and bursts integers `>= 1`. An invalid value raises `ValueError`
+        and leaves the limiter unchanged."""
+        if group_per_minute is None:
+            group_per_minute = self.group_per_minute
+        if group_burst is None:
+            group_burst = self.group_burst
+        for name, value, minimum in (
+            ("per_minute", per_minute, 0),
+            ("burst", burst, 1),
+            ("group_per_minute", group_per_minute, 0),
+            ("group_burst", group_burst, 1),
+        ):
+            if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+                raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}")
         self.per_minute = per_minute
         self.burst = burst
         self._rate = per_minute / 60.0
-        if group_per_minute is not None:
-            self.group_per_minute = group_per_minute
-        if group_burst is not None:
-            self.group_burst = group_burst
-        self._group_rate = self.group_per_minute / 60.0
+        self.group_per_minute = group_per_minute
+        self.group_burst = group_burst
+        self._group_rate = group_per_minute / 60.0
 
     @property
     def enabled(self) -> bool:
@@ -249,12 +265,16 @@ class BeginRateLimiter:
 
 
 class BoundedWarning:
-    """WARNING with a count, at most one per `interval` seconds.
+    """WARNING with a count, at most two lines per `interval` seconds.
 
-    A flood must not produce one log line per request. Events that fall
-    within the window accumulate and come out in one line when the window closes
+    A flood must not produce one log line per request. The first event of a
+    window is logged at once (leading line); events that fall within the
+    window accumulate and come out in one trailing line when the window closes
     (a `call_later` of the event loop), so a burst that ends before
-    another event arrives is also reported in full. With no running event
+    another event arrives is also reported in full. If the loop that owns the
+    pending timer closes before it fires, the next event schedules a new timer
+    on the running loop. Use it only from the event-loop thread: it holds no
+    lock. With no running event
     loop (synchronous tests) the count comes out with the next event after the
     window. The message is fixed: it quotes no client value.
 
@@ -279,11 +299,13 @@ class BoundedWarning:
         self._pending = 0
         self._last: float | None = None
         self._flush_handle: asyncio.TimerHandle | None = None
+        self._flush_loop: asyncio.AbstractEventLoop | None = None
 
     def reset(self) -> None:
         if self._flush_handle is not None:
             self._flush_handle.cancel()
         self._flush_handle = None
+        self._flush_loop = None
         self._pending = 0
         self._last = None
 
@@ -295,6 +317,7 @@ class BoundedWarning:
         if self._flush_handle is not None:
             self._flush_handle.cancel()
         self._flush_handle = None
+        self._flush_loop = None
         if not self._pending:
             return
         n, self._pending = self._pending, 0
@@ -311,14 +334,24 @@ class BoundedWarning:
         if self._last is None or now - self._last >= self._interval:
             self._emit()
             return
-        if self._flush_handle is None:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return
-            self._flush_handle = loop.call_later(
-                max(0.0, self._interval - (now - self._last)), self._emit
-            )
+        if self._timer_alive():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._flush_loop = loop
+        self._flush_handle = loop.call_later(
+            max(0.0, self._interval - (now - self._last)), self._emit
+        )
+
+    def _timer_alive(self) -> bool:
+        """True if a deferred flush is still due to run. A timer whose loop
+        closed (e.g. a restarted loop in the same process) never fires: it
+        does not count, so the next event schedules a fresh one."""
+        if self._flush_handle is None or self._flush_handle.cancelled():
+            return False
+        return self._flush_loop is not None and not self._flush_loop.is_closed()
 
 
 class KeyedBoundedWarning:
@@ -347,6 +380,8 @@ class KeyedBoundedWarning:
         max_keys: int = 1024,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if not isinstance(max_keys, int) or isinstance(max_keys, bool) or max_keys < 1:
+            raise ValueError(f"max_keys must be an integer >= 1, got {max_keys!r}")
         self._logger = logger
         self._template = template
         self._interval = interval

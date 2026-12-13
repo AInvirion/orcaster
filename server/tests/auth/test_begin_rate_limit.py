@@ -19,6 +19,7 @@ from orcaster_server.auth.rate_limit import (
     KeyedBoundedWarning,
     client_key,
     group_key,
+    limiter_from_config,
 )
 from orcaster_server.auth.service import passkey as passkey_service
 from orcaster_server.auth.service.passkey import _take_challenge, begin_authentication
@@ -336,6 +337,63 @@ async def test_bounded_warning_direct_emit_cancels_the_pending_timer(caplog):
     ]
 
 
+def _run_on_new_loop(coro_fn):
+    """Runs `coro_fn()` on a fresh event loop and closes it, leaving any timer
+    it scheduled unfired (as when a loop is shut down mid-window)."""
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(coro_fn())
+    finally:
+        loop.close()
+
+
+def test_bounded_warning_reschedules_a_timer_whose_loop_closed(caplog):
+    # The trailing timer of loop A never fires because A closes. On loop B
+    # an event inside the window must schedule a new timer, or the pending
+    # count would wait for an event after the window.
+    clock = FakeClock()
+    warn = BoundedWarning(
+        logging.getLogger("t.closed_loop"), "rejected %d", interval=0.05, clock=clock
+    )
+
+    async def on_a():
+        warn.hit()
+        warn.hit()  # pending 1, timer on loop A
+
+    async def on_b():
+        warn.hit()  # still inside the window: pending 2
+        await asyncio.sleep(0.2)
+
+    with caplog.at_level(logging.WARNING, logger="t.closed_loop"):
+        _run_on_new_loop(on_a)
+        assert [r.getMessage() for r in caplog.records] == ["rejected 1"]
+        _run_on_new_loop(on_b)
+    assert [r.getMessage() for r in caplog.records] == ["rejected 1", "rejected 2"]
+
+
+def test_keyed_bounded_warning_reschedules_timers_across_successive_loops(caplog):
+    clock = FakeClock()
+    warn = _keyed(clock, interval=0.05)
+
+    async def on_a():
+        warn.hit("a", "a")
+        warn.hit("a", "a")  # pending 1, timer on loop A
+        warn.hit("b", "b")
+
+    async def on_b():
+        warn.hit("a", "a")  # pending 2: needs a timer on loop B
+        await asyncio.sleep(0.2)
+
+    with caplog.at_level(logging.WARNING, logger="t.keyed"):
+        _run_on_new_loop(on_a)
+        _run_on_new_loop(on_b)
+    assert [r.getMessage() for r in caplog.records] == [
+        "rejected a: 1",
+        "rejected b: 1",
+        "rejected a: 2",
+    ]
+
+
 def test_bounded_warning_emits_one_line_per_window_with_the_count(caplog):
     clock = FakeClock()
     warn = BoundedWarning(logging.getLogger("t.bounded"), "rejected %d", interval=60, clock=clock)
@@ -432,6 +490,64 @@ def test_keyed_bounded_warning_reset_forgets_every_key(caplog):
         warn.hit("a", "a")
     assert [r.getMessage() for r in caplog.records] == ["rejected a: 1", "rejected a: 1"]
     assert len(warn._entries) == 1
+
+
+@pytest.mark.parametrize("max_keys", [0, -1])
+def test_keyed_bounded_warning_rejects_max_keys_below_one(max_keys):
+    with pytest.raises(ValueError):
+        _keyed(FakeClock(), max_keys=max_keys)
+
+
+@pytest.mark.asyncio
+async def test_keyed_bounded_warning_flushes_the_suppressed_count_when_the_window_closes(caplog):
+    clock = FakeClock()
+    warn = _keyed(clock, interval=0.05)
+    with caplog.at_level(logging.WARNING, logger="t.keyed"):
+        for _ in range(5):
+            warn.hit("a", "a")
+        assert [r.getMessage() for r in caplog.records] == ["rejected a: 1"]
+        # No other request arrives: the deferred timer reports the 4 suppressed.
+        await asyncio.sleep(0.2)
+    assert [r.getMessage() for r in caplog.records] == ["rejected a: 1", "rejected a: 4"]
+    warn.reset()
+
+
+@pytest.mark.asyncio
+async def test_keyed_bounded_warning_eviction_cancels_the_pending_timer(caplog):
+    clock = FakeClock()
+    warn = _keyed(clock, max_keys=1, interval=0.05)
+    with caplog.at_level(logging.WARNING, logger="t.keyed"):
+        warn.hit("a", "a")
+        warn.hit("a", "a")  # pending 1, timer scheduled
+        handle = warn._entries["a"]._flush_handle
+        assert handle is not None
+        warn.hit("b", "b")  # evicts `a`: its count is emitted, its timer cancelled
+        assert handle.cancelled()
+        assert [r.getMessage() for r in caplog.records] == [
+            "rejected a: 1",
+            "rejected a: 1",
+            "rejected b: 1",
+        ]
+        await asyncio.sleep(0.2)
+    # No late line from the evicted key's timer.
+    assert len(caplog.records) == 3
+    warn.reset()
+
+
+@pytest.mark.asyncio
+async def test_keyed_bounded_warning_returning_key_opens_a_new_window(caplog):
+    clock = FakeClock()
+    warn = _keyed(clock, max_keys=1, interval=60.0)
+    with caplog.at_level(logging.WARNING, logger="t.keyed"):
+        warn.hit("a", "a")
+        warn.hit("b", "b")  # evicts `a` (nothing pending)
+        warn.hit("a", "a")  # same window by the clock, but a new key: logs at once
+        assert [r.getMessage() for r in caplog.records] == [
+            "rejected a: 1",
+            "rejected b: 1",
+            "rejected a: 1",
+        ]
+    warn.reset()
 
 
 # --- HTTP ---------------------------------------------------------------------
@@ -871,6 +987,47 @@ async def test_no_eviction_log_when_only_expired_rows_are_purged(db_session, mon
     with caplog.at_level(logging.WARNING, logger=passkey_service.logger.name):
         await begin_authentication(db_session, AuthConfig("localhost", "T", "https://localhost"))
     assert not [r for r in caplog.records if "evicted" in r.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "args, kwargs",
+    [
+        ((30, 0), {}),
+        ((-1, 10), {}),
+        ((30, 10), {"group_per_minute": -1}),
+        ((30, 10), {"group_burst": 0}),
+        ((30.0, 10), {}),
+        ((True, 10), {}),
+    ],
+)
+def test_begin_rate_limiter_rejects_invalid_settings(args, kwargs):
+    with pytest.raises(ValueError):
+        BeginRateLimiter(*args, **kwargs)
+
+
+def test_begin_rate_limiter_configure_rejects_invalid_settings_and_keeps_the_old_ones():
+    limiter = BeginRateLimiter(30, 10, group_per_minute=300, group_burst=100)
+    with pytest.raises(ValueError):
+        limiter.configure(30, 10, group_burst=0)
+    assert (limiter.per_minute, limiter.burst) == (30, 10)
+    assert (limiter.group_per_minute, limiter.group_burst) == (300, 100)
+
+
+def test_begin_rate_limiter_accepts_every_auth_config_value():
+    # Zero rate still disables its level; defaults and AuthConfig minimums pass.
+    assert BeginRateLimiter(0, 1).check("198.51.100.1") is None
+    assert not BeginRateLimiter(0, 1).enabled
+    for kwargs in (
+        {},
+        {
+            "begin_rate_per_minute": 0,
+            "begin_rate_burst": 1,
+            "begin_group_rate_per_minute": 0,
+            "begin_group_burst": 1,
+        },
+    ):
+        config = AuthConfig(rp_id="localhost", rp_name="T", origin="https://localhost", **kwargs)
+        limiter_from_config(config)
 
 
 def test_auth_config_rejects_invalid_rate_settings():
