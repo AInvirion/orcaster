@@ -877,8 +877,14 @@ the origin guard does not end up there but only in
 
 ```
 === 1/2 · Client deployment: N container(s) started ===
-=== 2/2 · Fleet enrolled: N worker(s) visible on the server ===
+=== 2/2 · Fleet enrolled: N worker(s) with state.json present (local check, not verified against the server) ===
 ```
+
+Phase `2/2` checks only that each worker's data volume holds a `state.json`
+with `worker_id` and `api_key`. It does not ask the server. A worker that was
+revoked or deleted on the server keeps its `state.json`, so it passes this
+phase and then restarts in a loop on `401`. Confirm the fleet in the
+dashboard, or read `podman logs orcaster-worker-<N>` as the worker user.
 
 If phase `2/2` does not arrive within `ENROLL_WAIT` seconds (120 by default),
 the script aborts with
@@ -922,16 +928,18 @@ but `up-client` also resolves it on its own from
 command line (`ifeq ($(origin WORKER_MEMORY),undefined)` in the `Makefile`), so
 a manual rerun does not lose the cap. It prunes the leftover workers if
 `WORKER_COUNT` went down compared with a previous run (see
-[Reducing the size of a fleet](#reducing-the-size-of-a-fleet)). If
+[Reducing the size of a fleet](#reducing-the-size-of-a-fleet)). Before the
+loop it also checks the credentials of every worker. If
 `ORCH_ENROLLMENT_TOKEN` is empty in `setup.env`, the `env.N` carries no
-`ORCH_API_KEY` or previous token and the `orcaster-data-N` volume has no
-`state.json` with `worker_id` and `api_key`, it aborts early with
-`Worker N has no credentials: ORCH_ENROLLMENT_TOKEN is empty in setup.env…` instead
-of leaving a container in a silent crash-loop. A `setup.env` without a token is
-not enough to abort, because the rerun keeps the `env.N`'s previous token. An
-already enrolled worker (with that `state.json`) starts without a token, so the
-rerun goes ahead even if its `env.N` carries neither a token nor `ORCH_API_KEY`,
-for example because it was deleted or regenerated and the volume survived.
+previous token and the `orcaster-data-N` volume has no `state.json` with
+`worker_id` and `api_key`, it aborts with `These worker(s) have no credentials,
+no worker was touched: …`, listing every such worker with its volume, before it
+stops or recreates any worker. A `setup.env` without a token is not enough to
+abort, because the rerun keeps the `env.N`'s previous token. An already
+enrolled worker (with that `state.json`) starts without a token, so the rerun
+goes ahead even if its `env.N` carries no token, for example because it was
+deleted or regenerated and the volume survived. `ORCH_API_KEY` in `env.N` is
+not a credential: the worker does not read it.
 
 Each worker's name comes from `WORKER_NAME_PREFIX` (or from the hostname, if it
 is empty) plus the index: `PREFIX-N`. That applies only to a new slot, without
@@ -998,8 +1006,9 @@ any credentials you put there). A snapshot that takes them along replicates
 those credentials on **every** machine that boots from it, starts with the token
 already consumed and, since `cloud-init-worker.sh` rewrites `setup.env` but
 does not delete pre-existing `env.N` files (and `run-fleet.sh` preserves each
-one's `ORCH_API_KEY` and `ORCH_WORKER_NAME`), it also clones the identity and
-the name of the reference host, which is exactly what the volumes warning tries
+one's `ORCH_ENROLLMENT_TOKEN` and `ORCH_WORKER_NAME`), it also clones the token
+and the name of the reference host (the identity itself lives in `state.json`
+in each data volume), which is exactly what the volumes warning tries
 to avoid:
 
 ```bash
@@ -3278,20 +3287,30 @@ podman logs orcaster-worker-<N>
 
 ### Early abort of `run-fleet.sh`
 
-`Worker N has no credentials: ORCH_ENROLLMENT_TOKEN is empty in setup.env…` means
-worker N has nothing to start with: `setup.env` had no token configured, its
-`env.N` carried no `ORCH_API_KEY` or earlier token, and its `orcaster-data-N`
-volume has no `state.json` with `worker_id` and `api_key` (or it could not be
-read as the worker's user). The script stops at that worker, without starting
-it, instead of leaving it in a silent crash-loop. Set `ORCH_ENROLLMENT_TOKEN`
-and run it again.
+`These worker(s) have no credentials, no worker was touched: …` lists every
+worker that has nothing to start with, as `worker N (volume orcaster-data-N)`:
+`setup.env` had no token configured, its `env.N` carried no earlier token, and
+its `orcaster-data-N` volume has no `state.json` with `worker_id` and `api_key`
+(or it could not be read as the worker's user). The check runs for the whole
+fleet before anything is stopped or started, so no worker is restarted, not
+even the ones that do have credentials. Set `ORCH_ENROLLMENT_TOKEN` and run it
+again.
+
+`ORCH_API_KEY` in `env.N` does not count as a credential: the worker never
+reads it. A worker whose `env.N` has only `ORCH_API_KEY` (no token and no
+`state.json`) gets the warning `Worker N has only ORCH_API_KEY in …` naming its
+volume, and the run continues as in earlier releases. That worker cannot start
+and ends in the enrollment timeout. A later release turns this warning into the
+abort above.
 
 A worker that has already enrolled does not need a token: on startup it loads
 its identity from that `state.json`. That is why, in an enrolled fleet, the
 expired token can be removed from `setup.env` and from each `env.N`, and
 `run-fleet.sh` goes ahead with the notice `state.json in orcaster-data-N
-already holds worker_id and api_key: reusing that identity`. The script only checks that the
-two keys exist with a value; it never prints their content.
+holds worker_id and api_key: reusing that identity (local check, not verified
+against the server)`. The script only checks that the two keys exist with a
+value; it never prints their content, and it does not ask the server whether
+that identity is still valid.
 
 <a id="freeing-disk-when-the-worker-fills-up"></a>
 ### Freeing disk when the worker fills up
@@ -3355,8 +3374,8 @@ SSH):** declare them in the deploy suite's `setup.env`
 (`setup-scripts/debian13-worker/setup.env.example`), and do not edit them by
 hand in the worker's `.env`. That file is regenerated on every run of the
 suite (`03-worker-env.sh` in the manual flow, `run-fleet.sh` in fleet/cloud-init),
-which only preserves the credentials (`ORCH_API_KEY` and
-`ORCH_ENROLLMENT_TOKEN`): a value set by hand there **keeps disappearing** on
+which only preserves the `ORCH_API_KEY` and `ORCH_ENROLLMENT_TOKEN` lines (only
+the token is a credential; the worker does not read `ORCH_API_KEY`): a value set by hand there **keeps disappearing** on
 the next rerun, without a warning. That stays as it is, and that is why a
 change over SSH is only useful as an immediate patch for one worker. From
 `setup.env`, in contrast, the value survives any rerun because the suite reads

@@ -456,3 +456,41 @@ EOF
     run worker_envfile 2 /etc/orcaster
     [ "$output" = "/etc/orcaster/env.2" ]
 }
+
+@test "effective_enrollment_token: setup.env token wins over env.N" {
+    f="$BATS_TEST_TMPDIR/env.1"
+    printf 'ORCH_ENROLLMENT_TOKEN=old\n' > "$f"
+    run effective_enrollment_token "new" "$f"
+    [ "$output" = "new" ]
+}
+
+@test "effective_enrollment_token: empty token falls back to the first one in env.N" {
+    f="$BATS_TEST_TMPDIR/env.1"
+    printf 'ORCH_ENROLLMENT_TOKEN=first\nORCH_ENROLLMENT_TOKEN=second\n' > "$f"
+    run effective_enrollment_token "" "$f"
+    [ "$output" = "first" ]
+    run effective_enrollment_token "" "$BATS_TEST_TMPDIR/missing"
+    [ "$output" = "" ]
+}
+
+@test "effective_enrollment_token: a token in EXTRA_ENV wins (podman last-wins), last occurrence" {
+    f="$BATS_TEST_TMPDIR/env.1"
+    printf 'ORCH_ENROLLMENT_TOKEN=\n' > "$f"
+    extra=$'FOO=1\nORCH_ENROLLMENT_TOKEN=a\n  ORCH_ENROLLMENT_TOKEN=b'
+    run effective_enrollment_token "" "$f" "$extra"
+    [ "$output" = "b" ]
+    # An empty one in EXTRA_ENV also wins: the worker sees it empty.
+    run effective_enrollment_token "tok" "$f" "ORCH_ENROLLMENT_TOKEN="
+    [ "$output" = "" ]
+}
+
+@test "effective_enrollment_token: a token of only blanks or a CR is empty (podman TrimSpace)" {
+    f="$BATS_TEST_TMPDIR/env.1"
+    printf 'ORCH_ENROLLMENT_TOKEN=\r\n' > "$f"
+    run effective_enrollment_token "" "$f"
+    [ "$output" = "" ]
+    run effective_enrollment_token "   " "$f"
+    [ "$output" = "" ]
+    run effective_enrollment_token " tok"$'\r' "$f"
+    [ "$output" = "tok" ]
+}

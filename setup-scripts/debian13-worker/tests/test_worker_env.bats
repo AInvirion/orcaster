@@ -65,6 +65,17 @@ teardown() { rm -rf "$T"; }
     [[ "$output" == *"credentials preserved"* ]]
 }
 
+@test "03-worker-env: ORCH_API_KEY alone is not reported as preserved credentials" {
+    # The worker never reads ORCH_API_KEY (#73): with no token the operator
+    # still has to place one. The line itself is kept.
+    printf 'ORCH_API_KEY=key-prev\nORCH_ENROLLMENT_TOKEN=\n' > "$CONFIG_DIR/env"
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    grep -q '^ORCH_API_KEY=key-prev$' "$CONFIG_DIR/env"
+    [[ "$output" != *"credentials preserved"* ]] || return 1
+    [[ "$output" == *"ORCH_ENROLLMENT_TOKEN still has to be placed"* ]]
+}
+
 @test "03-worker-env: without credentials it warns that the token is missing (manual flow)" {
     run bash "$SCRIPT"
     [ "$status" -eq 0 ]

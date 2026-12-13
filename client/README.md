@@ -183,8 +183,8 @@ podman exec orcaster-worker python -c \
    >
    > This worker **sends** `enrollment_token` in the `register` body, taking it
    > from `ORCH_ENROLLMENT_TOKEN` (see `src/orcaster_worker/api.py::register` and
-   > `config.py`). If it has to self-register (no `state.json` and no
-   > `ORCH_API_KEY`) and the token is empty, the worker **aborts at boot** with
+   > `config.py`). If it has to self-register (no `state.json`; the worker does
+   > not read `ORCH_API_KEY`) and the token is empty, the worker **aborts at boot** with
    > an actionable message instead of sending a register request that the server
    > would reject with `422`. The token is only used on the first start: once the
    > credentials are persisted in `state.json`, the worker reuses the identity
@@ -256,7 +256,7 @@ environment).
 |---|---|---|
 | `ORCH_BASE_URL` | `http://localhost:8000` | Base URL of the orchestrator (include `https://` in production). |
 | `ORCH_API_KEY` | -- | **Not configured through env** (the runtime ignores it). The `api_key` is obtained through self-registration (with an enrollment token) and persisted in `state.json` (volume `orcaster-data`). See the startup callout in [Quick install](#quick-install). |
-| `ORCH_ENROLLMENT_TOKEN` | -- | Enrollment token required on the **first start** when `ORCH_API_KEY` is empty (the worker does `POST /v1/workers/register`). It can be single-use or multi-use (`max_uses`) — one multi-use token serves several workers of a fleet. Once the identity is persisted in `state.json`, it can be left empty. See the startup callout above. |
+| `ORCH_ENROLLMENT_TOKEN` | -- | Enrollment token required on the **first start**, that is, when there is no `state.json` with `worker_id` and `api_key` in the data volume (the worker does `POST /v1/workers/register`). `ORCH_API_KEY` does not replace it. It can be single-use or multi-use (`max_uses`) — one multi-use token serves several workers of a fleet. Once the identity is persisted in `state.json`, it can be left empty. See the startup callout above. |
 | `ORCH_WORKER_NAME` | -- | Optional name to tell workers apart on the same host. |
 | `ORCH_ALLOW_INSECURE_SECRETS` | `false` | Task secrets travel inside the poll response. With an `http://` `ORCH_BASE_URL` to a host that is not loopback or the container host (`host.containers.internal`, `host.docker.internal`) they travel in cleartext: the worker logs a WARNING at startup and for each task with secrets, never the values, and still runs the task. **A later release will fail those tasks** unless this is `true`. Today `true` only replaces the warnings with one startup INFO line. Prefer `https://`. |
 | `ORCH_CAPABILITIES` | -- | Flat JSON name → boolean\|number that tasks request in `eligibility.capabilities`, e.g. `{"gpu":true,"gpu_memory_mb":8192}`. It is sent on `register` and on every `poll`, so changing it does not re-enroll. No quotes around it. Empty: declares nothing; `{}`: clears the stored ones. Invalid: the worker does not start. |

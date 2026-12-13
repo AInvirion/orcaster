@@ -434,22 +434,27 @@ before snapshotting.
   for rootless Podman requirements.
 - **Two-step deployment (1/2 and 2/2):** `run-fleet.sh` reports `1/2` when the
   containers are started and only declares `2/2` (and the script,
-  complete) when **every** worker has credentials issued by the
-  orchestrator (`state.json` in its data volume), that is, when it is already
-  visible in the dashboard. With an expired token or exhausted `max_uses` the deployment
+  complete) when **every** worker has a `state.json` with `worker_id` and
+  `api_key` in its data volume. The banner says `state.json present (local check,
+  not verified against the server)`: the script does not ask the server, so a
+  worker revoked or deleted there keeps its `state.json`, passes this step and
+  then restarts on 401. Confirm the fleet in the dashboard. With an expired token or exhausted `max_uses` the deployment
   aborts with a timeout and a message saying so, instead of reporting a false
   success with the fleet in a crash loop. Knobs: `ENROLL_WAIT` (default 120 s) and
   `ENROLL_POLL` (default 5 s), via environment or `setup.env`.
-- **Early credentials check:** before starting each worker,
-  `run-fleet.sh` requires that it has something to register or identify itself with: the token
-  from `setup.env`, a previous `ORCH_API_KEY`/token in its `env.N`, or a `state.json`
-  with `worker_id` and `api_key` in its `orcaster-data-N` volume (the same probe
-  as step 2/2, via `podman unshare` and without printing the content). With
-  none of the three it aborts with an error saying that worker N has no credentials. A `setup.env`
-  without a token already started, because `stamp_worker_env` keeps the previous token
-  of `env.N`; `state.json` covers an `env.N` with neither token nor
-  `ORCH_API_KEY` (deleted, regenerated or with the token cleared by hand) with the
-  volume still enrolled, which thus keeps starting.
+- **Early credentials check:** before stopping or starting **any** worker,
+  `run-fleet.sh` checks the whole fleet. Each worker needs something to register
+  or identify itself with: an enrollment token (from `setup.env`, or the previous
+  one in its `env.N`), or a `state.json` with `worker_id` and `api_key` in its
+  `orcaster-data-N` volume (the same probe as step 2/2, via `podman unshare` and
+  without printing the content). `state.json` is probed only when there is no
+  token. It is all or nothing: if any worker has neither, the script aborts
+  once, lists every such worker with its volume, and touches none of them.
+  `ORCH_API_KEY` is **not** a credential source: the worker does not read it.
+  An `env.N` that has only `ORCH_API_KEY` (no token, no `state.json`) gets a
+  warning naming the worker and its volume and the run continues, as in earlier
+  releases; that worker cannot start. A later release turns this warning into
+  the abort.
 - **Network retries:** in the zero-touch boot, the only network operation
   of `cloud-init-worker.sh` is the `healthz` preflight, which retries up to 5
   times (`retry()` in `lib.sh`, `RETRY_MAX`/`RETRY_DELAY`, default 5 s each):

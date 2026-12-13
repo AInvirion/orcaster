@@ -319,6 +319,24 @@ E
     [ "$(grep -c 'enroll-check N=' "$CALLS")" -eq 3 ]
 }
 
+@test "run-fleet: 2/2 reports state.json as a local check, not as server visibility" {
+    # #30: a worker revoked or deleted on the server keeps its state.json, so
+    # the probe (ENROLL_CHECK seam) still passes. The banner must say what was
+    # checked and flag it as unverified, not claim server visibility.
+    cat > "$T/bin/fake-enroll" <<'E'
+#!/usr/bin/env bash
+exit 0   # state.json survives the revocation on the server
+E
+    chmod +x "$T/bin/fake-enroll"
+    export ENROLL_CHECK="$T/bin/fake-enroll" ENROLL_WAIT=0
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "2/2"
+    assert_out "$output" "state.json present"
+    assert_out "$output" "not verified against the server"
+    refute_out "$output" "visible on the server"
+}
+
 @test "run-fleet: aborts without 2/2 if a worker does not enroll within ENROLL_WAIT" {
     cat > "$T/bin/fake-enroll" <<'E'
 #!/usr/bin/env bash
@@ -392,6 +410,8 @@ EOF
     out="$output"
     assert_out "$out" "ORCH_ENROLLMENT_TOKEN"
     assert_out "$out" "state.json"
+    assert_out "$out" "worker 1 (volume orcaster-data-1)"
+    assert_out "$out" "worker 3 (volume orcaster-data-3)"
     # `run` + status and not a bare `! grep`: a `!` that is not the LAST
     # statement of the @test does not gate in bats.
     # `run` overwrites $output, which is why the script output is saved first in $out.
@@ -400,9 +420,11 @@ EOF
     refute_out "$out" "1/2"
 }
 
-@test "run-fleet: empty token with a previous ORCH_API_KEY does not abort (already enrolled)" {
-    # Rerun on an already enrolled fleet (api_key preserved in each .env.N):
-    # it does not need a valid token and must not abort.
+@test "run-fleet: empty token with ORCH_API_KEY and a valid state.json proceeds without a warning" {
+    # Rerun on an already enrolled fleet whose env.N still carries the legacy
+    # ORCH_API_KEY line. The worker does not read it: what lets it start is
+    # state.json, so the probe runs (ENROLL_CHECK=true: it is there) and the
+    # run goes on without the ORCH_API_KEY warning.
     cat > "$ENV_FILE_OVERRIDE" <<EOF
 ORCH_BASE_URL=https://orch.example.com
 ORCH_ENROLLMENT_TOKEN=
@@ -415,6 +437,9 @@ EOF
     run bash "$SCRIPT"
     [ "$status" -eq 0 ]
     assert_out "$output" "2/2"
+    assert_out "$output" "state.json in orcaster-data-2"
+    refute_out "$output" "has only ORCH_API_KEY"
+    # stamp_worker_env still preserves the line.
     grep -q '^ORCH_API_KEY=key-2$' "$CONFIG_DIR/env.2"
 }
 
@@ -460,6 +485,72 @@ ORCH_ENROLLMENT_TOKEN=
 WORKER_COUNT=3
 WORKER_NAME_PREFIX=myfleet
 EOF
+}
+
+@test "run-fleet: empty token with only ORCH_API_KEY and no state.json probes, warns and keeps going" {
+    # The worker never reads ORCH_API_KEY: without a token or state.json it
+    # cannot start. This release only warns (compatibility guard, #73) and
+    # does not block a run that the old check let through.
+    empty_token_setup_env
+    unset ENROLL_CHECK
+    state_podman_mock
+    export ENROLL_WAIT=0
+    for i in 1 2 3; do
+        printf 'ORCH_API_KEY=key-%s\n' "$i" > "$CONFIG_DIR/env.$i"
+    done
+    write_state 1 "wid-1" "key-secret-1"
+    write_state 3 "wid-3" "key-secret-3"
+    run bash "$SCRIPT"
+    out="$output"
+    # The probe ran for worker 2 even though ORCH_API_KEY is set.
+    grep -q 'podman volume inspect orcaster-data-2' "$CALLS"
+    assert_out "$out" "Worker 2 has only ORCH_API_KEY"
+    assert_out "$out" "orcaster-data-2"
+    refute_out "$out" "Worker 1 has only ORCH_API_KEY"
+    refute_out "$out" "key-secret"
+    # It keeps going: every worker is brought up. Worker 2 then times out in
+    # step 2/2 (ENROLL_WAIT=0), as it did before this change.
+    [ "$(grep -c 'make .*up client N=' "$CALLS")" -eq 3 ]
+    [ "$status" -ne 0 ]
+    assert_out "$out" "not enrolled: 2"
+}
+
+@test "run-fleet: a token declared only in EXTRA_ENV counts as a credential (no probe, no abort)" {
+    # EXTRA_ENV is stamped after the token line and podman keeps the last
+    # value, so the worker enrolls with it. The pre-flight must agree.
+    empty_token_setup_env
+    echo "EXTRA_ENV='ORCH_ENROLLMENT_TOKEN=extra-tok'" >> "$ENV_FILE_OVERRIDE"
+    export ENROLL_CHECK="false"
+    export ENROLL_WAIT=0
+    run bash "$SCRIPT"
+    refute_out "$output" "have no credentials"
+    [ "$(grep -c 'make .*up client N=' "$CALLS")" -eq 3 ]
+}
+
+@test "run-fleet: a blank token in env.N is not a credential (pre-flight aborts)" {
+    empty_token_setup_env
+    export ENROLL_CHECK="false"
+    for i in 1 2 3; do
+        printf 'ORCH_ENROLLMENT_TOKEN=\r\n' > "$CONFIG_DIR/env.$i"
+    done
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "have no credentials"
+    ! grep -q 'make .*up client N=' "$CALLS"
+}
+
+@test "run-fleet: an empty ORCH_API_KEY line does not hide a worker without credentials" {
+    empty_token_setup_env
+    unset ENROLL_CHECK
+    state_podman_mock
+    printf 'ORCH_API_KEY=\n' > "$CONFIG_DIR/env.1"
+    write_state 2 "wid-2" "key-2"
+    write_state 3 "wid-3" "key-3"
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "worker 1 (volume orcaster-data-1)"
+    run grep -q 'up client' "$CALLS"
+    [ "$status" -ne 0 ]
 }
 
 @test "run-fleet: empty token without ORCH_API_KEY but with state.json does not abort" {
@@ -517,26 +608,50 @@ EOF
     run bash "$SCRIPT"
     [ "$status" -ne 0 ]
     out="$output"
-    assert_out "$out" "Worker 1 has no credentials"
-    assert_out "$out" "orcaster-data-1"
+    assert_out "$out" "have no credentials"
+    assert_out "$out" "worker 1 (volume orcaster-data-1)"
     run grep -q 'up client' "$CALLS"
     [ "$status" -ne 0 ]
 }
 
-@test "run-fleet: aborts at the first worker without state.json and names its volume" {
+@test "run-fleet: a worker without state.json aborts before any worker is brought up" {
     empty_token_setup_env
     unset ENROLL_CHECK
     state_podman_mock
     write_state 1 "wid-1" "key-1"
-    # Worker 2 has no volume (never enrolled); 3 is never evaluated.
+    write_state 3 "wid-3" "key-3"
+    # Worker 2 has no volume (never enrolled). Worker 1 is enrolled and comes
+    # FIRST: it used to be stopped and recreated before the abort (#29).
     run bash "$SCRIPT"
     [ "$status" -ne 0 ]
     out="$output"
-    assert_out "$out" "Worker 2 has no credentials"
-    assert_out "$out" "orcaster-data-2"
+    assert_out "$out" "worker 2 (volume orcaster-data-2)"
+    refute_out "$out" "worker 1 (volume"
     refute_out "$out" "2/2"
-    run grep -q 'up client N=2' "$CALLS"
+    run grep -q 'up client' "$CALLS"
     [ "$status" -ne 0 ]
+}
+
+@test "run-fleet: a mixed fleet without credentials lists every worker and touches none" {
+    # #29: fleet of 3, empty token, worker 1 enrolled, workers 2 and 3 with no
+    # credential source. All units active, so a restart would call `stop`.
+    empty_token_setup_env
+    unset ENROLL_CHECK
+    state_podman_mock
+    write_state 1 "wid-1" "key-secret-1"
+    export ACTIVE_UNITS="container-orcaster-worker-1.service container-orcaster-worker-2.service container-orcaster-worker-3.service container-orcaster-proxy-1.service"
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    out="$output"
+    assert_out "$out" "worker 2 (volume orcaster-data-2)"
+    assert_out "$out" "worker 3 (volume orcaster-data-3)"
+    assert_out "$out" "no worker was touched"
+    refute_out "$out" "key-secret"
+    refute_out "$out" "1/2"
+    for pat in 'up client' 'systemctl --user stop' 'autostart N='; do
+        run grep -q "$pat" "$CALLS"
+        [ "$status" -ne 0 ]
+    done
 }
 
 @test "run-fleet: with a token in setup.env it does not probe state.json before starting" {
@@ -556,10 +671,34 @@ E
     [ "$first_check" -gt "$last_up" ]
 }
 
-@test "run-fleet: with a previous ORCH_API_KEY it does not probe state.json before starting" {
+@test "run-fleet: with a previous ORCH_API_KEY but no token it probes state.json before starting" {
+    # The worker does not read ORCH_API_KEY, so that line is not a credential
+    # source: state.json is probed for every worker before the first `up`.
     empty_token_setup_env
     for i in 1 2 3; do
         printf 'ORCH_API_KEY=key-%s\n' "$i" > "$CONFIG_DIR/env.$i"
+    done
+    cat > "$T/bin/fake-enroll" <<'E'
+#!/usr/bin/env bash
+echo "enroll-check N=$1" >> "$CALLS"
+exit 0
+E
+    chmod +x "$T/bin/fake-enroll"
+    export ENROLL_CHECK="$T/bin/fake-enroll" ENROLL_WAIT=0
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    refute_out "$output" "has only ORCH_API_KEY"
+    first_up="$(grep -n 'up client N=' "$CALLS" | head -n1 | cut -d: -f1)"
+    for i in 1 2 3; do
+        check="$(grep -n "enroll-check N=$i" "$CALLS" | head -n1 | cut -d: -f1)"
+        [ "$check" -lt "$first_up" ]
+    done
+}
+
+@test "run-fleet: with a previous token in env.N it does not probe state.json before starting" {
+    empty_token_setup_env
+    for i in 1 2 3; do
+        printf 'ORCH_ENROLLMENT_TOKEN=tok-prev-%s\n' "$i" > "$CONFIG_DIR/env.$i"
     done
     cat > "$T/bin/fake-enroll" <<'E'
 #!/usr/bin/env bash

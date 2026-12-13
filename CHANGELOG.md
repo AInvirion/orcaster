@@ -20,6 +20,30 @@ This project versions the system as a whole (server + client + CLI) under a sing
   per-worker meaning. `GET /api/v1/tasks/{id}` adds an `id` to each execution,
   and `orcaster task get` shows it for use with `task output --execution`. (#64)
 
+- `run-fleet.sh` checks the credentials of the whole fleet before it stops or
+  recreates any worker. With an empty `ORCH_ENROLLMENT_TOKEN` and a mixed fleet
+  it used to restart every worker before the first one without credentials and
+  then abort. Now it aborts once, lists every worker without credentials with
+  its `orcaster-data-N` volume, and touches none. (#29)
+
+- The worker setup scripts no longer treat `ORCH_API_KEY` in an env file as a
+  credential: the worker never reads it. `run-fleet.sh` now probes `state.json`
+  when a worker has no token, even if `ORCH_API_KEY` is set, and
+  `03-worker-env.sh` reports "credentials preserved" only for a token. A worker
+  with only `ORCH_API_KEY` and no `state.json` gets a warning naming the worker
+  and its volume, and the run continues as before. `stamp_worker_env` still
+  keeps the `ORCH_API_KEY` line. A later release will turn that warning into the
+  "no credentials" abort. The pre-flight counts a token declared in `EXTRA_ENV`
+  (it is stamped last and wins with podman) and treats a token made only of
+  blanks or a CR as empty, as the worker does. (#73)
+
+- Step 2/2 of `run-fleet.sh` now says what it checked: `state.json present
+  (local check, not verified against the server)` instead of `visible on the
+  server`, and the pre-flight notice for a reused identity says the same. A
+  worker revoked or deleted on the server keeps its `state.json` and still
+  passes this step; the docs, `setup.env.example` and the final
+  `cloud-init-worker.sh` banner now say so. (#30)
+
 ## [2.0.3] - 2026-12-12
 
 ### Fixed
