@@ -163,6 +163,40 @@ def test_task_env_checks_token_prefix_before_name_length() -> None:
     assert str(exc.value) == CREDENTIAL_MSG.format(i=1)
 
 
+def test_task_env_checks_count_before_entries() -> None:
+    entries = ["NAME=value", *(f"VAR_{i}" for i in range(256))]
+    with pytest.raises(ValueError) as exc:
+        validate_task_env_entries(entries, field="payload.task_env")
+    assert str(exc.value) == "payload.task_env may have at most 256 entries"
+
+
+def _is_orm_task_insert(node: ast.AST) -> bool:
+    """`Task(...)` or `insert(Task)` / `insert(tasks)` bypass the SQL-string audit."""
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+    if name == "Task":
+        return True
+    if name == "insert" and node.args:
+        target = node.args[0]
+        target_name = target.id if isinstance(target, ast.Name) else getattr(target, "attr", None)
+        return target_name in {"Task", "tasks"}
+    return False
+
+
+def test_no_orm_task_inserts_bypass_the_audit() -> None:
+    """New rows go through audited SQL; an ORM insert would skip the audit below."""
+    package = REPO_ROOT / "server" / "orcaster_server"
+    found = [
+        f"{path.relative_to(package).as_posix()}:{node.lineno}"
+        for path in package.rglob("*.py")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if _is_orm_task_insert(node)
+    ]
+    assert found == []
+
+
 def test_task_insert_sites_have_audited_task_env_validation() -> None:
     """Review the validation path whenever a task insert is added or moved."""
     package = REPO_ROOT / "server" / "orcaster_server"

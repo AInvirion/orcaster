@@ -17,7 +17,9 @@ This project versions the system as a whole (server + client + CLI) under a sing
   is never named with its new name. (#38, #49)
 - The CLI checks `--env` size limits before sending task create and fork
   requests. The server reports known token prefixes before name length and
-  omits the entry from either error. (#44)
+  omits the entry from either error. The length error now reads
+  `payload.task_env[N] exceeds the 128-character name limit` (it was
+  `... is longer than 128 characters; declare the variable name only`). (#44)
 
 - Migration tests: the 0056 test now upgrades with one pre-existing audit row
   for each old action and `target_kind` and checks that the downgrade refuses

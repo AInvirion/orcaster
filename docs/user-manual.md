@@ -1835,8 +1835,8 @@ same rules and size limits to `--env` before sending a request. Invalid
 flags cause the command to exit with an error, for example
 `invalid --env #2: not a valid environment variable name (...); use --env NAME
 to forward a variable from the worker, not NAME=value`. That final hint
-accompanies the shape and token-prefix errors; the one for an `ORCH_` name
-does not carry it. The number
+accompanies the shape and token-prefix errors; the errors for an `ORCH_`
+name, a name over 128 characters and more than 256 entries do not carry it. The number
 after `#` is the position of the `--env` in the command, counting from 1
 (`#1` is the first `--env`). Note that the server's `422` error
 counts differently: `payload.task_env[0]` is the first entry, because it counts

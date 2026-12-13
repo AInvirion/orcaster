@@ -822,3 +822,30 @@ func TestTaskRetryForceSameWorkerIsOptIn(t *testing.T) {
 		t.Errorf("force_same_worker = %v, want true", sent["force_same_worker"])
 	}
 }
+
+func TestValidateTaskEnvEntriesChecksCountBeforeEntries(t *testing.T) {
+	// The server checks the count before any entry; an invalid entry in an
+	// oversize list must still get the count error.
+	entries := make([]string, 257)
+	for i := range entries {
+		entries[i] = fmt.Sprintf("VAR_%d", i)
+	}
+	entries[0] = "NAME=value"
+	err := validateTaskEnvEntries(entries)
+	if err == nil || !strings.Contains(err.Error(), "--env may have at most 256 entries") {
+		t.Fatalf("error = %v, want the count error", err)
+	}
+}
+
+func TestValidateTaskEnvEntriesCountsCharactersNotBytes(t *testing.T) {
+	// The server counts code points (Python len). 128 two-byte characters are
+	// at the limit, so the entry must fail the name shape, not the length.
+	err := validateTaskEnvEntries([]string{strings.Repeat("é", 128)})
+	if err == nil || !strings.Contains(err.Error(), "not a valid environment variable name") {
+		t.Fatalf("error = %v, want the shape error", err)
+	}
+	err = validateTaskEnvEntries([]string{strings.Repeat("é", 129)})
+	if err == nil || !strings.Contains(err.Error(), "exceeds the 128-character name limit") {
+		t.Fatalf("error = %v, want the length error", err)
+	}
+}
