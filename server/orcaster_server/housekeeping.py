@@ -59,6 +59,7 @@ from orcaster_server.dispatch_eligibility import (
 from orcaster_server.models import ACTIVE_EXECUTION_STATUSES, sql_status_set
 from orcaster_server.task_close import _SQL_MAYBE_CLOSE_TASK
 from orcaster_server.task_secrets.gate import (
+    TASK_SECRETS_REFUSAL_WINDOW_SECONDS,
     payload_declares_task_env_sql,
     worker_recently_refused_sql,
 )
@@ -245,36 +246,52 @@ _RELAX_STICKY_POOL_SQL = text(
 # The mark is only renewed by the worker's poll, so with the server down it ages,
 # and the startup pass runs before anyone polls: an outage of more than ~1 min
 # (always, past 2 min) would expire the pre-assignment right after "configure the
-# keys file and restart". Inside the startup grace (`in_grace`) the exemption
-# does not look at the age of the mark: it is enough that the worker has one.
+# keys file and restart". Inside the startup grace the exemption measures the
+# refusal window against the worker's last heartbeat, which also froze during
+# downtime. Soft-deleted workers do not get the startup exemption.
 # After the grace, the workers that are still alive have already polled (idle
 # cadence of 30 s) and the mark is again valid only for its window. With
 # `STARTUP_GRACE_SECONDS` lower than the poll cadence this protection shrinks or
 # disappears. The mark, which only a refused poll writes, still bounds the
 # exemption; the `task_env` declaration only rules out the tasks that could not
 # be refused for secrets.
+_OVERDUE_ASSIGNED = """
+    e.status = 'assigned'
+    AND t.claim_timeout_seconds IS NOT NULL
+    AND e.assigned_at + make_interval(secs => t.claim_timeout_seconds) < now()
+"""
+_ASSIGNED_SECRETS_SHIELD = f"""
+    {payload_declares_task_env_sql("t.payload")}
+    AND EXISTS (
+        SELECT 1 FROM workers w
+         WHERE w.id = e.worker_id
+           AND CASE WHEN CAST(:in_grace AS boolean) THEN
+                    w.deleted_at IS NULL
+                    AND w.task_secrets_refused_at >= w.last_heartbeat_at
+                        - make_interval(secs => {TASK_SECRETS_REFUSAL_WINDOW_SECONDS})
+                ELSE {worker_recently_refused_sql("w.task_secrets_refused_at")}
+               END
+    )
+"""
 _EXPIRE_ASSIGNED_SQL = text(
     f"""
     UPDATE task_executions e
        SET status = 'expired', finished_at = now()
       FROM tasks t
      WHERE e.task_id = t.id
-       AND e.status = 'assigned'
-       AND t.claim_timeout_seconds IS NOT NULL
-       AND e.assigned_at + make_interval(secs => t.claim_timeout_seconds) < now()
-       AND NOT (
-            EXISTS (
-                SELECT 1 FROM workers w
-                 WHERE w.id = e.worker_id
-                   AND (
-                        {worker_recently_refused_sql("w.task_secrets_refused_at")}
-                        OR (CAST(:in_grace AS boolean)
-                            AND w.task_secrets_refused_at IS NOT NULL)
-                   )
-            )
-            AND {payload_declares_task_env_sql("t.payload")}
-       )
+       AND {_OVERDUE_ASSIGNED}
+       AND NOT ({_ASSIGNED_SECRETS_SHIELD})
     RETURNING t.id AS task_id
+    """
+)
+
+_COUNT_HELD_ASSIGNED_SQL = text(
+    f"""
+    SELECT count(*)
+      FROM task_executions e
+      JOIN tasks t ON t.id = e.task_id
+     WHERE {_OVERDUE_ASSIGNED}
+       AND {_ASSIGNED_SECRETS_SHIELD}
     """
 )
 
@@ -470,7 +487,15 @@ async def _count_expired_leases(engine: AsyncEngine) -> int:
         return int(result.scalar() or 0)
 
 
-async def _expire_assigned(engine: AsyncEngine, in_grace: bool = False) -> int:
+async def _count_held_assigned(engine: AsyncEngine) -> int:
+    # Log only: a separate read before `_expire_assigned`, so a concurrent poll
+    # can make the count differ from what the expire then holds.
+    async with engine.connect() as conn:
+        result = await conn.execute(_COUNT_HELD_ASSIGNED_SQL, {"in_grace": True})
+        return int(result.scalar_one())
+
+
+async def _expire_assigned(engine: AsyncEngine, *, in_grace: bool) -> int:
     closed = 0
     async with engine.begin() as conn:
         result = await conn.execute(_EXPIRE_ASSIGNED_SQL, {"in_grace": in_grace})
@@ -556,12 +581,12 @@ async def _run_once(
     while the server is down are skipped (offline by heartbeat, lease expiry,
     sticky pool relax), so as not to penalize healthy workers after a restart.
     `_expire_assigned` (claim timeout) and the artifact reconcile keep running;
-    inside the grace, the claim timeout does not expire the pre-assignments of
-    workers with a secret-refusal mark, whatever its age.
+    inside the grace, the claim timeout preserves the pre-assignments of
+    non-deleted workers whose refusal mark is recent relative to their last
+    heartbeat.
 
-    During the grace it also emits an observability signal: if there are held
-    expired leases (the ones the reclaim would take), it logs a WARNING so the
-    operator sees that the grace is protecting work in progress.
+    During the grace it logs WARNING counts for any held expired leases and
+    overdue pre-assignments protected by the secret-refusal mark.
     """
     if not in_grace:
         try:
@@ -592,6 +617,18 @@ async def _run_once(
                 )
         except Exception:
             logger.exception("housekeeping: count_expired_leases failed")
+
+        try:
+            held = await _count_held_assigned(engine)
+            if held:
+                logger.warning(
+                    "housekeeping: startup grace holding %d overdue preassigned execution(s) "
+                    "of workers refused task secrets (they expire after the grace "
+                    "unless the worker is refused again)",
+                    held,
+                )
+        except Exception:
+            logger.exception("housekeeping: count_held_assigned failed")
 
     try:
         n = await _expire_assigned(engine, in_grace=in_grace)
