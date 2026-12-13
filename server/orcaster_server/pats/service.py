@@ -96,6 +96,9 @@ class PatResolution:
     token_last_used_at: datetime | None = None
     # Token expiry (None = does not expire): whoami consumes it to warn in the CLI.
     token_expires_at: datetime | None = None
+    # Owner loaded by the same statement as the token (populated only in the OK
+    # state), so `require_pat_workspace` needs no second user query.
+    user: User | None = None
 
 
 def generate_pat_token() -> str:
@@ -154,8 +157,9 @@ async def mint_pat(
 async def resolve_pat(db: AsyncSession, token: str, *, record_use: bool = True) -> PatResolution:
     """Resolves a Bearer token to (user, workspace, role) or a failure state.
 
-    Order of the checks: unknown or revoked token, expired token and disabled
-    owner give `INVALID`; only then the membership (`NOT_MEMBER`). A disabled
+    The token and its owner are read in one JOIN. Order of the checks: unknown
+    token or missing owner, revoked token, expired token and disabled owner give
+    `INVALID`; only then the membership (`NOT_MEMBER`). A disabled
     owner who also stopped being a member gets `INVALID`, not `NOT_MEMBER`.
     Generic message for all invalidity modes (which check failed is not
     disclosed). A rejection writes nothing to the PAT. `last_used_at` is
@@ -169,11 +173,22 @@ async def resolve_pat(db: AsyncSession, token: str, *, record_use: bool = True) 
         return PatResolution(PatState.LEGACY_PREFIX)
     if not token or not token.startswith(PAT_TOKEN_PREFIX):
         return PatResolution(PatState.INVALID)
-    row = await db.execute(
-        select(PersonalAccessToken).where(PersonalAccessToken.token_hash == hash_token(token))
-    )
-    pat = row.scalar_one_or_none()
-    if pat is None or pat.revoked_at is not None:
+    # Token and owner in one statement (like `resolve_session`). The inner JOIN
+    # makes a missing owner indistinguishable from an unknown token. The
+    # `populate_existing` refreshes a `User` already in the identity map, so
+    # `disabled_at` is read from this statement, never from a stale object.
+    row = (
+        await db.execute(
+            select(PersonalAccessToken, User)
+            .join(User, User.id == PersonalAccessToken.user_id)
+            .where(PersonalAccessToken.token_hash == hash_token(token))
+            .execution_options(populate_existing=True)
+        )
+    ).one_or_none()
+    if row is None:
+        return PatResolution(PatState.INVALID)
+    pat, user = row
+    if pat.revoked_at is not None:
         return PatResolution(PatState.INVALID)
     now = datetime.now(UTC)
     if pat.expires_at is not None and pat.expires_at <= now:
@@ -183,10 +198,7 @@ async def resolve_pat(db: AsyncSession, token: str, *, record_use: bool = True) 
     # valid. It is evaluated on every request (no frozen data), so re-enabling the
     # user restores it. Same generic 401; the log (bounded per PAT and window)
     # carries the user and PAT ids, never the token.
-    disabled_at = (
-        await db.execute(select(User.disabled_at).where(User.id == pat.user_id))
-    ).scalar_one_or_none()
-    if disabled_at is not None:
+    if user.disabled_at is not None:
         _disabled_warning.hit(str(pat.id), pat.user_id, pat.id)
         return PatResolution(PatState.INVALID)
 
@@ -219,6 +231,7 @@ async def resolve_pat(db: AsyncSession, token: str, *, record_use: bool = True) 
         token_label=pat.label,
         token_last_used_at=previous_last_used_at,
         token_expires_at=pat.expires_at,
+        user=user,
     )
 
 

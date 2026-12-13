@@ -36,6 +36,12 @@ This project versions the system as a whole (server + client + CLI) under a sing
   (`begin`, then `complete` with a valid assertion) during a flood that would
   evict the victim's challenge without the `begin` rate limit. (#51)
 
+- PAT authentication reads the token and its owner in one statement and
+  reuses that user instead of loading it again after the commit. A missing or
+  disabled owner still gets the same generic 401, now also checked on the
+  user the request ends up with. Tokens keep working without configuration
+  changes and re-enabling a user restores them. (#50)
+
 ## [2.0.5] - 2026-12-13
 
 ### Added

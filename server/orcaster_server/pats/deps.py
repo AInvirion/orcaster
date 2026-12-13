@@ -33,7 +33,6 @@ from datetime import datetime
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orcaster_server.auth.models import User
 from orcaster_server.db import get_session
 from orcaster_server.pats.service import LEGACY_PAT_REJECTION_MESSAGE, PatState, resolve_pat
 from orcaster_server.workspaces.deps import WorkspaceContext
@@ -111,13 +110,16 @@ async def require_pat_workspace(
         )
     if resolution.state is PatState.NOT_MEMBER:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="not a workspace member")
-    # OK: persist the `last_used_at` that resolve_pat left pending.
-    await db.commit()
-    user = await db.get(User, resolution.user_id)
-    if user is None:  # pragma: no cover - FK CASCADE makes this almost impossible
+    # The owner was loaded by resolve_pat's JOIN (no second query). Guard it
+    # anyway: a missing or disabled owner gets the same generic 401.
+    user = resolution.user
+    if user is None or user.disabled_at is not None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="authentication required"
         )
+    # OK: persist the `last_used_at` that resolve_pat left pending. The session
+    # factory uses `expire_on_commit=False`, so `user` stays loaded after it.
+    await db.commit()
     return PatContext(
         user=user,
         workspace_id=resolution.workspace_id,
