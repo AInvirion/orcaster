@@ -8,6 +8,7 @@ while a new audit action exists, and the ORM model mirror.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import subprocess
@@ -54,6 +55,22 @@ _OLD_ACTIONS = (
     "revoke_share_token",
 )
 _OLD_TARGET_KINDS = ("worker", "task", "pat", "enrollment_token", "share_token")
+
+
+def test_old_sets_match_the_migration_that_built_them() -> None:
+    """The fixed 0055 lists are the sets 0048 created (no later migration up to
+    0055 touches these CHECKs). The downgrade test reads the CHECK that 0056's
+    own `downgrade()` rebuilds, so without this anchor a value added to 0048 but
+    not to 0056's copy would go unnoticed."""
+    path = SERVER_DIR / "orcaster_server/migrations/versions/0048_admin_actions_pause_share.py"
+    spec = importlib.util.spec_from_file_location("_mig0048", path)
+    assert spec is not None and spec.loader is not None
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+    assert len(set(_OLD_ACTIONS)) == len(_OLD_ACTIONS)
+    assert len(set(_OLD_TARGET_KINDS)) == len(_OLD_TARGET_KINDS)
+    assert _LITERAL_RE.findall(mig._ACTION_NEW) == list(_OLD_ACTIONS)
+    assert _LITERAL_RE.findall(mig._TARGET_NEW) == list(_OLD_TARGET_KINDS)
 
 
 def _alembic(args: list[str], url: str) -> subprocess.CompletedProcess:

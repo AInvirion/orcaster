@@ -162,10 +162,37 @@ async def test_worker_assigned_idx_serves_the_yield_max(migrated_db_url: str) ->
             got = [
                 (await conn.execute(text(_SQL_YIELD_MAX), {"w": w})).scalar_one() for w in workers
             ]
+
+            # Plan check with real statistics (#61 failed on an empty, unanalyzed
+            # table where costs were close): many rows for worker 1, then
+            # ANALYZE. The backward read of the index then wins by a wide margin,
+            # and a query change that stops it from using the index (a cast or a
+            # function on `assigned_at`) makes this fail.
+            await conn.execute(
+                text(
+                    "INSERT INTO task_executions "
+                    "(task_id, worker_id, status, attempt_index, assigned_at) "
+                    "SELECT :t, :w, 'failed', g, "
+                    "  timestamptz '2025-01-01 00:00:00+00' + g * interval '1 minute' "
+                    "FROM generate_series(10, 5009) AS g"
+                ),
+                {"t": task_id, "w": workers[1]},
+            )
+            await conn.execute(text("ANALYZE task_executions"))
+            await conn.execute(text("SET LOCAL enable_seqscan = off"))
+            await conn.execute(text("SET LOCAL enable_bitmapscan = off"))
+            plan = "\n".join(
+                (
+                    await conn.execute(
+                        text("EXPLAIN (COSTS OFF) " + _SQL_YIELD_MAX), {"w": workers[1]}
+                    )
+                ).scalars()
+            )
             await conn.rollback()
     finally:
         await engine.dispose()
 
+    assert f"Backward using {_INDEX}" in plan, plan
     assert got == [
         datetime(2026, 1, 5, tzinfo=UTC),
         datetime(2026, 2, 1, tzinfo=UTC),
