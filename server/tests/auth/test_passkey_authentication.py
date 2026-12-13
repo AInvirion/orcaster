@@ -1,3 +1,4 @@
+import contextlib
 import json
 import logging
 
@@ -265,6 +266,10 @@ _UNUSABLE_STORED_KEYS = {
     "no_key_type": cbor2.dumps({1: None, 3: -7, -2: _STORED_KEY_MARKER}),
     # Unknown key type; the library quotes it in its message: UnsupportedPublicKeyType.
     "unsupported_key_type": cbor2.dumps({1: _STORED_KEY_MARKER, 3: -7}),
+    # EC2 key on an unknown curve; registration accepts it: UnsupportedEC2Curve.
+    "unsupported_curve": cbor2.dumps(
+        {1: 2, 3: -7, -1: 99, -2: _STORED_KEY_MARKER.ljust(32, b"x"), -3: b"\x02" * 32}
+    ),
 }
 
 
@@ -291,6 +296,7 @@ def _assert_single_stored_key_error(records, exc_name: str) -> None:
     [
         ("no_key_type", "InvalidPublicKeyStructure"),
         ("unsupported_key_type", "UnsupportedPublicKeyType"),
+        ("unsupported_curve", "UnsupportedEC2Curve"),
     ],
 )
 async def test_unusable_stored_key_logs_error_with_db_ids(db_session, caplog, variant, exc_name):
@@ -677,12 +683,17 @@ async def _credential_row(db_session):
     return res.one()
 
 
-async def _wait_for_transaction_lock_waiter(db_session, task, timeout: float = 10.0) -> None:
-    """Wait until another backend of this database waits on a transaction lock.
+async def _wait_for_lock_waiter(db_session, holder_pid: int, task, timeout: float = 10.0) -> None:
+    """Wait until a backend is blocked by a lock that `holder_pid` holds.
 
-    Polls `pg_stat_activity` instead of sleeping a fixed time: the check is
+    Polls `pg_blocking_pids` instead of sleeping a fixed time: the check is
     ready as soon as the blocked UPDATE reaches the row lock, however slow
-    the machine. Fails with a clear message on timeout or if `task` ends first.
+    the machine. Only waits on `holder_pid` (the backend with the open
+    transaction) count, so a lock wait of another connection or test run on
+    the same database cannot end the wait early. The waiter is not matched by
+    its own pid: the session under test commits early and can change its
+    pooled connection. Fails with a clear message on timeout or if `task`
+    ends first.
     """
     import asyncio
 
@@ -693,10 +704,9 @@ async def _wait_for_transaction_lock_waiter(db_session, task, timeout: float = 1
         await db_session.rollback()
         waiting = await db_session.execute(
             text(
-                "SELECT count(*) FROM pg_stat_activity"
-                " WHERE pid <> pg_backend_pid() AND datname = current_database()"
-                " AND wait_event_type = 'Lock' AND wait_event = 'transactionid'"
-            )
+                "SELECT count(*) FROM pg_stat_activity WHERE :holder = ANY(pg_blocking_pids(pid))"
+            ),
+            {"holder": holder_pid},
         )
         if waiting.scalar_one() > 0:
             await db_session.rollback()
@@ -704,7 +714,7 @@ async def _wait_for_transaction_lock_waiter(db_session, task, timeout: float = 1
         if task.done():
             pytest.fail(f"the second login finished without waiting on the row lock: {task!r}")
         if loop.time() >= deadline:
-            pytest.fail(f"no backend waited on a transaction lock within {timeout}s")
+            pytest.fail(f"no backend waited on a lock of backend {holder_pid} within {timeout}s")
         await asyncio.sleep(0.01)
 
 
@@ -743,16 +753,26 @@ async def test_concurrent_logins_never_move_sign_count_backwards(db_session):
             await complete_authentication(s_high, CFG, challenge_id=cid_high, response=resp_high)
             == uid
         )
+        # The backend that holds the row lock (its transaction stays open).
+        high_pid = (await s_high.execute(text("SELECT pg_backend_pid()"))).scalar_one()
         # The 6 reads the old count (nobody has committed yet), verifies, and its
         # UPDATE waits for that lock.
         low = asyncio.create_task(
             complete_authentication(s_low, CFG, challenge_id=cid_low, response=resp_low)
         )
-        await _wait_for_transaction_lock_waiter(db_session, low)
-        assert not low.done()  # the mechanism: it is blocked on the lock, not finished
-        await s_high.commit()  # the 7 is stored
-        assert await low == uid  # the 6 login is still valid
-        await s_low.commit()  # and its UPDATE lands afterwards
+        try:
+            await _wait_for_lock_waiter(db_session, high_pid, low)
+            assert not low.done()  # the mechanism: it is blocked on the lock, not finished
+            await s_high.commit()  # the 7 is stored
+            assert await low == uid  # the 6 login is still valid
+            await s_low.commit()  # and its UPDATE lands afterwards
+        finally:
+            if not low.done():
+                # A failed wait must not leave the login pending on the lock.
+                await s_high.rollback()
+                low.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await low
 
     sign_count, last_used_at = await _credential_row(db_session)
     assert sign_count == 7

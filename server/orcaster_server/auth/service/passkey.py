@@ -347,8 +347,10 @@ async def complete_authentication(
         # Any other py_webauthn error comes from the stored credential (corrupt
         # or unsupported public key, key type, algorithm or curve): a server
         # data problem, not a client failure, so ERROR. Only the class name is
-        # logged: the library message may quote the decoded stored public key.
-        # The login still fails closed with the generic 401.
+        # logged: the library message may quote the decoded stored key, whose
+        # bytes the registering client chose, so it is not safe log text.
+        # The login still fails closed with the generic 401. A stored key that
+        # breaks the library in a non-WebAuthnException way takes the 500 below.
         logger.error(
             "passkey login: stored credential %s (user %s) cannot verify assertions: %s",
             cred.id,
