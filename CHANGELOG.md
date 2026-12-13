@@ -39,7 +39,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
   snapshot is terminal and a pre-assigned execution expired before it was
   claimed. After upgrading, the first housekeeping pass also closes stuck
   `dispatching` tasks whose current snapshot is already terminal and contains
-  an expired execution (#71).
+  an expired execution, whether a pre-assignment or a reclaimed lease expired
+  (#71).
 
 - The worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
   forms into every strict `task_env` task environment (task commands and venv

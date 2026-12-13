@@ -318,9 +318,9 @@ _LOCK_TASKS_AFTER_EXPIRY_SQL = text(
 #   the pool is explicit and finite. A closed task is not reopened.
 # - **Only an epoch with NO execution at all.** This bounds the work to one
 #   re-snapshot per epoch: as soon as it inserts rows, the epoch stops being a
-#   candidate. If those rows expire without completing, the task stays
-#   `dispatching`; recomputing the state of a task whose executions expired is a
-#   separate matter and is not handled here.
+#   candidate. If those rows expire without completing, `_expire_assigned`
+#   runs the close check and the task closes `failed` once the snapshot is
+#   terminal.
 # - **Outside the startup grace.** Inside the grace the workers are not marked
 #   offline (their heartbeat froze while the server was down), so
 #   `status='online'` does not mean "alive" and we would pre-assign to a dead

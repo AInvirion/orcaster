@@ -296,6 +296,12 @@ async def test_expire_assigned_past_claim_timeout(app_client, migrated_db_url: s
     )
     engine = create_async_engine(migrated_db_url)
     try:
+        # A dispatching count task: the expiry must not close it (expired is
+        # not terminal for count mode, its slot returns to the pool).
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE tasks SET status = 'dispatching' WHERE id = :t"), {"t": tid}
+            )
         n = await _expire_assigned(engine)
     finally:
         await engine.dispose()
@@ -309,7 +315,7 @@ async def test_expire_assigned_past_claim_timeout(app_client, migrated_db_url: s
     task = await _fetch_one(
         migrated_db_url, "SELECT status, outcome, completed_at FROM tasks WHERE id = :t", {"t": tid}
     )
-    assert tuple(task) == ("queued", None, None)
+    assert tuple(task) == ("dispatching", None, None)
 
 
 @pytest.mark.asyncio

@@ -2592,7 +2592,9 @@ Upgrade the server first, then the workers one at a time:
    startup (`STARTUP_GRACE_SECONDS`) the server does not expire leases. What
    can be lost is the closing of a task that finishes right while the server is
    down: the worker retries the report for about 8 s and then gives up, and the
-   task returns to the queue when its lease expires.
+   execution expires with its lease. A `count` task returns to the queue; an
+   `all-available` task closes **failed** once the rest of its snapshot is
+   terminal.
 2. **Then each worker, one at a time.** For each worker:
    1. Pause it from the dashboard (**Pause**) and wait until it has **no task
       in progress**. `install-release.sh` recreates the container, and on
