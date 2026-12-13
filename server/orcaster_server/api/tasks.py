@@ -60,6 +60,11 @@ from orcaster_server.worker_auth import require_worker_by_key
 
 logger = logging.getLogger(__name__)
 
+# Plain ints: Starlette renamed 413/422 constants (deprecating the old names) in
+# 0.48, but fastapi>=0.128 still permits older Starlette that lacks the new names.
+_HTTP_422_UNPROCESSABLE = 422
+_HTTP_413_TOO_LARGE = 413
+
 router = APIRouter(prefix="/v1/tasks", tags=["tasks"])
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
@@ -698,14 +703,14 @@ async def task_upload_artifacts(
             rel_path = validate_rel_path(rel_path_raw)
         except InvalidRelPath as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=_HTTP_422_UNPROCESSABLE,
                 detail=f"invalid artifact rel_path: {rel_path_raw!r}",
             ) from exc
 
         size = _part_size(upload)
         if size > app_settings.artifact_max_file_bytes:
             raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                status_code=_HTTP_413_TOO_LARGE,
                 detail=f"artifact {rel_path!r} exceeds per-file limit",
             )
         parts.append(
@@ -764,12 +769,12 @@ async def task_upload_artifacts(
         new_total = running_total - existing_size + part["size"]
         if new_count > app_settings.artifact_max_count:
             raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                status_code=_HTTP_413_TOO_LARGE,
                 detail="artifact count limit exceeded for this execution",
             )
         if new_total > app_settings.artifact_max_total_bytes:
             raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                status_code=_HTTP_413_TOO_LARGE,
                 detail="artifact total size limit exceeded for this execution",
             )
         running_count = new_count
@@ -840,7 +845,7 @@ async def task_upload_artifacts(
                 # stage already cleaned up its .tmp.
                 discard_staged(staged)
                 raise HTTPException(
-                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    status_code=_HTTP_413_TOO_LARGE,
                     detail=f"artifact {item['rel_path']!r} exceeds per-file limit",
                 ) from exc
             except NoSpaceLeft as exc:
