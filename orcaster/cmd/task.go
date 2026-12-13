@@ -990,7 +990,11 @@ func printTaskDetail(out io.Writer, d *api.TaskDetail) {
 		if e.FinishedAt != nil && !e.FinishedAt.IsZero() {
 			finished = e.FinishedAt.Format("2006-01-02 15:04:05")
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\n", e.AttemptIndex, e.WorkerID, e.Status, exit, finished, e.ID)
+		executionID := e.ID
+		if executionID == "" { // older server without executions[].id
+			executionID = "-"
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\n", e.AttemptIndex, e.WorkerID, e.Status, exit, finished, executionID)
 	}
 	_ = w.Flush()
 }

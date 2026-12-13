@@ -13,6 +13,12 @@ This project versions the system as a whole (server + client + CLI) under a sing
   returns `413`, the worker splits the batch in order and logs any event that
   is still rejected on its own before continuing the drain (#43).
 
+- `GET /api/v1/tasks/{id}/output` without `attempt` (and `orcaster task output
+  <id>`) now serves the most recently assigned execution across workers,
+  instead of the highest per-worker `attempt_index`. `?attempt=N` keeps its
+  per-worker meaning. `GET /api/v1/tasks/{id}` adds an `id` to each execution,
+  and `orcaster task get` shows it for use with `task output --execution`. (#64)
+
 ## [2.0.3] - 2026-12-12
 
 ### Fixed
@@ -64,10 +70,6 @@ This project versions the system as a whole (server + client + CLI) under a sing
   path or credentials now fails startup. Startup logs a warning when the RP ID is
   neither the `WEBAUTHN_ORIGIN` host nor a parent domain of it. `idna` is now a
   direct server dependency. (#86)
-
-- `orcaster task output <id>` now defaults to the most recently assigned
-  execution across workers. `orcaster task get` shows execution UUIDs for use
-  with `task output --execution`. (#64)
 
 - The worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
   forms into every strict `task_env` task environment (task commands and venv

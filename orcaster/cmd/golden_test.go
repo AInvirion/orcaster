@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/AInvirion/orcaster/orcaster/internal/api"
@@ -585,4 +586,19 @@ func TestGoldenInsightsFailuresEmpty(t *testing.T) {
 	var buf bytes.Buffer
 	printFailures(&buf, resp)
 	assertGolden(t, "insights_failures_empty", buf.Bytes())
+}
+
+// An older server without executions[].id must show "-", not an empty column.
+func TestTaskGetExecutionIDMissing(t *testing.T) {
+	detail := &api.TaskDetail{Executions: []api.TaskExecutionSummary{
+		{WorkerID: "w-old", Status: "completed", AttemptIndex: 1},
+	}}
+	var buf bytes.Buffer
+	printTaskDetail(&buf, detail)
+	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
+	last := strings.Fields(lines[len(lines)-1])
+	// ATTEMPT WORKER STATUS EXIT FINISHED EXECUTION-ID: six columns, last is "-".
+	if len(last) != 6 || last[5] != "-" {
+		t.Errorf("execution row = %q, want 6 columns ending in \"-\"\n%s", last, buf.String())
+	}
 }

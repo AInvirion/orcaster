@@ -583,8 +583,8 @@ async def get_task_output(
 ) -> StreamingResponse:
     """Output (stdout/stderr log) of an execution of the task.
 
-    Without `attempt` it serves the latest assignment (missing timestamps sort
-    last and the largest execution UUID breaks ties). `attempt` is the 1-based
+    Without `attempt` it serves the latest assignment (the largest
+    execution UUID breaks ties on equal `assigned_at`). `attempt` is the 1-based
     index on a worker. If several workers match, the largest UUID wins. Use
     `GET /api/v1/executions/{execution_id}/output` to select a specific execution.
     Use `format=text` (default) for the raw log or `jsonl` for one event per line.

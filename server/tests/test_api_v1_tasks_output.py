@@ -128,8 +128,12 @@ async def test_output_text_latest_attempt(app_client: AsyncClient) -> None:
     token, _ = await mint_pat_via_app()
     task_id = await _create_task(app_client, token)
     w = await _seed_worker_default()
-    e1 = await _seed_execution(task_id, w, attempt=1)
-    e2 = await _seed_execution(task_id, w, attempt=2)
+    e1 = await _seed_execution(
+        task_id, w, attempt=1, assigned_at=datetime(2026, 6, 1, 0, 1, tzinfo=UTC)
+    )
+    e2 = await _seed_execution(
+        task_id, w, attempt=2, assigned_at=datetime(2026, 6, 1, 0, 2, tzinfo=UTC)
+    )
     await _insert_output_events(e1, [(1, "stdout", "old\n")])
     await _insert_output_events(e2, [(1, "stdout", "one\n"), (2, "stderr", "two\n")])
 
