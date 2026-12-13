@@ -515,6 +515,30 @@ EOF
     assert_out "$out" "not enrolled: 2"
 }
 
+@test "run-fleet: a token declared only in EXTRA_ENV counts as a credential (no probe, no abort)" {
+    # EXTRA_ENV is stamped after the token line and podman keeps the last
+    # value, so the worker enrolls with it. The pre-flight must agree.
+    empty_token_setup_env
+    echo "EXTRA_ENV='ORCH_ENROLLMENT_TOKEN=extra-tok'" >> "$ENV_FILE_OVERRIDE"
+    export ENROLL_CHECK="false"
+    export ENROLL_WAIT=0
+    run bash "$SCRIPT"
+    refute_out "$output" "have no credentials"
+    [ "$(grep -c 'make .*up client N=' "$CALLS")" -eq 3 ]
+}
+
+@test "run-fleet: a blank token in env.N is not a credential (pre-flight aborts)" {
+    empty_token_setup_env
+    export ENROLL_CHECK="false"
+    for i in 1 2 3; do
+        printf 'ORCH_ENROLLMENT_TOKEN=\r\n' > "$CONFIG_DIR/env.$i"
+    done
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "have no credentials"
+    ! grep -q 'make .*up client N=' "$CALLS"
+}
+
 @test "run-fleet: an empty ORCH_API_KEY line does not hide a worker without credentials" {
     empty_token_setup_env
     unset ENROLL_CHECK

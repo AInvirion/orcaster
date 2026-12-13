@@ -155,9 +155,10 @@ fi
 # The worker accepts two sources only (client/src/orcaster_worker/main.py,
 # `ensure_credentials`): a state.json with worker_id and api_key in its volume,
 # or ORCH_ENROLLMENT_TOKEN. It never reads ORCH_API_KEY, so that line in env.N
-# is not a credential. The token is the one stamp_worker_env is about to write
-# (setup.env, or the previous one in env.N), so this reaches the same verdict
-# as reading the stamped file. state.json is probed ONLY when there is no
+# is not a credential. The token is the one the worker will see after
+# stamp_worker_env (setup.env, or the previous one in env.N, or a later one in
+# EXTRA_ENV, which wins with podman's last-wins --env-file), so this reaches the
+# same verdict as the worker reading the stamped file. state.json is probed ONLY when there is no
 # token, so podman is not touched when not needed; it goes through
 # $ENROLL_CHECK, the same probe (and the same test seam) as step 2/2.
 #
@@ -168,7 +169,7 @@ fi
 no_creds=""
 for i in $(seq 1 "$WORKER_COUNT"); do
     env_file="$(worker_envfile "$i" "$CONFIG_DIR")"
-    if [ -n "$(effective_enrollment_token "$ORCH_ENROLLMENT_TOKEN" "$env_file")" ]; then
+    if [ -n "$(effective_enrollment_token "$ORCH_ENROLLMENT_TOKEN" "$env_file" "$EXTRA_ENV")" ]; then
         continue
     fi
     # shellcheck disable=SC2086 # intentional word-split of ENROLL_CHECK

@@ -612,16 +612,25 @@ should_bootstrap() {
     fi
 }
 
-# The ORCH_ENROLLMENT_TOKEN that stamp_worker_env leaves in env_path: the
-# token passed in when it is non-empty, otherwise the previous one in the file
-# (first occurrence, same read as stamp_worker_env). Lets run-fleet.sh decide
-# whether a worker has a token BEFORE stamping or restarting anything. Prints
-# the token; callers only test it for emptiness and never echo it.
+# The ORCH_ENROLLMENT_TOKEN the worker will see once stamp_worker_env writes
+# env_path: the token passed in when it is non-empty, otherwise the previous
+# one in the file (first occurrence, same read as stamp_worker_env). EXTRA_ENV
+# is stamped AFTER that line and podman's --env-file keeps the last value, so
+# an ORCH_ENROLLMENT_TOKEN declared in extra (last occurrence) wins over both.
+# Surrounding whitespace and CR are stripped, as podman does (TrimSpace): a
+# token made only of blanks or a CR is empty for the worker. Lets run-fleet.sh
+# decide whether a worker has a token BEFORE stamping or restarting anything.
+# Prints the token; callers only test it for emptiness and never echo it.
 effective_enrollment_token() {
-    local token="$1" env_path="$2"
+    local token="$1" env_path="$2" extra="${3:-}"
     if [ -z "$token" ] && [ -f "$env_path" ]; then
         token="$(sed -n 's/^ORCH_ENROLLMENT_TOKEN=//p' "$env_path" | head -n1)"
     fi
+    if printf '%s\n' "$extra" | grep -qE '^[[:space:]]*ORCH_ENROLLMENT_TOKEN='; then
+        token="$(printf '%s\n' "$extra" | sed -n 's/^[[:space:]]*ORCH_ENROLLMENT_TOKEN=//p' | tail -n1)"
+    fi
+    token="${token#"${token%%[![:space:]]*}"}"
+    token="${token%"${token##*[![:space:]]}"}"
     printf '%s' "$token"
 }
 
