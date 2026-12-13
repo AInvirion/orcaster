@@ -24,7 +24,12 @@ from pydantic import ValidationError
 from starlette.requests import Request
 
 from orcaster_server.auth.origin import same_origin
-from orcaster_server.config import Settings, canonical_origin
+from orcaster_server.config import (
+    Settings,
+    canonical_origin,
+    canonical_rp_id,
+    webauthn_rp_id_mismatch,
+)
 
 # (value written by the operator, canonical origin sent by the browser)
 NORMALIZED = [
@@ -145,3 +150,132 @@ def test_canonical_origin_is_idempotent() -> None:
     """Normalizing an already canonical value does not change it."""
     for _, expected in NORMALIZED:
         assert canonical_origin(expected, env_name="WEBAUTHN_ORIGIN") == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://Bücher.Example",
+        "https://bücher.example",
+        "https://xn--bcher-kva.example",
+        "https://XN--BCHER-KVA.example:443/",
+    ],
+)
+def test_internationalized_host_becomes_punycode(value: str) -> None:
+    """Unicode and punycode spellings give the origin a browser sends."""
+    assert canonical_origin(value, env_name="WEBAUTHN_ORIGIN") == "https://xn--bcher-kva.example"
+
+
+def test_internationalized_host_keeps_port_and_non_transitional_sharp_s() -> None:
+    """UTS 46 non-transitional: `ß` is kept (punycode), not mapped to `ss`."""
+    assert (
+        canonical_origin("http://Faß.de:8080", env_name="WEBAUTHN_ORIGIN")
+        == "http://xn--fa-hia.de:8080"
+    )
+
+
+def test_internationalized_host_matches_browser_origin(monkeypatch) -> None:
+    monkeypatch.setenv("WEBAUTHN_ORIGIN", "https://bücher.example")
+    settings = Settings()
+    assert same_origin(_post_from("https://xn--bcher-kva.example"), settings.webauthn_origin)
+
+
+@pytest.mark.parametrize("value", ["https://ü..example", "https://-ü.example"])
+def test_unconvertible_unicode_host_is_refused(monkeypatch, value: str) -> None:
+    with pytest.raises(ValueError, match="WEBAUTHN_ORIGIN"):
+        canonical_origin(value, env_name="WEBAUTHN_ORIGIN")
+    monkeypatch.setenv("WEBAUTHN_ORIGIN", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()
+    assert "WEBAUTHN_ORIGIN" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("value", ["https://host?", "https://host#"])
+def test_empty_query_or_fragment_is_dropped(value: str) -> None:
+    """An empty `?` or `#` is accepted and dropped (`urlsplit` reports it absent)."""
+    assert canonical_origin(value, env_name="WEBAUTHN_ORIGIN") == "https://host"
+
+
+# --- WEBAUTHN_RP_ID (#86) -----------------------------------------------------
+
+
+def test_webauthn_rp_id_default() -> None:
+    assert Settings().webauthn_rp_id == "localhost"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("orcaster.example.com", "orcaster.example.com"),
+        ("  Orcaster.Example.COM. ", "orcaster.example.com"),
+        ("bücher.example", "xn--bcher-kva.example"),
+        ("Bücher.Example", "xn--bcher-kva.example"),
+        ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+        ("faß.de", "xn--fa-hia.de"),
+        # U+3002 maps to "." only during the conversion: no trailing dot may remain.
+        ("example.com\u3002", "example.com"),
+        ("bücher.example\u3002", "xn--bcher-kva.example"),
+    ],
+)
+def test_webauthn_rp_id_canonical_at_load(monkeypatch, value: str, expected: str) -> None:
+    """The RP ID uses the same ASCII form as the origin host, so the rpIdHash matches."""
+    monkeypatch.setenv("WEBAUTHN_RP_ID", value)
+    assert Settings().webauthn_rp_id == expected
+    assert canonical_rp_id(expected) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "   ",
+        "https://orcaster.example.com",
+        "orcaster.example.com:443",
+        "orcaster.example.com/login",
+        "user@orcaster.example.com",
+        "ü..example",
+        "-ü.example",
+    ],
+)
+def test_webauthn_rp_id_refused_at_load(monkeypatch, value: str) -> None:
+    monkeypatch.setenv("WEBAUTHN_RP_ID", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()
+    assert "WEBAUTHN_RP_ID" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("rp_id", "origin"),
+    [
+        ("localhost", "http://localhost:8000"),
+        ("orcaster.example.com", "https://orcaster.example.com"),
+        ("example.com", "https://orcaster.example.com"),
+        ("bücher.example", "https://login.bücher.example"),
+    ],
+)
+def test_rp_id_matching_the_origin_has_no_mismatch(monkeypatch, rp_id: str, origin: str) -> None:
+    monkeypatch.setenv("WEBAUTHN_RP_ID", rp_id)
+    monkeypatch.setenv("WEBAUTHN_ORIGIN", origin)
+    s = Settings()
+    assert webauthn_rp_id_mismatch(s.webauthn_rp_id, s.webauthn_origin) is None
+
+
+@pytest.mark.parametrize(
+    ("rp_id", "origin"),
+    [
+        ("localhost", "http://127.0.0.1:8000"),
+        ("orcaster.example.com", "https://example.com"),
+        ("ample.com", "https://example.com"),
+        ("other.example", "https://orcaster.example.com"),
+    ],
+)
+def test_rp_id_not_serving_the_origin_is_reported_but_starts(
+    monkeypatch, rp_id: str, origin: str
+) -> None:
+    """A mismatch is reported (a startup WARNING), never a startup error."""
+    monkeypatch.setenv("WEBAUTHN_RP_ID", rp_id)
+    monkeypatch.setenv("WEBAUTHN_ORIGIN", origin)
+    s = Settings()
+    problem = webauthn_rp_id_mismatch(s.webauthn_rp_id, s.webauthn_origin)
+    assert problem is not None
+    assert "WEBAUTHN_RP_ID" in problem and "WEBAUTHN_ORIGIN" in problem

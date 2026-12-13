@@ -31,6 +31,9 @@ dependencies = [
     "cryptography>=50,<52",
     "jinja2>=3.1",
     "webauthn>=2.5",
+    # WEBAUTHN_ORIGIN / WEBAUTHN_RP_ID: UTS 46 conversion of internationalized
+    # domains (the stdlib codec is IDNA 2003). 3.7 fixes CVE-2024-3651.
+    "idna>=3.7",
     "python-multipart>=0.0.20",
 ]
 
