@@ -339,6 +339,13 @@ class Settings(BaseSettings):
     artifact_indicator_sync_status_path: str = Field(
         default="", alias="ARTIFACT_INDICATOR_SYNC_STATUS_PATH"
     )
+    # Comma-separated workspace slugs whose artifacts feed the sync destination.
+    # Empty (default) => the sync status (uploaded, commit, push time) is shown in
+    # every workspace. Set => only the listed workspaces see it; the others see
+    # only the produced count and the status file is not read for them.
+    artifact_indicator_sync_workspaces: str = Field(
+        default="", alias="ARTIFACT_INDICATOR_SYNC_WORKSPACES"
+    )
 
     @field_validator("webauthn_origin", mode="after")
     @classmethod
@@ -370,6 +377,19 @@ class Settings(BaseSettings):
                 f"ARTIFACT_UPLOAD_OVERHEAD_BYTES={self.artifact_upload_overhead_bytes}"
             )
         return self
+
+    @property
+    def artifact_indicator_sync_workspace_slugs(self) -> frozenset[str]:
+        """Slugs from `ARTIFACT_INDICATOR_SYNC_WORKSPACES`, trimmed, lowercased
+        (workspace slugs are always lowercase), empties dropped.
+
+        An empty set means no scoping: every workspace sees the sync status.
+        """
+        return frozenset(
+            slug.strip().lower()
+            for slug in self.artifact_indicator_sync_workspaces.split(",")
+            if slug.strip()
+        )
 
     @property
     def max_artifact_upload_body_bytes(self) -> int:

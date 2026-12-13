@@ -3123,6 +3123,23 @@ async def admin_storage_partial(
     )
 
 
+_SQL_WORKSPACE_SLUG = text("SELECT slug FROM workspaces WHERE id = :workspace_id")
+
+
+async def _workspace_sees_sync_status(session: AsyncSession, workspace_id: str) -> bool:
+    """True if the workspace may see the global sync status in the indicator.
+
+    Empty ARTIFACT_INDICATOR_SYNC_WORKSPACES => every workspace (no scoping).
+    """
+    allowed = settings.artifact_indicator_sync_workspace_slugs
+    if not allowed:
+        return True
+    slug = (
+        await session.execute(_SQL_WORKSPACE_SLUG, {"workspace_id": workspace_id})
+    ).scalar_one_or_none()
+    return slug in allowed
+
+
 # auth: gated by require_workspace (session + membership); role-based authz (owner/member) TODO
 @router.get("/artifact-indicator")
 async def admin_artifact_indicator_partial(
@@ -3149,9 +3166,12 @@ async def admin_artifact_indicator_partial(
 
     # uploaded = what was actually uploaded to the sync destination.
     # Failure-tolerant read: missing/corrupt status => None => the template
-    # shows only `produced`. Never 500. Scoping: produced is per-workspace,
-    # uploaded is global (a single corpus).
-    status = read_sync_status(settings.artifact_indicator_sync_status_path)
+    # shows only `produced`. Never 500. Scoping: produced is per-workspace;
+    # the sync status is global, so when ARTIFACT_INDICATOR_SYNC_WORKSPACES is
+    # set only the listed workspaces see it (the file is not read for others).
+    status = None
+    if await _workspace_sees_sync_status(session, ctx.workspace_id):
+        status = read_sync_status(settings.artifact_indicator_sync_status_path)
 
     return templates.TemplateResponse(
         request,

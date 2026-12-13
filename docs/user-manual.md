@@ -1468,7 +1468,14 @@ refresh on their own:
   until space is freed.
 - When the feature is enabled, an **artifacts** indicator with the counted
   artifacts: **Produced** and **Uploaded**. It is off unless the administrator
-  configures it.
+  configures it. **Produced** counts the artifacts of the active workspace.
+  **Uploaded** and the sync detail come from one server-wide sync status. By
+  default every workspace sees them. If the administrator sets
+  `ARTIFACT_INDICATOR_SYNC_WORKSPACES` (a comma-separated list of workspace
+  slugs, for example `default,research`), only the listed workspaces see
+  **Uploaded** and the sync detail; the other workspaces see only
+  **Produced**. Slugs are case-insensitive; unknown slugs and extra spaces
+  are ignored.
 
 ### Reading the Workers panel
 
