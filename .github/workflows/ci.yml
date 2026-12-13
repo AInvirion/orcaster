@@ -320,6 +320,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: ShellCheck setup scripts
+        # Keep style findings enabled for SC2006 in the Caddyfile heredoc.
+        run: |
+          shellcheck --version
+          shellcheck -x -P SCRIPTDIR --severity=style setup-scripts/debian13/*.sh setup-scripts/debian13-worker/*.sh
+          # Self-check (#45): a backtick in the unquoted Caddyfile heredoc must
+          # fail this step. If it does not, the check above is too weak.
+          probe="$RUNNER_TEMP/06-caddy-probe.sh"
+          sed '/^cat > "\$caddyfile_tmp" <<EOF$/a # probe `true`' setup-scripts/debian13/06-caddy.sh > "$probe"
+          grep -Fq '# probe `true`' "$probe"
+          if shellcheck -x -P setup-scripts/debian13 --severity=style "$probe" >/dev/null; then
+            echo "ShellCheck did not report a backtick in the Caddyfile heredoc" >&2
+            exit 1
+          fi
+
       - name: Install uv for the release wheel tests
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -385,6 +400,7 @@ jobs:
       - name: setup-scripts/debian13
         env:
           REAL_CADDY: ${{ runner.temp }}/caddy-2.11.9/caddy
+          CADDY_VALIDATION_IMAGE: docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
           ORCASTER_REQUIRE_REAL_CADDY: "1"
           ORCASTER_SERVER_PYTHON: ${{ github.workspace }}/server/.venv/bin/python
         run: bats setup-scripts/debian13/tests

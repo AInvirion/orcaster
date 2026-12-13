@@ -218,7 +218,7 @@ cmd_migrate_static() {
     fi
     # Empty except for the shim (if it is the versioned one): anything else is a leftover.
     if [ -e "$old" ] && [ "$DRY_RUN" -eq 0 ] \
-        && find "$old" -mindepth 1 -not -path "$old/__init__.py" -print -quit | grep -q .; then
+        && find "$old" -mindepth 1 -not -path "$old/__init__.py" -print -quit | grep . >/dev/null; then
         die "$old was not left empty after the migration; check it by hand."
     fi
     ok "Migration from $other to $pkg: $moved host file(s)."

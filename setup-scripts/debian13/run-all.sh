@@ -28,7 +28,7 @@ done
 
 # Validate the configuration before touching the system.
 load_env
-printf "\n${_C_BLUE}=== orcaster deployment · Debian 13 ===${_C_RST}\n"
+printf '\n%b=== orcaster deployment · Debian 13 ===%b\n' "$_C_BLUE" "$_C_RST"
 echo   "    domain:     $DOMAIN"
 echo   "    install:    $INSTALL_DIR"
 echo   "    db:         $DB_NAME (user $DB_USER)"
@@ -57,7 +57,7 @@ for entry in "${SCRIPTS[@]}"; do
     bash "$SCRIPT_DIR/$script"
 done
 
-printf "\n${_C_GREEN}=== Deployment complete ===${_C_RST}\n"
+printf '\n%b=== Deployment complete ===%b\n' "$_C_GREEN" "$_C_RST"
 echo "Dashboard:  https://$DOMAIN"
 echo "API docs:   https://$DOMAIN/docs (requires login in the dashboard)"
 echo "Server public key (copy it to each worker as server-ed25519.pub):"
