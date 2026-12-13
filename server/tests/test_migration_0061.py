@@ -4,7 +4,8 @@ The fairness-yield of `_SQL_POLL_CLAIM_OPEN_LOCK` compares two
 `max(assigned_at)` values per worker. Without an index that starts with
 `(worker_id, assigned_at)`, Postgres scans all executions of each worker on
 every idle poll. Checks up (the index exists at head with both columns in order
-and no WHERE), that the yield's `max()` uses it, down (it disappears when going
+and no WHERE), that its catalog shape lets the yield's `max()` read it
+backward, down (it disappears when going
 back to 0060 without touching `te_worker_idx`) and the ORM model mirror.
 """
 
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -78,34 +80,111 @@ async def test_migration_0061_up_and_down(migrated_db_url: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("clean_db_for_downgrade")
-async def test_max_assigned_at_of_the_yield_uses_the_index(migrated_db_url: str) -> None:
-    """The per-worker `max(assigned_at)` is resolved by reading the index from the end.
+async def test_worker_assigned_idx_serves_the_yield_max(migrated_db_url: str) -> None:
+    """The index can answer the yield's per-worker `max(assigned_at)` by itself.
 
-    With few rows the planner prefers a seq scan on cost, so seq and bitmap
-    scans are turned off: what is validated is that a path through
-    `te_worker_assigned_idx` exists. Without the index the planner falls back to
-    `te_worker_idx`, which is not ordered by `assigned_at` and forces reading
-    all of the worker's rows.
+    Checked from the catalog, not from `EXPLAIN`: with close costs the planner
+    may pick another index (#61), so the plan text is not a stable signal. What
+    makes a backward Index Only Scan possible is a valid, non-partial b-tree
+    whose leading key columns are exactly `worker_id, assigned_at`, in that
+    order. The query itself is also run against several workers to pin the value
+    it must return.
     """
-    engine = create_async_engine(migrated_db_url)
+    url = migrated_db_url
+    engine = create_async_engine(url)
     try:
         async with engine.begin() as conn:
-            worker_id = (
+            meta = (
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT am.amname, i.indisvalid, i.indpred IS NULL AS full_index, "
+                            "  i.indnkeyatts, "
+                            "  array(SELECT a.attname::text "
+                            "        FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) "
+                            "        JOIN pg_attribute a "
+                            "          ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
+                            "        ORDER BY k.ord) AS cols "
+                            "FROM pg_index i "
+                            "JOIN pg_class c ON c.oid = i.indexrelid "
+                            "JOIN pg_am am ON am.oid = c.relam "
+                            "WHERE c.relname = :n AND i.indrelid = 'task_executions'::regclass"
+                        ),
+                        {"n": _INDEX},
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            assert meta["amname"] == "btree", meta
+            assert meta["indisvalid"], meta
+            assert meta["full_index"], meta
+            assert meta["indnkeyatts"] == 2, meta
+            assert list(meta["cols"]) == ["worker_id", "assigned_at"], meta
+
+            workers = [
+                (
+                    await conn.execute(
+                        text(
+                            "INSERT INTO workers (workspace_id, api_key_hash, hostname, os, arch) "
+                            "VALUES (:ws, :h, :h, 'linux', 'x86_64') RETURNING id"
+                        ),
+                        {"ws": DEFAULT_WORKSPACE_ID, "h": f"mig0061-{n}"},
+                    )
+                ).scalar_one()
+                for n in range(2)
+            ]
+            task_id = (
                 await conn.execute(
                     text(
-                        "INSERT INTO workers (workspace_id, api_key_hash, hostname, os, arch) "
-                        "VALUES (:ws, 'mig0061-hash', 'mig0061-host', 'linux', 'x86_64') "
-                        "RETURNING id"
+                        "INSERT INTO tasks (workspace_id, signature) "
+                        "VALUES (:ws, '\\x00'::bytea) RETURNING id"
                     ),
                     {"ws": DEFAULT_WORKSPACE_ID},
                 )
             ).scalar_one()
+            # Worker 0: three executions out of order; worker 1: a later one
+            # that must not leak into worker 0's max.
+            for worker, attempt, assigned in (
+                (workers[0], 1, datetime(2026, 1, 2, tzinfo=UTC)),
+                (workers[0], 2, datetime(2026, 1, 5, tzinfo=UTC)),
+                (workers[0], 3, datetime(2026, 1, 3, tzinfo=UTC)),
+                (workers[1], 1, datetime(2026, 2, 1, tzinfo=UTC)),
+            ):
+                await conn.execute(
+                    text(
+                        "INSERT INTO task_executions "
+                        "(task_id, worker_id, status, attempt_index, assigned_at) "
+                        "VALUES (:t, :w, 'failed', :a, :at)"
+                    ),
+                    {"t": task_id, "w": worker, "a": attempt, "at": assigned},
+                )
+            got = [
+                (await conn.execute(text(_SQL_YIELD_MAX), {"w": w})).scalar_one() for w in workers
+            ]
+
+            # Plan check with real statistics (#61 failed on an empty, unanalyzed
+            # table where costs were close): many rows for worker 1, then
+            # ANALYZE. The backward read of the index then wins by a wide margin,
+            # and a query change that stops it from using the index (a cast or a
+            # function on `assigned_at`) makes this fail.
+            await conn.execute(
+                text(
+                    "INSERT INTO task_executions "
+                    "(task_id, worker_id, status, attempt_index, assigned_at) "
+                    "SELECT :t, :w, 'failed', g, "
+                    "  timestamptz '2025-01-01 00:00:00+00' + g * interval '1 minute' "
+                    "FROM generate_series(10, 5009) AS g"
+                ),
+                {"t": task_id, "w": workers[1]},
+            )
+            await conn.execute(text("ANALYZE task_executions"))
             await conn.execute(text("SET LOCAL enable_seqscan = off"))
             await conn.execute(text("SET LOCAL enable_bitmapscan = off"))
             plan = "\n".join(
                 (
                     await conn.execute(
-                        text("EXPLAIN (COSTS OFF) " + _SQL_YIELD_MAX), {"w": worker_id}
+                        text("EXPLAIN (COSTS OFF) " + _SQL_YIELD_MAX), {"w": workers[1]}
                     )
                 ).scalars()
             )
@@ -113,8 +192,11 @@ async def test_max_assigned_at_of_the_yield_uses_the_index(migrated_db_url: str)
     finally:
         await engine.dispose()
 
-    assert f"Index Only Scan Backward using {_INDEX}" in plan, plan
-    assert "Limit" in plan, plan
+    assert f"Backward using {_INDEX}" in plan, plan
+    assert got == [
+        datetime(2026, 1, 5, tzinfo=UTC),
+        datetime(2026, 2, 1, tzinfo=UTC),
+    ]
 
 
 def test_model_declares_te_worker_assigned_idx() -> None:

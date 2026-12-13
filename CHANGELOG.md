@@ -7,6 +7,14 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Fixed
+
+- Migration tests: the 0056 test now upgrades with one pre-existing audit row
+  for each old action and `target_kind` and checks that the downgrade refuses
+  to run while a `deliver_task_secrets` row exists. The 0061 index test checks
+  the index from the catalog and the yield query result instead of the
+  planner's chosen plan, which made it flaky. (#22, #61)
+
 ## [2.0.5] - 2026-12-13
 
 ### Added
