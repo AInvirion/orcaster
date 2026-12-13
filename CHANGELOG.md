@@ -44,6 +44,13 @@ This project versions the system as a whole (server + client + CLI) under a sing
   passes this step; the docs, `setup.env.example` and the final
   `cloud-init-worker.sh` banner now say so. (#30)
 
+- The dashboard new-task form no longer repeats a typed **Environment
+  variables** line in its error: the client-side `ORCH_` pre-filter, which wrote
+  the whole line (possibly a `NAME=value` with a secret) into the field error, is
+  removed. The form sends the lines and shows the server `422`, which names only
+  the position (`payload.task_env[N]`) and applies the server order (known token
+  prefix, then name shape, then `ORCH_`). (#24)
+
 ## [2.0.3] - 2026-12-12
 
 ### Fixed

@@ -3027,11 +3027,12 @@
       }
     }
 
-    // Per-task isolation — client-side parsing + validation. Appending to
-    // the payload happens further below (after building it); here we only
-    // accumulate errors because the errors block cuts off before assembling
-    // the payload. The server rejects ORCH_ names with 422; we warn before
-    // sending.
+    // Per-task isolation — client-side parsing only. Appending to the payload
+    // happens further below (after building it). The Environment variables
+    // lines are NOT validated here: the server checks each entry (token prefix,
+    // then name shape, then ORCH_) and answers a 422 that names only the index
+    // (`payload.task_env[N]`), which the result line shows. A client-side message
+    // must never repeat a line: it may be a NAME=value carrying a secret.
     let isolationEnabled = false;
     let taskEnv = [];
     let egressAllowlist = [];
@@ -3040,12 +3041,6 @@
       isolationEnabled = true;
       taskEnv = parseLines(document.getElementById('nt-task-env').value);
       egressAllowlist = parseLines(document.getElementById('nt-egress-allowlist').value);
-      const badEnv = taskEnv.filter(n => n.startsWith('ORCH_'));
-      if (badEnv.length > 0) {
-        fail('nt-task-env-err',
-          `ORCH_ names are reserved and rejected by the server: ${badEnv.join(', ')}`,
-          'nt-task-env');
-      }
     }
 
     if (errors.length > 0) {
