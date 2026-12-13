@@ -32,8 +32,9 @@ from orcaster_server.main import (
 OVER_DEFAULT = settings.max_request_body_bytes + 1
 
 
-def _client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t")
+def _client(root_path: str = "") -> httpx.AsyncClient:
+    transport = httpx.ASGITransport(app=app, root_path=root_path)
+    return httpx.AsyncClient(transport=transport, base_url="http://t")
 
 
 def _assert_status_plane_headers(r: httpx.Response) -> None:
@@ -115,6 +116,52 @@ async def test_auth_413_carries_the_plane_headers() -> None:
         r = await c.post("/auth/login/begin", content=b"x" * OVER_DEFAULT)
     assert r.status_code == 413
     _assert_plane_headers(r)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "root_path,path_prefix", [("", ""), ("/prefix", "/prefix"), ("/prefix", "")]
+)
+async def test_api_body_limit_errors_keep_detail(root_path: str, path_prefix: str) -> None:
+    path = path_prefix + "/api/v1/tasks"
+    async with _client(root_path) as c:
+        over_limit = await c.post(path, content=b"x" * OVER_DEFAULT)
+        invalid_length = await c.post(path, content=b"", headers={"content-length": "abc"})
+
+    message = f"request body exceeds {settings.max_request_body_bytes} bytes"
+    assert over_limit.status_code == 413
+    assert over_limit.json() == {
+        "error": "payload_too_large",
+        "message": message,
+        "detail": message,
+    }
+    assert invalid_length.status_code == 400
+    assert invalid_length.json() == {
+        "error": "bad_request",
+        "message": "invalid Content-Length",
+        "detail": "invalid Content-Length",
+    }
+
+
+@pytest.mark.asyncio
+async def test_api_chunked_body_over_limit_replaces_fastapi_error() -> None:
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b'{"payload": "'
+        yield b"x" * OVER_DEFAULT
+        yield b'"}'
+
+    async with _client() as c:
+        response = await c.post(
+            "/api/v1/tasks", content=chunks(), headers={"content-type": "application/json"}
+        )
+
+    message = f"request body exceeds {settings.max_request_body_bytes} bytes"
+    assert response.status_code == 413
+    assert response.json() == {
+        "error": "payload_too_large",
+        "message": message,
+        "detail": message,
+    }
 
 
 def test_middleware_order_body_limit_inside_headers_outside_auth_origin() -> None:

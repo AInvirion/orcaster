@@ -23,6 +23,9 @@ from dataclasses import dataclass
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from orcaster_server.api_errors import API_V1_ERROR_CODES
+from orcaster_server.paths import is_api_v1_path, strip_root_path
+
 
 @dataclass(frozen=True)
 class BodyLimitRule:
@@ -37,11 +40,7 @@ class _BodyTooLarge(Exception):
 
 
 def _route_path(scope: Scope) -> str:
-    path: str = scope["path"]
-    root_path: str = scope.get("root_path", "")
-    if root_path and path.startswith(root_path):
-        return path[len(root_path) :]
-    return path
+    return strip_root_path(scope["path"], scope.get("root_path", ""))
 
 
 class BodyLimitMiddleware:
@@ -76,10 +75,10 @@ class BodyLimitMiddleware:
             except ValueError:
                 declared = -1
             if declared < 0:
-                await _respond(send, 400, "invalid Content-Length")
+                await _respond(scope, send, 400, "invalid Content-Length")
                 return
             if declared > limit:
-                await _respond(send, 413, f"request body exceeds {limit} bytes")
+                await _respond(scope, send, 413, f"request body exceeds {limit} bytes")
                 return
             break
 
@@ -104,7 +103,7 @@ class BodyLimitMiddleware:
                 # body: here it is replaced by the 413 and the rest is discarded.
                 if not started and message["type"] == "http.response.start":
                     started = True
-                    await _respond(send, 413, f"request body exceeds {limit} bytes")
+                    await _respond(scope, send, 413, f"request body exceeds {limit} bytes")
                 return
             if message["type"] == "http.response.start":
                 started = True
@@ -113,11 +112,14 @@ class BodyLimitMiddleware:
         with contextlib.suppress(_BodyTooLarge):
             await self.app(scope, limited_receive, tracking_send)
         if exceeded and not started:
-            await _respond(send, 413, f"request body exceeds {limit} bytes")
+            await _respond(scope, send, 413, f"request body exceeds {limit} bytes")
 
 
-async def _respond(send: Send, status_code: int, message: str) -> None:
-    body = json.dumps({"detail": message}).encode()
+async def _respond(scope: Scope, send: Send, status_code: int, message: str) -> None:
+    payload = {"detail": message}
+    if is_api_v1_path(_route_path(scope)):
+        payload.update(error=API_V1_ERROR_CODES.get(status_code, "error"), message=message)
+    body = json.dumps(payload).encode()
     await send(
         {
             "type": "http.response.start",
