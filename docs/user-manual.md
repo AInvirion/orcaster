@@ -1883,7 +1883,8 @@ In the header you will see:
 - If the task was retried in place, a **Retried N time(s) (in
   place)** line.
 
-The **Executions** section lists each execution attempt:
+The **Executions** section lists each execution attempt, newest first. The
+first row is the one `orcaster task output` shows by default:
 
 | Column | What it shows |
 |--------|---------------|

@@ -354,7 +354,7 @@ async def test_task_detail_shows_latest_execution_artifacts_across_workers(
     assert "latest.json" in r.text
     assert "older.json" not in r.text
     assert f"/admin/executions/{latest_id}/artifacts/" in r.text
-    assert "Produced by the latest attempt (#1)." in r.text
+    assert "Produced by the latest execution (attempt #1, marked latest below)." in r.text
     row_marker = 'class="execution-row execution-row-latest"'
     assert r.text.count(row_marker) == 1
     latest_row = r.text.split(row_marker, 1)[1].split("</tr>", 1)[0]
