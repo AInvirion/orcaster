@@ -402,7 +402,7 @@ async def test_register_complete_rechecks_the_refusal_after_consuming(
 
 # --- the workspace row is locked during the acceptance (issue #53) ------------------
 
-WAIT = 0.3
+WAIT = 5.0
 
 
 async def _backend_pid(s) -> int:
@@ -420,6 +420,17 @@ async def _waiting_tuple_lock(pid: int) -> list[str]:
             {"p": pid},
         )
         return list(res.scalars())
+
+
+async def _wait_for_tuple_lock(pid: int) -> list[str]:
+    """`_waiting_tuple_lock(pid)` once it is not empty, or `[]` after `WAIT` seconds."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + WAIT
+    while True:
+        rels = await _waiting_tuple_lock(pid)
+        if rels or loop.time() > deadline:
+            return rels
+        await asyncio.sleep(0.05)
 
 
 def _pause_on_accepted(monkeypatch):
@@ -451,9 +462,9 @@ async def _disable_waits_for(request, paused, release, ws: str):
                 text("UPDATE workspaces SET disabled_at = now() WHERE id = :w"), {"w": ws}
             )
         )
-        await asyncio.sleep(WAIT)
+        # Poll instead of a fixed sleep: slow CI may take a while to reach the lock.
+        assert await _wait_for_tuple_lock(pid) == ["workspaces"]
         assert not disable.done(), "the disable must wait for the acceptance"
-        assert await _waiting_tuple_lock(pid) == ["workspaces"]
 
         release.set()
         res = await asyncio.wait_for(accept, timeout=5)
@@ -522,3 +533,33 @@ async def test_the_accept_page_takes_no_workspace_lock(app_client):
             assert await asyncio.wait_for(describe_invitation(s, inv), timeout=5) is not None
             assert await asyncio.wait_for(service.is_workspace_disabled(s, ws), timeout=5) is False
         await operator.rollback()
+
+
+@pytest.mark.asyncio
+async def test_join_waits_for_an_open_disable_and_refuses(app_client):
+    """A disable in progress when the acceptance arrives: the join waits for its
+    commit, then sees `disabled_at` and answers 410 with no membership."""
+    sess = await _mint_session_for_workspace(DEFAULT_WORKSPACE_ID)
+    ws = await _workspace()
+    token = await _invite({"workspace_id": ws, "role": "member"})
+    async with _sm()() as operator:
+        await operator.execute(
+            text("UPDATE workspaces SET disabled_at = now() WHERE id = :w"), {"w": ws}
+        )
+        accept = asyncio.create_task(_post_join(app_client, token, sess))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WAIT
+        while not await _scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted"
+        ):
+            assert loop.time() < deadline, "the join must wait for the open disable"
+            await asyncio.sleep(0.05)
+        assert not accept.done()
+        await operator.commit()
+    res = await asyncio.wait_for(accept, timeout=WAIT)
+
+    assert res.status_code == 410
+    assert await _accepted_at(token) is None
+    assert (
+        await _scalar("SELECT count(*) FROM workspace_members WHERE workspace_id = :w", w=ws) == 0
+    )

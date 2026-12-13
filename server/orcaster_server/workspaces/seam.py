@@ -132,7 +132,8 @@ async def is_invitation_refused(db: AsyncSession, inv: Invitation) -> bool:
     not describe a workspace (e.g. the `{}` of the dev flow) is not refused here:
     `on_invitation_accepted` handles that.
 
-    Only the accept routes call it, inside their transaction: the workspace row
+    Only the accept routes (`join`, `register/begin`, `register/complete`) call
+    it, inside their transaction: the workspace row
     is read `FOR SHARE` and stays locked until the acceptance commits or rolls
     back, so a concurrent disable either lands first (410) or waits for the new
     membership (issue #53). The routes call it before consuming the invitation,

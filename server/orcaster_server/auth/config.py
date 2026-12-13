@@ -83,6 +83,8 @@ class AuthConfig:
     # revoked or used invitation. `auth` does not import `workspaces`. It runs
     # inside the acceptance transaction, before the invitation is consumed and
     # again after it, so the hook may take row locks held until the commit.
+    # `register/begin` also calls it; there the lock lasts until its own
+    # commit or rollback (the challenge insert), a short transaction.
     is_invitation_refused: Callable[[AsyncSession, Invitation], Awaitable[bool]] | None = None
     # Host hook: True if the invitation's issuer may no longer vouch for it. It
     # is a subset of `is_invitation_refused` that the public accept page also

@@ -30,8 +30,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   after consuming the invitation, like `join`; a late refusal answers the same
   `410` with `reason` `refused` and creates no user, credential, session or
   membership. The read-only invitation page takes no lock. Response codes and
-  `reason` values do not change; an update of `workspaces` (operator disable,
-  member actions) may now wait for one in-flight acceptance. (#53, #58)
+  `reason` values do not change; a lock or update of the `workspaces` row
+  (operator disable or rename, member actions, credential issuance, quota
+  changes) may now wait for one in-flight acceptance or `register/begin`.
+  (#53, #58)
 
 - The worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
   forms into every strict `task_env` task environment (task commands and venv

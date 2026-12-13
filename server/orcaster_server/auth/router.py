@@ -409,6 +409,8 @@ def build_router(
         if pre_state is inv_service.InvitationState.OK and await _refused(db, inv):
             pre_state = inv_service.InvitationState.REFUSED
         if pre_state is not inv_service.InvitationState.OK:
+            # Release the workspace row lock now, not when the DB session closes.
+            await db.rollback()
             return JSONResponse(
                 {"ok": False, "reason": pre_state.value}, status_code=status.HTTP_410_GONE
             )
@@ -426,6 +428,7 @@ def build_router(
         if state is inv_service.InvitationState.OK and await _refused(db, inv):
             state = inv_service.InvitationState.REFUSED
         if state is not inv_service.InvitationState.OK:
+            await db.rollback()
             return JSONResponse(
                 {"ok": False, "reason": state.value}, status_code=status.HTTP_410_GONE
             )
