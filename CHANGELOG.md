@@ -16,6 +16,12 @@ This project versions the system as a whole (server + client + CLI) under a sing
   the others see only their produced count and the sync status file is not
   read for them. Empty (the default) keeps the current behavior. (#66)
 
+### Fixed
+
+- Removed Python and Starlette warnings from migration 0046 and task upload
+  responses, and made startup logging setup failures print the startup error
+  banner and traceback to stderr. (#19, #33)
+
 ## [2.0.4] - 2026-12-13
 
 ### Fixed

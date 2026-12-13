@@ -16,12 +16,20 @@ import io
 import logging
 import os
 import subprocess
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 SERVER_DIR = Path(__file__).resolve().parent.parent
+
+
+def test_task_outcomes_migration_compiles_without_syntax_warnings() -> None:
+    source = SERVER_DIR / "orcaster_server" / "migrations" / "versions" / "0046_task_outcomes.py"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SyntaxWarning)
+        compile(source.read_text(encoding="utf-8"), str(source), "exec")
 
 
 @pytest.fixture
@@ -170,9 +178,9 @@ def test_configure_app_logging_respects_operator_level_on_app() -> None:
 
 
 @pytest.mark.usefixtures("isolated_loggers")
-def test_configure_app_logging_keeps_root_warning_from_operator_config() -> None:
-    """`--log-config` that only configures root (handler, WARNING): `orcaster_server`
-    and `alembic` inherit WARNING; the helper neither sets INFO nor adds a handler."""
+@pytest.mark.parametrize("handler_level", [logging.NOTSET, logging.ERROR])
+def test_configure_app_logging_respects_root_handler_level(handler_level: int) -> None:
+    """Both loggers inherit root's level and defer to the operator's handler."""
     from orcaster_server import main as main_module
 
     root = logging.getLogger()
@@ -186,6 +194,7 @@ def test_configure_app_logging_keeps_root_warning_from_operator_config() -> None
     root.setLevel(logging.WARNING)
     stream = io.StringIO()
     operator_handler = logging.StreamHandler(stream)
+    operator_handler.setLevel(handler_level)
     operator_handler.setFormatter(logging.Formatter("%(levelname)s %(name)s %(message)s"))
     with _root_handlers(operator_handler):
         main_module._configure_app_logging()
@@ -197,10 +206,12 @@ def test_configure_app_logging_keeps_root_warning_from_operator_config() -> None
         logging.getLogger("orcaster_server.main").info("info probe must not leak")
         logging.getLogger("alembic.runtime.migration").info("alembic info must not leak")
         logging.getLogger("orcaster_server.main").warning("warning probe")
+        logging.getLogger("orcaster_server.main").error("error probe")
     out = stream.getvalue()
     assert "info probe must not leak" not in out
     assert "alembic info must not leak" not in out
-    assert "WARNING orcaster_server.main warning probe" in out
+    assert ("WARNING orcaster_server.main warning probe" in out) == (handler_level < logging.ERROR)
+    assert "ERROR orcaster_server.main error probe" in out
 
 
 @pytest.mark.usefixtures("isolated_loggers")
@@ -231,24 +242,28 @@ class _ConfigureCalled(Exception):
 
 async def test_lifespan_configures_app_logging_first(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The lifespan calls `_configure_app_logging` before any other step.
-
-    The recorder raises its own exception: if the lifespan stopped calling it,
-    startup would proceed normally and fail for another reason or not fail.
-    """
+    """The first startup step reports its error to stderr and re-raises it."""
     from fastapi import FastAPI
 
     from orcaster_server import main as main_module
 
+    failure = _ConfigureCalled("logging setup failed")
+
     def _recorder() -> None:
-        raise _ConfigureCalled
+        raise failure
 
     monkeypatch.setattr(main_module, "_configure_app_logging", _recorder)
     # No migrations or housekeeping: if the call were missing, the lifespan
     # must not touch real infrastructure before failing.
     monkeypatch.setattr(main_module.settings, "migrate_on_startup", False)
     monkeypatch.setattr(main_module.settings, "housekeeping_enabled", False)
-    with pytest.raises(_ConfigureCalled):
+    with pytest.raises(_ConfigureCalled) as exc_info:
         async with main_module.lifespan(FastAPI()):
             pass  # pragma: no cover - __aenter__ must have failed.
+    assert exc_info.value is failure
+    stderr = capsys.readouterr().err
+    assert "[startup error] server lifespan failed before yield" in stderr
+    assert "Traceback (most recent call last):" in stderr
+    assert "_ConfigureCalled: logging setup failed" in stderr
