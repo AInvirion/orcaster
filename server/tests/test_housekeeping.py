@@ -11,7 +11,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import text
@@ -263,6 +263,26 @@ async def test_reclaim_expired_leases_skips_valid_lease(app_client, migrated_db_
 
 
 @pytest.mark.asyncio
+async def test_expire_assigned_checks_each_affected_task_once(caplog) -> None:
+    engine = MagicMock()
+    conn = engine.begin.return_value.__aenter__.return_value
+    expired = MagicMock(rowcount=2)
+    expired.scalars.return_value.all.return_value = [1, 1]
+    closed = MagicMock()
+    closed.scalar_one_or_none.return_value = "failed"
+    conn.execute = AsyncMock(side_effect=[expired, [(1, DEFAULT_WS)], closed])
+
+    with caplog.at_level("INFO", logger=housekeeping.__name__):
+        assert await _expire_assigned(engine) == 2
+
+    engine.begin.assert_called_once()
+    assert conn.execute.await_count == 3
+    assert conn.execute.await_args_list[1].args[1] == {"expired_task_ids": [1]}
+    assert conn.execute.await_args_list[2].args[1] == {"task_id": 1, "workspace_id": DEFAULT_WS}
+    assert caplog.messages == ["housekeeping: closed 1 all-available tasks after execution expiry"]
+
+
+@pytest.mark.asyncio
 async def test_expire_assigned_past_claim_timeout(app_client, migrated_db_url: str) -> None:
     wid = await _insert_worker(migrated_db_url, hostname="a1")
     tid = await _insert_task(migrated_db_url, claim_timeout_seconds=60)
@@ -276,6 +296,12 @@ async def test_expire_assigned_past_claim_timeout(app_client, migrated_db_url: s
     )
     engine = create_async_engine(migrated_db_url)
     try:
+        # A dispatching count task: the expiry must not close it (expired is
+        # not terminal for count mode, its slot returns to the pool).
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE tasks SET status = 'dispatching' WHERE id = :t"), {"t": tid}
+            )
         n = await _expire_assigned(engine)
     finally:
         await engine.dispose()
@@ -286,6 +312,10 @@ async def test_expire_assigned_past_claim_timeout(app_client, migrated_db_url: s
         {"t": tid, "w": wid},
     )
     assert row[0] == "expired"
+    task = await _fetch_one(
+        migrated_db_url, "SELECT status, outcome, completed_at FROM tasks WHERE id = :t", {"t": tid}
+    )
+    assert tuple(task) == ("dispatching", None, None)
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from orcaster_server.config import settings
+from orcaster_server.housekeeping import _run_once
 from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
 from tests.conftest import (
     EXAMPLE_KIND,
@@ -283,6 +284,91 @@ async def test_all_available_preassigned_worker_claims_via_step3(
     task = poll.json()["task"]
     assert task is not None
     assert task["task_id"] == j["task_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiry", ["after_complete", "before_complete", "already_expired"])
+async def test_all_available_closes_after_completion_and_assignment_expiry(
+    authed_admin_client: AsyncClient, migrated_db_url: str, expiry: str
+) -> None:
+    worker_id, key = await _register(authed_admin_client, hostname="completing")
+    unclaimed_id, _ = await _register(authed_admin_client, hostname="unclaimed")
+    create = await authed_admin_client.post(
+        "/admin/tasks", json={"target": "all-available", "claim_timeout_seconds": 60}
+    )
+    assert create.status_code == 200, create.text
+    assert create.json()["target_count"] == 2
+    task_id = create.json()["task_id"]
+    poll = await authed_admin_client.post(
+        f"/v1/workers/{worker_id}/poll",
+        headers={"X-API-Key": key},
+        json={"status": "idle", "lease_seconds": 300},
+    )
+    assert poll.status_code == 200, poll.text
+    lease_token = poll.json()["task"]["lease_token"]
+
+    engine = create_async_engine(migrated_db_url)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE task_executions SET assigned_at = now() - interval '2 minutes' "
+                    "WHERE task_id = :tid AND worker_id = :wid AND status = 'assigned'"
+                ),
+                {"tid": task_id, "wid": unclaimed_id},
+            )
+
+        if expiry == "before_complete":
+            await _run_once(engine, settings, passes=1)
+
+        complete = await authed_admin_client.post(
+            f"/v1/tasks/{task_id}/complete",
+            headers={"X-API-Key": key},
+            json={"lease_token": lease_token, "status": "completed", "exit_code": 0},
+        )
+        assert complete.status_code == 200, complete.text
+
+        if expiry == "already_expired":
+            # Simulate a pass by the previous server version, which only expired the execution.
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "UPDATE task_executions SET status = 'expired', finished_at = now() "
+                        "WHERE task_id = :tid AND worker_id = :wid"
+                    ),
+                    {"tid": task_id, "wid": unclaimed_id},
+                )
+
+        if expiry != "before_complete":
+            assert await _row(
+                migrated_db_url,
+                "SELECT status, completed_at FROM tasks WHERE id = :tid",
+                {"tid": task_id},
+            ) == {"status": "dispatching", "completed_at": None}
+            await _run_once(engine, settings, passes=1)
+    finally:
+        await engine.dispose()
+
+    task = await _row(
+        migrated_db_url,
+        "SELECT status, outcome, completed_at FROM tasks WHERE id = :tid",
+        {"tid": task_id},
+    )
+    executions = await _rows(
+        migrated_db_url,
+        "SELECT status, finished_at FROM task_executions WHERE task_id = :tid",
+        {"tid": task_id},
+    )
+    finished_at = {execution["status"]: execution["finished_at"] for execution in executions}
+    assert set(finished_at) == {"completed", "expired"}
+    assert task["status"] == "failed"
+    assert task["outcome"] is None
+    assert task["completed_at"] is not None
+    if expiry == "already_expired":
+        assert task["completed_at"] >= finished_at["expired"]
+    else:
+        last_status = "completed" if expiry == "before_complete" else "expired"
+        assert task["completed_at"] == finished_at[last_status]
 
 
 # --- work tasks no longer require `command` --------------------------------
