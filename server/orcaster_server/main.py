@@ -35,6 +35,7 @@ from orcaster_server.api.tasks import router as tasks_router
 from orcaster_server.api.v1 import router as api_v1_router
 from orcaster_server.api.workers import router as workers_router
 from orcaster_server.api_docs import install_api_docs
+from orcaster_server.api_errors import API_V1_ERROR_CODES
 from orcaster_server.auth import AuthConfig, make_auth
 from orcaster_server.auth.models import AuthBase
 from orcaster_server.auth.origin import AuthOriginCheckMiddleware
@@ -463,7 +464,7 @@ class StatusSecurityHeadersMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):  # type: ignore[override]
         response = await call_next(request)
-        path = request.url.path
+        path = _app_relative_path(request)
         if path == "/status" or path.startswith("/status/"):
             response.headers.update(_STATUS_SECURITY_HEADERS)
             # Default no-store covers invalid tokens, revoked-token redirects,
@@ -546,7 +547,7 @@ class PlaneSecurityHeadersMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):  # type: ignore[override]
         response = await call_next(request)
-        if _in_hardened_plane(request.url.path):
+        if _in_hardened_plane(_app_relative_path(request)):
             for name, value in _PLANE_SECURITY_HEADERS.items():
                 if name.lower() not in response.headers:
                     response.headers[name] = value
@@ -571,7 +572,7 @@ app.add_middleware(PlaneSecurityHeadersMiddleware)
 @app.middleware("http")
 async def _admin_cache_control(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path.startswith("/admin") and "cache-control" not in response.headers:
+    if _app_relative_path(request).startswith("/admin") and "cache-control" not in response.headers:
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -592,20 +593,6 @@ async def _admin_cache_control(request: Request, call_next):
 # except `/api/v1/*` (the public JSON API), which has its own error model.
 _LOGIN_URL = "/auth/login"
 
-# Uniform error model of `/api/v1`: `{"error": <code>, "message": ...}`.
-# The `code` is derived from the HTTP status; there is never a 303 redirect (that is
-# HTML navigation in `/admin`). The 401 carries a generic message (it does not leak
-# which check failed).
-_API_V1_ERROR_CODES = {
-    400: "bad_request",
-    401: "unauthorized",
-    403: "forbidden",
-    404: "not_found",
-    409: "conflict",
-    422: "unprocessable_entity",
-    503: "service_unavailable",
-}
-
 
 def _wants_html(request: Request) -> bool:
     accept = request.headers.get("accept", "")
@@ -619,7 +606,7 @@ def _is_hx(request: Request) -> bool:
 def _render_api_v1_error(exc: HTTPException) -> JSONResponse:
     # A handler can set its own code (`error_code`), e.g.
     # `task_secrets_unconfigured`; otherwise it comes from the HTTP status.
-    code = getattr(exc, "error_code", None) or _API_V1_ERROR_CODES.get(exc.status_code, "error")
+    code = getattr(exc, "error_code", None) or API_V1_ERROR_CODES.get(exc.status_code, "error")
     message = exc.detail if isinstance(exc.detail, str) else code
     return JSONResponse(
         status_code=exc.status_code,
@@ -629,7 +616,7 @@ def _render_api_v1_error(exc: HTTPException) -> JSONResponse:
 
 
 async def _http_exception_handler(request: Request, exc: HTTPException) -> Response:
-    path = request.url.path
+    path = _app_relative_path(request)
     if path.startswith("/api/v1"):
         # Public API: always JSON with the uniform error model, never a redirect.
         return _render_api_v1_error(exc)
@@ -801,7 +788,7 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content={
-                "error": "unprocessable_entity",
+                "error": API_V1_ERROR_CODES[status.HTTP_422_UNPROCESSABLE_CONTENT],
                 "message": "request validation failed",
                 "detail": detail,
             },

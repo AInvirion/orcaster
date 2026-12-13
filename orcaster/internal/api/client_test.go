@@ -392,6 +392,21 @@ func TestDetailAsStringDoesNotLoseError(t *testing.T) {
 	}
 }
 
+func TestBodyLimitErrorPreservesServerMessage(t *testing.T) {
+	const message = "request body exceeds 4194304 bytes"
+	body := []byte(`{"error":"payload_too_large","message":"` + message + `","detail":"` + message + `"}`)
+	apiErr := APIError{Status: http.StatusRequestEntityTooLarge}
+	if err := json.Unmarshal(body, &apiErr); err != nil {
+		t.Fatalf("unmarshal API error: %v", err)
+	}
+	if apiErr.Status != http.StatusRequestEntityTooLarge || apiErr.Code != "payload_too_large" {
+		t.Errorf("status = %d, code = %q; want 413, payload_too_large", apiErr.Status, apiErr.Code)
+	}
+	if got := apiErr.Error(); got != message {
+		t.Errorf("Error() = %q, want %q", got, message)
+	}
+}
+
 func TestDetailAsObjectDoesNotLoseError(t *testing.T) {
 	// Same as the string case but `detail` is an OBJECT: it must not break the
 	// unmarshal ni perder error/message; Detail queda nil.

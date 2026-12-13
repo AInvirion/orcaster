@@ -24,6 +24,7 @@ def _client() -> httpx.AsyncClient:
     app = Starlette(
         routes=[
             Route("/any", _echo_len, methods=["POST"]),
+            Route("/api/v1/tasks", _echo_len, methods=["POST"]),
             Route("/v1/tasks/1/output", _echo_len, methods=["POST"]),
         ]
     )
@@ -52,14 +53,20 @@ async def test_declared_content_length_over_limit_is_413_without_reading() -> No
 
 
 @pytest.mark.asyncio
-async def test_chunked_body_over_limit_is_413() -> None:
+@pytest.mark.parametrize("path", ["/any", "/api/v1/tasks"])
+async def test_chunked_body_over_limit_is_413(path: str) -> None:
     async def gen():
         for _ in range(10):
             yield b"x" * 500
 
     async with _client() as c:
-        r = await c.post("/any", content=gen())
+        r = await c.post(path, content=gen())
     assert r.status_code == 413
+    message = f"request body exceeds {LIMIT} bytes"
+    expected = {"detail": message}
+    if path == "/api/v1/tasks":
+        expected.update(error="payload_too_large", message=message)
+    assert r.json() == expected
 
 
 @pytest.mark.asyncio
@@ -91,6 +98,7 @@ async def test_route_rule_raises_the_limit_only_for_that_route() -> None:
         other = await c.post("/any", content=b"x" * (LIMIT * 3))
     assert ok.status_code == 200
     assert too_big.status_code == 413
+    assert too_big.json() == {"detail": f"request body exceeds {BIG} bytes"}
     assert other.status_code == 413
 
 

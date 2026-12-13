@@ -28,6 +28,7 @@ import json
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 from fastapi.exceptions import RequestValidationError
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
@@ -202,6 +203,56 @@ async def test_create_task_422_has_no_echo_served_under_a_prefix(
         assert "input" not in err, err
         assert "ctx" not in err, err
     assert MARK not in resp.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_path,build", DEPLOYMENTS, ids=DEPLOYMENT_IDS)
+async def test_http_error_model_survives_a_root_path(root_path: str, build: Any) -> None:
+    from orcaster_server.main import app
+
+    transport = ASGITransport(app=app, root_path=root_path)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(build("/api/v1/_missing"))
+
+    assert response.status_code == 404
+    assert response.json() == {"error": "not_found", "message": "Not Found"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_path,build", DEPLOYMENTS, ids=DEPLOYMENT_IDS)
+async def test_plane_headers_and_admin_forbidden_page_survive_a_root_path(
+    root_path: str, build: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orcaster_server.deps import require_workspace
+    from orcaster_server.main import app
+
+    async def forbidden() -> None:
+        raise HTTPException(status_code=403, detail="workspace access required")
+
+    monkeypatch.setitem(app.dependency_overrides, require_workspace, forbidden)
+    transport = ASGITransport(app=app, root_path=root_path)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        status_response = await client.get(build("/status/_missing/extra"))
+        admin_response = await client.get(
+            build("/admin/workspaces/pubkey"), headers={"accept": "text/html"}
+        )
+        auth_response = await client.get(build("/auth/login"))
+
+    assert status_response.status_code == 404
+    assert admin_response.status_code == 403
+    assert "Access denied" in admin_response.text
+    assert auth_response.status_code == 200
+    for response in (status_response, admin_response, auth_response):
+        assert response.headers["x-frame-options"] == "DENY"
+        assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+    for response in (admin_response, auth_response):
+        assert response.headers["x-content-type-options"] == "nosniff"
+    assert status_response.headers["referrer-policy"] == "no-referrer"
+    assert admin_response.headers["referrer-policy"] == "same-origin"
+    assert auth_response.headers["referrer-policy"] == "same-origin"
+    assert status_response.headers["cache-control"] == "no-store"
+    assert admin_response.headers["cache-control"] == "no-store"
+    assert "cache-control" not in auth_response.headers
 
 
 # --- `_app_relative_path` directly ------------------------------------------
