@@ -559,7 +559,7 @@ _SQL_LIST_TASKS_TEMPLATE = (
              ARRAY[]::text[]
            ) AS worker_labels,
            -- "Waiting for an eligible worker". An `all_available`
-           -- `dispatching` task with NO execution in its current epoch has
+           -- unexpired `dispatching` task with NO execution in its current epoch has
            -- nobody to wait for: nobody will claim it and nothing will close it
            -- until a suitable worker joins and housekeeping
            -- re-snapshots it. Without this column the row is indistinguishable from one
@@ -568,6 +568,7 @@ _SQL_LIST_TASKS_TEMPLATE = (
            -- the per-gate count query; the listing is polled every 5s.
            (t.target_mode = 'all_available'
             AND t.status = 'dispatching'
+            AND (t.expires_at IS NULL OR t.expires_at > now())
             AND NOT EXISTS (
                   SELECT 1 FROM task_executions ae3
                    WHERE ae3.task_id = t.id
@@ -863,9 +864,9 @@ _SQL_GET_TASK = text(
            payload, target_worker_id::text AS target_worker_id,
            target_worker_pool, delivery_mode, claim_timeout_seconds,
            parent_task_id, retry_count, snapshot_epoch, eligibility, last_error,
+           -- Use the same expiration cutoff as the list and housekeeping.
+           (expires_at IS NULL OR expires_at > now()) AS within_dispatch_window,
            -- The current epoch of the snapshot has NO execution.
-           -- With `all_available` + `dispatching` that is exactly "this task
-           -- is waiting for a suitable worker" (see `_awaiting_eligible_reason`).
            NOT EXISTS (
              SELECT 1 FROM task_executions e
               WHERE e.task_id = tasks.id
@@ -3895,10 +3896,8 @@ async def _awaiting_eligible_reason(
 ) -> str | None:
     """Why this task is waiting for a suitable worker, or `None` if it is not waiting.
 
-    It waits when it is `all_available`, is `dispatching` and its current epoch
-    has no execution: nobody will claim it and nothing will close it
-    until a suitable worker joins (picked up by
-    `housekeeping._resnapshot_awaiting_all_available`).
+    An unexpired `all_available` task in `dispatching` waits if its current epoch
+    has no execution. Housekeeping re-snapshots it when a suitable worker joins.
 
     The reason is **measured on every render**, on purpose: it describes the state of the
     fleet now, not the one at the time the task was created. A task that was born without
@@ -3907,7 +3906,7 @@ async def _awaiting_eligible_reason(
     """
     if task.get("target_mode") != "all_available" or task.get("status") != "dispatching":
         return None
-    if not task.get("epoch_has_no_executions"):
+    if not task.get("within_dispatch_window") or not task.get("epoch_has_no_executions"):
         return None
     raw_pool = task.get("target_worker_pool")
     return await classify_dispatch_block(

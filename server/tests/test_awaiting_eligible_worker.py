@@ -555,6 +555,33 @@ async def test_listing_flags_the_waiting_task(authed_admin_client: AsyncClient) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/admin/tasks", "/admin/tasks/{task_id}"], ids=["list", "detail"])
+@pytest.mark.parametrize(
+    ("expires_in_minutes", "shows_waiting"),
+    [(None, True), (60, True), (-60, False)],
+    ids=["no-expiry", "future-expiry", "expired"],
+)
+async def test_waiting_indicator_respects_expiration(
+    authed_admin_client: AsyncClient,
+    migrated_db_url: str,
+    path: str,
+    expires_in_minutes: int | None,
+    shows_waiting: bool,
+) -> None:
+    j = await _create(authed_admin_client, target="all-available")
+    await _exec_sql(
+        migrated_db_url,
+        "UPDATE tasks SET expires_at = now() + CAST(:minutes AS integer) * interval '1 minute' "
+        "WHERE id = :t",
+        {"t": j["task_id"], "minutes": expires_in_minutes},
+    )
+
+    resp = await authed_admin_client.get(path.format(task_id=j["task_id"]))
+    assert resp.status_code == 200, resp.text
+    assert ("waiting for an eligible worker" in resp.text.lower()) == shows_waiting
+
+
+@pytest.mark.asyncio
 async def test_listing_does_not_flag_a_task_that_was_dispatched(
     authed_admin_client: AsyncClient,
 ) -> None:
