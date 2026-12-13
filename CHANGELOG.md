@@ -7,6 +7,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+## [2.0.3] - 2026-12-12
+
 ### Fixed
 
 - The worker no longer logs the raw value of a malformed `task_env` or
