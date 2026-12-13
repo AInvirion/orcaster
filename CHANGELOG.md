@@ -23,6 +23,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   failed outside py_webauthn's own errors (missing key type, empty column, bad
   point). (#165, #166)
 
+- The worker emits at most one warning each for denied environment names and
+  refused reserved server secrets per execution. Each warning lists at most 50
+  names and counts omitted entries without logging their text or values. (#160)
+
 ## [2.0.6] - 2026-12-13
 
 ### Fixed
