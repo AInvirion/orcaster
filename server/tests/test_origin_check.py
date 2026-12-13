@@ -280,3 +280,57 @@ async def test_post_without_session_cookie_is_not_checked(app_client) -> None:
         "/v1/workers/register", json={}, headers={"Origin": "https://evil.example"}
     )
     assert resp.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "scope_path,root_path,checked",
+    [
+        ("/prefix/auth/logout", "/prefix", True),
+        ("/auth/logout", "/prefix", True),
+        # Trailing slash in `root_path`: the prefix is still stripped.
+        ("/prefix/auth/logout", "/prefix/", True),
+        # `/pre` is not a segment prefix of `/prefix/...`: nothing is stripped.
+        ("/prefix/auth/logout", "/pre", False),
+        ("/prefix/admin/x", "/prefix", False),
+    ],
+    ids=["prefix-kept", "prefix-stripped", "trailing-slash", "not-a-segment-prefix", "not-auth"],
+)
+def test_auth_middleware_strips_root_path_like_the_other_middlewares(
+    scope_path, root_path, checked
+) -> None:
+    """The middleware decides its scope with the shared `strip_root_path` helper (#150)."""
+    import asyncio
+
+    from orcaster_server.auth.origin import AuthOriginCheckMiddleware
+
+    reached: list[bool] = []
+    sent: list[dict] = []
+
+    async def inner(scope, receive, send) -> None:
+        reached.append(True)
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    middleware = AuthOriginCheckMiddleware(
+        inner, expected_origin=settings.webauthn_origin, cookie_name="sid"
+    )
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": scope_path,
+        "root_path": root_path,
+        "query_string": b"",
+        "headers": [(b"cookie", b"sid=x"), (b"origin", b"https://evil.example")],
+    }
+    asyncio.run(middleware(scope, receive, send))
+
+    if checked:
+        assert not reached
+        assert sent[0]["status"] == 403
+    else:
+        assert reached
+        assert not sent

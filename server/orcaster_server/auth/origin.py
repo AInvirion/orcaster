@@ -14,6 +14,8 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from orcaster_server.paths import strip_root_path
+
 
 def same_origin(request: Request, expected_origin: str) -> bool:
     """True if the POST comes from a page of the same origin.
@@ -55,15 +57,6 @@ def _cookie_names(headers: Headers) -> set[str]:
     return names
 
 
-def _route_path(scope: Scope) -> str:
-    """Path relative to the app: subtracts `root_path` if the server prepends it."""
-    path: str = scope["path"]
-    root_path: str = scope.get("root_path", "")
-    if root_path and path.startswith(root_path):
-        return path[len(root_path) :]
-    return path
-
-
 class AuthOriginCheckMiddleware:
     """Rejects with 403 a POST/PUT/PATCH/DELETE to `/auth/*` with a cross-origin session cookie.
 
@@ -95,7 +88,9 @@ class AuthOriginCheckMiddleware:
         if (
             scope["type"] != "http"
             or scope["method"] not in UNSAFE_METHODS
-            or not _route_path(scope).startswith(self.path_prefix)
+            or not strip_root_path(scope["path"], scope.get("root_path", "")).startswith(
+                self.path_prefix
+            )
         ):
             await self.app(scope, receive, send)
             return
