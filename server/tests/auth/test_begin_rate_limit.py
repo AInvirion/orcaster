@@ -782,11 +782,15 @@ async def test_client_supplied_leftmost_forwarded_value_does_not_change_the_key(
 
 
 @pytest.mark.asyncio
-async def test_flood_does_not_evict_a_victims_pending_challenge(limiter, db_session):
+async def test_flood_does_not_evict_a_victims_pending_challenge(limiter, db_session, monkeypatch):
     # Full passkey login (begin, then complete with a valid assertion) while
-    # an attacker floods `begin` from another address.
+    # an attacker floods `begin` from another network. The cap is small so
+    # that each half of the flood alone would evict the victim's challenge if
+    # the limiter let it through: the login succeeds only because of it.
     from orcaster_server.main import _auth
 
+    cap = 10
+    monkeypatch.setattr(_auth.config, "challenge_max_pending", cap)
     device = SoftWebauthnDevice()
     await _register(db_session, device)
 
@@ -795,24 +799,28 @@ async def test_flood_does_not_evict_a_victims_pending_challenge(limiter, db_sess
             [(await attacker.post("/auth/login/begin")).status_code == 200 for _ in range(n)]
         )
 
-    async with _client("198.51.100.66") as attacker, _client("198.51.100.1") as victim:
+    # Different /24s: the victim's `begin` does not spend the attacker's
+    # network bucket.
+    async with _client("198.51.100.66") as attacker, _client("203.0.113.1") as victim:
         begin = await victim.post("/auth/login/begin")
         assert begin.status_code == 200
         ok = await flood(attacker, 750)
         assertion = device.get(
             {"publicKey": _to_soft_get_options(begin.json())}, _auth.config.origin
         )
-        # The rest of the flood runs at the same time as the `complete`.
+        # The rest of the flood (all rejected by the limiter) runs at the same
+        # time as the `complete`.
         complete, ok_rest = await asyncio.gather(
             victim.post("/auth/login/complete", content=_assertion_to_json(assertion)),
             flood(attacker, 750),
         )
     # With the clock stopped no token refills: the attacker gets exactly the
-    # burst, far from the 1000 cap that would evict the user.
-    assert ok + ok_rest == limiter.burst
+    # burst, below the cap that would evict the user.
     assert complete.status_code == 200
     assert complete.json() == {"ok": True, "redirect": "/"}
     assert complete.cookies.get(_auth.config.cookie_name)
+    assert ok == limiter.burst < cap - 1
+    assert ok_rest == 0
 
 
 @pytest.mark.asyncio
@@ -1059,15 +1067,16 @@ async def test_begin_flood_with_the_limiter_disabled_keeps_rows_within_the_cap(
     assert await _challenge_rows(db_session) == cap
 
 
-async def _wait_for_a_lock_wait(probe, timeout: float = 10.0) -> None:
+async def _wait_for_a_lock_wait(probe, pid: int, timeout: float = 10.0) -> None:
+    # Only the backend `pid`, and a new transaction for each poll so that no
+    # per-transaction snapshot of the activity view hides the wait.
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    q = text(
-        "SELECT count(*) FROM pg_stat_activity "
-        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
-    )
+    q = text("SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = :pid")
     while loop.time() < deadline:
-        if (await probe.execute(q)).scalar_one() > 0:
+        waiting = (await probe.execute(q, {"pid": pid})).scalar_one_or_none()
+        await probe.rollback()
+        if waiting:
             return
         await asyncio.sleep(0.02)
     pytest.fail("the second _store_challenge never waited for the first one's row locks")
@@ -1098,16 +1107,25 @@ async def test_concurrent_store_challenge_evictions_finish_without_deadlock(
         async with sm() as a, sm() as b, engine.connect() as probe:
             await a.execute(text("SET lock_timeout = '10s'"))
             await b.execute(text("SET lock_timeout = '10s'"))
+            b_pid = (await b.execute(text("SELECT pg_backend_pid()"))).scalar_one()
             await _store_challenge(a, cfg, challenge=b"a" * 32, kind="authentication", user_id=None)
             # `a` has not committed: `b` must block on the rows `a` deleted.
             b_task = asyncio.create_task(
                 _store_challenge(b, cfg, challenge=b"b" * 32, kind="authentication", user_id=None)
             )
-            await _wait_for_a_lock_wait(probe)
-            assert not b_task.done()
-            await a.commit()
-            await asyncio.wait_for(b_task, timeout=10)
+            try:
+                await _wait_for_a_lock_wait(probe, b_pid)
+                assert not b_task.done()
+                await a.commit()
+                await asyncio.wait_for(b_task, timeout=10)
+            finally:
+                # On failure, do not leave `b` blocked while the sessions close.
+                b_task.cancel()
+                await asyncio.gather(b_task, return_exceptions=True)
             await b.commit()
+            # `b` skipped the row `a` already evicted and inserted its own:
+            # the cap plus the one insert that was in flight.
+            assert await _challenge_rows(db_session) == cap + 1
 
             # Stress: several sessions storing at once, repeatedly.
             sessions = [sm() for _ in range(6)]

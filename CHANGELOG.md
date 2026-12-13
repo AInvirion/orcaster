@@ -26,7 +26,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
   that `webauthn_challenges` stays within `challenge_max_pending` (plus the
   requests in flight), two sessions evicting the same rows at once both finish
   without a deadlock, and the flood test completes a real passkey login
-  (`begin`, then `complete` with a valid assertion) during the load. (#51)
+  (`begin`, then `complete` with a valid assertion) during a flood that would
+  evict the victim's challenge without the `begin` rate limit. (#51)
 
 ## [2.0.5] - 2026-12-13
 
