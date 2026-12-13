@@ -42,6 +42,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   an expired execution, whether a pre-assignment or a reclaimed lease expired
   (#71).
 
+- Workers that hit a task-secret refusal can still claim tasks whose secrets are
+  stored only for other workers. Reloading the keys file clears remembered
+  decryption refusals for every worker on its next poll. (#78, #40)
+
 - The worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
   forms into every strict `task_env` task environment (task commands and venv
   setup) when it runs with egress isolation, so a task that forgets to declare

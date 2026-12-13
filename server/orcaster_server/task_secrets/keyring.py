@@ -333,9 +333,15 @@ class _CachedKeyring(NamedTuple):
 # Lazy cache. It is invalidated if the path changes, or if
 # `reload_keyring_if_changed` finds the file changed.
 _KEYRING_CACHE: _CachedKeyring | None = None
+_KEYRING_GENERATION = 0
 # Signature of the last file that `reload_keyring_if_changed` could not load. It
 # avoids repeating the ERROR on every poll while the file stays the same.
 _REJECTED_SIG: _FileSig | None = None
+
+
+def keyring_generation() -> int:
+    """Process-wide generation of successful keys-file reloads."""
+    return _KEYRING_GENERATION
 
 
 def _stat_sig(raw: str) -> _FileSig:
@@ -410,7 +416,7 @@ def reload_keyring_if_changed() -> bool:
     `False`; it never raises. An invalid file already reported is not logged
     again while its signature does not change.
     """
-    global _KEYRING_CACHE, _REJECTED_SIG
+    global _KEYRING_CACHE, _KEYRING_GENERATION, _REJECTED_SIG
     raw = settings.task_secrets_keys_path
     if not raw or _KEYRING_CACHE is None or _KEYRING_CACHE.raw != raw:
         return False
@@ -428,6 +434,7 @@ def reload_keyring_if_changed() -> bool:
         )
         return False
     _KEYRING_CACHE = _CachedKeyring(raw, ring, sig)
+    _KEYRING_GENERATION += 1
     _REJECTED_SIG = None
     logger.info(
         "task_secrets.keys_reloaded: TASK_SECRETS_KEYS_PATH changed on disk; keyring reloaded; %s",

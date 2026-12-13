@@ -2878,8 +2878,9 @@ are more than three distinct undecryptable names at the front of the queue at
 once, tasks that use healthy secrets wait for that worker until the blocked
 ones leave the front of the queue or you fix or delete the secrets; tasks
 without stored secrets keep running all the same. With no keys loaded, no
-stored secret can be delivered and the server sets aside every task that uses
-them.
+stored secret can be delivered and the server sets aside, for that worker,
+every task that uses a stored secret that applies to it (workspace-wide or its
+own); a secret stored only for another worker does not hold the task back.
 
 The task itself only shows **queued**, with no message of its own: the reason
 is visible on the **Secrets** page and in the server log (below).
@@ -2964,15 +2965,17 @@ as always.
   lease renewal and the cancellation signals are saved all the same. Then the
   same poll picks again without the tasks that declare the refused names (up
   to 3 times per poll, accumulating names) and, with no keys or once those
-  picks are exhausted, without any task that uses stored secrets. If the key
+  picks are exhausted, without any task that uses stored secrets that apply
+  to that worker (workspace-wide rows or its own rows). If the key
   file is missing, that last pick chooses, poll after poll, among the queued
   tasks of the workspace until it finds one that does not use stored secrets;
   with a long queue made up only of blocked tasks this is a bounded index scan
   per poll.
 - Short refusal memory (`REFUSAL_MEMORY_SECONDS`, 30 s, per server process):
   after refusing a delivery, the process remembers what it could not deliver
-  to that worker (all the tasks with stored secrets if the keys are missing,
-  or those that declare the undecryptable names) and, while it lasts, the poll
+  to that worker (the tasks with stored secrets that apply to it if the keys
+  are missing, or those that declare the undecryptable names) and, while it
+  lasts, the poll
   goes straight to the pick that excludes them, without repeating the claim,
   the refusal and the `ROLLBACK TO SAVEPOINT`. When it expires, the next poll
   tries the normal pick. A valid change of the key file discards it at once (a

@@ -37,6 +37,22 @@ def test_unchanged_file_is_not_reloaded(keys: tuple[Path, bytes]) -> None:
     assert keyring.get_keyring() is ring
 
 
+def test_generation_advances_only_after_successful_reload(keys: tuple[Path, bytes]) -> None:
+    path, original_key = keys
+    keyring.get_keyring()
+    generation = keyring.keyring_generation()
+
+    path.write_text("not-a-fernet-key\n")
+    assert keyring.reload_keyring_if_changed() is False
+    assert keyring.keyring_generation() == generation
+
+    path.write_text(original_key.decode() + "\n" + Fernet.generate_key().decode() + "\n")
+    assert keyring.reload_keyring_if_changed() is True
+    assert keyring.keyring_generation() == generation + 1
+    assert keyring.reload_keyring_if_changed() is False
+    assert keyring.keyring_generation() == generation + 1
+
+
 def test_changed_valid_file_replaces_keyring(
     keys: tuple[Path, bytes], caplog: pytest.LogCaptureFixture
 ) -> None:

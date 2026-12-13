@@ -21,6 +21,7 @@ from orcaster_server.config import settings
 from orcaster_server.task_secrets.keyring import TaskSecretsKeyring
 from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
 from tests.test_poll_task_secrets import (  # noqa: F401 - `keys_file` is a fixture
+    _count_attempts,
     _create_task,
     _deliveries,
     _exec_statuses,
@@ -200,23 +201,92 @@ async def test_unconfigured_store_only_blocks_applicable_rows(
     assert await _task_status(migrated_db_url, t_b) == "queued"
 
 
+@pytest.mark.parametrize("pick", ["open", "push", "preassigned"])
+@pytest.mark.asyncio
+async def test_keys_missing_fallback_skips_only_applicable_secrets(
+    authed_admin_client: AsyncClient,
+    migrated_db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    pick: str,
+) -> None:
+    monkeypatch.setattr(settings, "task_secrets_keys_path", None)
+    ring = TaskSecretsKeyring([Fernet.generate_key()])
+    w1, k1 = await _register(authed_admin_client, hostname="worker-a")
+    w2, _ = await _register(authed_admin_client, hostname="worker-b")
+    await _set_secret("API_TOKEN", WIDE, ring=ring)
+    await _set_secret("GITHUB_TOKEN", W2, worker_id=w2, ring=ring)
+    options = {"target": f"worker:{w1}"}
+    if pick == "push":
+        options.update(target="1", delivery_mode="push", target_worker_id=w1)
+    elif pick == "preassigned":
+        assert (await _poll(authed_admin_client, w1, k1))["task"] is None
+        options["target"] = f"all:{w1}"
+
+    blocked = await _create_task(
+        authed_admin_client, **options, priority=2, payload={"task_env": ["API_TOKEN"]}
+    )
+    available = [
+        await _create_task(
+            authed_admin_client,
+            **options,
+            priority=priority,
+            payload={"task_env": ["GITHUB_TOKEN"]},
+        )
+        for priority in (1, 0)
+    ]
+
+    if pick == "push":
+        assert (await _poll(authed_admin_client, w1, k1, status="busy"))["task"] is None
+        assert await _exec_statuses(migrated_db_url, available[0]) == []
+
+    calls = _count_attempts(monkeypatch)
+    for task_id, attempts in zip(available, (2, 1), strict=True):
+        calls.clear()
+        task = (await _poll(authed_admin_client, w1, k1))["task"]
+        assert task is not None and task["task_id"] == task_id
+        assert task["secrets"] == {}
+        assert task["worker_scoped_secrets"] == []
+        assert len(calls) == attempts
+
+    assert await _exec_statuses(migrated_db_url, blocked) == (
+        ["assigned"] if pick == "preassigned" else []
+    )
+    assert await _deliveries(migrated_db_url) == []
+
+
+@pytest.mark.parametrize("pick", ["open", "push", "preassigned"])
 @pytest.mark.asyncio
 async def test_gate_counts_other_workers_rows_conservatively(
     authed_admin_client: AsyncClient,
     keys_file: Path,  # noqa: F811
     migrated_db_url: str,
+    pick: str,
 ) -> None:
-    """The version gate counts rows of any scope. A worker below the floor does
-    not receive a task whose name only has another worker's row; it stays
-    `queued` for a capable worker."""
+    """The version gate counts rows of any scope in all three picks. A worker
+    below the floor does not receive a task whose name only has another
+    worker's row; it stays `queued` for a capable worker."""
     w1, _ = await _register(authed_admin_client, hostname="worker-a")
-    old, k_old = await _register(authed_admin_client, hostname="old", version="0.46.0")
     await _set_secret("GITHUB_TOKENS", W1, worker_id=w1)
+    options: dict[str, str] = {"target": "1"}
+    if pick == "preassigned":
+        # Assigned while capable, then the worker comes back below the floor.
+        old, k_old = await _register(authed_admin_client, hostname="old")
+        assert (await _poll(authed_admin_client, old, k_old))["task"] is None
+        options["target"] = f"all:{old}"
+    else:
+        old, k_old = await _register(authed_admin_client, hostname="old", version="0.46.0")
+    if pick == "push":
+        options.update(delivery_mode="push", target_worker_id=old)
     task_id = await _create_task(
-        authed_admin_client, target="1", payload={"task_env": ["GITHUB_TOKENS"]}
+        authed_admin_client, **options, payload={"task_env": ["GITHUB_TOKENS"]}
     )
     assert (await _poll(authed_admin_client, old, k_old, version="0.46.0"))["task"] is None
-    assert await _task_status(migrated_db_url, task_id) == "queued"
+    assert await _exec_statuses(migrated_db_url, task_id) == (
+        ["assigned"] if pick == "preassigned" else []
+    )
+    assert await _task_status(migrated_db_url, task_id) == (
+        "dispatching" if pick == "preassigned" else "queued"
+    )
 
 
 def test_worker_scoped_secrets_default_and_wire_shape() -> None:
@@ -267,26 +337,34 @@ async def test_undecryptable_secret_does_not_block_tasks_with_healthy_secrets(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("other_worker_secret", [False, True])
 async def test_several_undecryptable_names_fall_back_to_tasks_without_stored_secrets(
     authed_admin_client: AsyncClient,
     keys_file: Path,  # noqa: F811
     migrated_db_url: str,
+    other_worker_secret: bool,
 ) -> None:
-    """More blocked names than retries: the last pick excludes every stored secret."""
+    """More blocked names than retries: the last pick excludes applicable secrets."""
     foreign = TaskSecretsKeyring([Fernet.generate_key()])
     names = [f"BAD_{i}" for i in range(6)]
     for name in names:
         await _set_secret(name, "x" * 20, ring=foreign)
     wid, key = await _register(authed_admin_client)
+    payload = {}
+    if other_worker_secret:
+        other, _ = await _register(authed_admin_client, hostname="other")
+        await _set_secret("GITHUB_TOKEN", W2, worker_id=other)
+        payload = {"task_env": ["GITHUB_TOKEN"]}
     blocked = [
         await _create_task(authed_admin_client, target="1", payload={"task_env": [name]})
         for name in names
     ]
-    plain = await _create_task(authed_admin_client, target="1", payload={})
+    free = await _create_task(authed_admin_client, target="1", payload=payload)
 
     body = await _poll(authed_admin_client, wid, key)
 
-    assert body["task"] is not None and body["task"]["task_id"] == plain
+    assert body["task"] is not None and body["task"]["task_id"] == free
+    assert body["task"]["secrets"] == {}
     for task_id in blocked:
         assert await _task_status(migrated_db_url, task_id) == "queued"
         assert await _exec_statuses(migrated_db_url, task_id) == []

@@ -540,6 +540,38 @@ async def test_keys_file_changed_on_disk_is_reloaded_without_restart(
     assert await _exec_statuses(migrated_db_url, task_id) == ["claimed"]
 
 
+@pytest.mark.asyncio
+async def test_keys_file_reload_invalidates_every_workers_refusal_memory(
+    authed_admin_client: AsyncClient,
+    keys_file: Path,
+) -> None:
+    from orcaster_server.api import poll
+
+    new_key = Fernet.generate_key()
+    await _set_secret("API_TOKEN", API_TOKEN_VALUE, ring=TaskSecretsKeyring([new_key]))
+    workers = [await _register(authed_admin_client, hostname=hostname) for hostname in ("w1", "w2")]
+    pending = []
+    for wid, key in workers:
+        task_id = await _create_task(
+            authed_admin_client,
+            target="1",
+            delivery_mode="push",
+            target_worker_id=wid,
+            payload={"task_env": ["API_TOKEN"]},
+        )
+        assert (await _poll(authed_admin_client, wid, key))["task"] is None
+        assert poll._refusal_memory[wid].names == {"API_TOKEN"}
+        pending.append((wid, key, task_id))
+
+    keys_file.write_text(keys_file.read_text() + new_key.decode() + "\n")
+
+    for wid, key, task_id in pending:
+        task = (await _poll(authed_admin_client, wid, key))["task"]
+        assert task is not None and task["task_id"] == task_id
+        assert task["secrets"] == {"API_TOKEN": API_TOKEN_VALUE}
+        assert wid not in poll._refusal_memory
+
+
 def test_poll_task_payload_repr_hides_secrets() -> None:
     import uuid
     from datetime import UTC, datetime
