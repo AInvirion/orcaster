@@ -201,7 +201,8 @@ def test_denylisted_keeps_its_own_message_and_no_missing_warning(caplog):
         warn_missing_declared(["ORCH_API_KEY"], task_id="12345", source=SRC)
     messages = [r.getMessage() for r in caplog.records]
     assert messages == [
-        "task_id=12345 task declared denylisted env var 'ORCH_API_KEY'; refusing to inject"
+        "task_id=12345 task declared denylisted env vars; refusing to inject "
+        "(1 total): 'ORCH_API_KEY'"
     ]
 
 
@@ -356,7 +357,7 @@ def test_denylisted_entry_with_a_value_never_logs_the_value(caplog):
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         warn_reserved_env(["ORCH_X=secret"], task_id="12345")
     assert [r.getMessage() for r in caplog.records] == [
-        "task_id=12345 task declared denylisted env var 'ORCH_X'; refusing to inject"
+        "task_id=12345 task declared denylisted env vars; refusing to inject (1 total): 'ORCH_X'"
     ]
     assert "secret" not in caplog.text
     assert "ORCH_X=secret" not in caplog.text
@@ -383,7 +384,7 @@ def test_denylisted_entry_without_a_value_keeps_logging_its_name(caplog):
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         warn_reserved_env(["ORCH_FOO"], task_id="12345")
     assert [r.getMessage() for r in caplog.records] == [
-        "task_id=12345 task declared denylisted env var 'ORCH_FOO'; refusing to inject"
+        "task_id=12345 task declared denylisted env vars; refusing to inject (1 total): 'ORCH_FOO'"
     ]
 
 
@@ -394,8 +395,8 @@ def test_denylisted_entry_whose_name_part_is_invalid_is_only_counted(caplog):
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         warn_reserved_env(declared, task_id="12345")
     assert [r.getMessage() for r in caplog.records] == [
-        "task_id=12345 task declared 2 denylisted env entry(ies) that are not valid variable names "
-        "(text omitted); refusing to inject"
+        "task_id=12345 task declared denylisted env vars; refusing to inject (2 total); "
+        "2 unlistable entry(ies) (text omitted)"
     ]
     assert "secret" not in caplog.text
     assert "FORGED" not in caplog.text
@@ -408,10 +409,8 @@ def test_denylisted_valid_and_invalid_entries_log_the_name_and_one_aggregated_co
         warn_reserved_env(declared, task_id="12345")
     messages = [r.getMessage() for r in caplog.records]
     assert messages == [
-        "task_id=12345 task declared denylisted env var 'ORCH_X'; refusing to inject",
-        "task_id=12345 task declared denylisted env var 'ORCH_FOO'; refusing to inject",
-        "task_id=12345 task declared 2 denylisted env entry(ies) that are not valid variable names "
-        "(text omitted); refusing to inject",
+        "task_id=12345 task declared denylisted env vars; refusing to inject (4 total): "
+        "'ORCH_X', 'ORCH_FOO'; 2 unlistable entry(ies) (text omitted)"
     ]
     assert "secret" not in caplog.text
     assert "FORGED" not in caplog.text
@@ -446,10 +445,10 @@ def test_warn_reserved_env_uses_only_names_and_counts_invalid_secret_keys(caplog
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         warn_reserved_env([], task_id="12345", secrets=secrets)
     assert [r.getMessage() for r in caplog.records] == [
-        "task_id=12345 server secret for reserved env var 'HOME' refused; worker value applies",
-        "task_id=12345 refused 1 server secret(s) with reserved env names that are not "
-        "listable (invalid or token-like; text omitted)",
+        "task_id=12345 refused server secrets with reserved env names; worker values apply "
+        "(2 total): 'HOME'; 1 unlistable entry(ies) (text omitted)"
     ]
+    assert "inline-value" not in caplog.text
 
 
 def test_warn_reserved_env_lists_refused_secrets_in_sorted_order(caplog):
@@ -457,9 +456,8 @@ def test_warn_reserved_env_lists_refused_secrets_in_sorted_order(caplog):
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         warn_reserved_env([], task_id="12345", secrets=secrets)
     assert [r.getMessage() for r in caplog.records] == [
-        "task_id=12345 server secret for reserved env var 'HOME' refused; worker value applies",
-        "task_id=12345 server secret for reserved env var 'LD_PRELOAD' refused; "
-        "worker value applies",
+        "task_id=12345 refused server secrets with reserved env names; worker values apply "
+        "(2 total): 'HOME', 'LD_PRELOAD'"
     ]
 
 
@@ -467,6 +465,45 @@ def test_warn_reserved_env_is_silent_in_legacy_mode(caplog):
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         warn_reserved_env(None, task_id="12345", secrets={"HOME": SERVER_SECRET})
     assert caplog.records == []
+
+
+def test_warn_reserved_env_caps_each_list_and_counts_omitted_names(caplog):
+    limit = MISSING_NAMES_LOG_LIMIT
+    denied = [f"ORCH_DENIED_{i:03d}" for i in range(limit + 2)]
+    refused = [f"LD_REFUSED_{i:03d}" for i in range(limit + 2)]
+    long_denied = "ORCH_" + "D" * TASK_ENV_NAME_MAX_LEN
+    long_refused = "LD_" + "R" * TASK_ENV_NAME_MAX_LEN
+    invalid_denied = "ORCH_BAD\nFORGED=inline-value"
+    invalid_refused = "hf_REDACT_CA_BUNDLE"
+    secrets = _NamesOnly(dict.fromkeys([long_refused, invalid_refused, *refused], SERVER_SECRET))
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        warn_reserved_env(
+            [long_denied, invalid_denied, f"{denied[0]}=inline-value", *denied],
+            task_id="12345",
+            secrets=secrets,
+        )
+
+    assert len(caplog.records) == 2
+    assert all(record.levelno == logging.WARNING for record in caplog.records)
+    denied_warning, refused_warning = caplog.messages
+    for message, names in ((denied_warning, denied), (refused_warning, refused)):
+        assert message.startswith("task_id=12345 ")
+        assert [name for name in names if repr(name) in message] == names[:limit]
+        assert "2 more name(s) not listed" in message
+        assert f"1 name(s) longer than {TASK_ENV_NAME_MAX_LEN} characters" in message
+        assert "1 unlistable entry(ies) (text omitted)" in message
+    assert denied_warning.count(repr(denied[0])) == 1
+    for hidden in (
+        long_denied,
+        long_refused,
+        "ORCH_BAD",
+        "FORGED",
+        "inline-value",
+        invalid_refused,
+        SERVER_SECRET,
+    ):
+        assert hidden not in caplog.text
 
 
 def test_missing_declared_names_counts_a_server_secret_as_present():

@@ -1312,7 +1312,7 @@ async def test_run_external_refused_server_name_logged_and_masked(
     api = _CaptureAPI()
     task = _task(
         payload={"requirements": [], "commands": ["echo hi"], "task_env": ["HOME"]},
-        secrets={"HOME": SECRET},
+        secrets={"HOME": SECRET, "LD_PRELOAD": OTHER},
     )
 
     async def fake_spawn_uv(*args, **kwargs):
@@ -1327,13 +1327,16 @@ async def test_run_external_refused_server_name_logged_and_masked(
     assert captured["env"]["HOME"] == "/home/orcaster"
     assert _joined(api.events, "stdout") == f"echo {MASK}\n"
     line = next(r.getMessage() for r in caplog.records if "task_env sources" in r.getMessage())
-    assert "refused_server=[HOME]" in line
+    assert "refused_server=[HOME,LD_PRELOAD]" in line
     assert [
         r.getMessage()
         for r in caplog.records
-        if r.levelno == logging.WARNING and "HOME" in r.getMessage() and "refused" in r.getMessage()
-    ] == ["task_id=42 server secret for reserved env var 'HOME' refused; worker value applies"]
-    assert all(SECRET not in r.getMessage() for r in caplog.records)
+        if r.levelno == logging.WARNING and "refused" in r.getMessage()
+    ] == [
+        "task_id=42 refused server secrets with reserved env names; worker values apply "
+        "(2 total): 'HOME', 'LD_PRELOAD'"
+    ]
+    assert all(SECRET not in r.getMessage() and OTHER not in r.getMessage() for r in caplog.records)
 
 
 async def test_run_external_sources_line_never_lists_entry_text_or_forges_a_line(

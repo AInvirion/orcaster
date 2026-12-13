@@ -310,9 +310,8 @@ async def test_denied_and_reserved_names_warn_once_per_execution(
         assert "ORCH_X" not in env
         assert env["HOME"] == "/home/test"
     assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
-        "task_id=exec-reserved task declared denylisted env var 'ORCH_X'; refusing to inject",
-        "task_id=exec-reserved task declared 1 denylisted env entry(ies) that are not valid "
-        "variable names (text omitted); refusing to inject",
-        "task_id=exec-reserved server secret for reserved env var 'HOME' refused; "
-        "worker value applies",
+        "task_id=exec-reserved task declared denylisted env vars; refusing to inject "
+        "(2 total): 'ORCH_X'; 1 unlistable entry(ies) (text omitted)",
+        "task_id=exec-reserved refused server secrets with reserved env names; worker values apply "
+        "(1 total): 'HOME'",
     ]

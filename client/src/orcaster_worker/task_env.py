@@ -528,50 +528,51 @@ def required_env_names(payload: Mapping[str, object]) -> list[str] | None:
     return list(required)
 
 
+def _warn_reserved_names(task_id: str, message: str, names: Sequence[str], unlistable: int) -> None:
+    if not names and not unlistable:
+        return
+    listed, left_out, too_long = cap_names_for_log(names)
+    details = ": " + ", ".join(repr(name) for name in listed) if listed else ""
+    if left_out:
+        details += f"; {left_out} more name(s) not listed"
+    if too_long:
+        details += (
+            f"; {too_long} name(s) longer than {TASK_ENV_NAME_MAX_LEN} characters (text omitted)"
+        )
+    if unlistable:
+        details += f"; {unlistable} unlistable entry(ies) (text omitted)"
+    log.warning("task_id=%s %s (%d total)%s", task_id, message, len(names) + unlistable, details)
+
+
 def warn_reserved_env(
     declared: list[str] | None,
     *,
     task_id: str,
     secrets: Mapping[str, str] | None = None,
 ) -> None:
-    """Warn once per execution for each denied name and refused reserved secret key.
+    """Emit at most one warning each for denied names and refused reserved keys.
 
     The names come from ``describe_env_sources`` (the same classification as the
     ``task_env sources`` line), so both report the same ``denied`` and
-    ``refused_server`` sets. Only names are read, never secret values; an entry or
+    ``refused_server`` sets. The warnings use the same name limits as the
+    missing-names warning. Only names are read, never secret values; an entry or
     key that ``_listable_name`` rejects is only counted."""
     sources = describe_env_sources(declared, source={}, secrets=secrets)
     if sources.legacy:
         return
-    for name in sources.denied:
-        log.warning(
-            "task_id=%s task declared denylisted env var %r; refusing to inject", task_id, name
-        )
-    if sources.invalid_denied:
-        log.warning(
-            "task_id=%s task declared %d denylisted env entry(ies) that are not valid variable "
-            "names (text omitted); refusing to inject",
-            task_id,
-            sources.invalid_denied,
-        )
-    unlistable_refused = 0
-    for name in sources.refused_server:
-        listable = _listable_name(name)
-        if listable is None:
-            unlistable_refused += 1
-            continue
-        log.warning(
-            "task_id=%s server secret for reserved env var %r refused; worker value applies",
-            task_id,
-            listable,
-        )
-    if unlistable_refused:
-        log.warning(
-            "task_id=%s refused %d server secret(s) with reserved env names that are not "
-            "listable (invalid or token-like; text omitted)",
-            task_id,
-            unlistable_refused,
-        )
+    _warn_reserved_names(
+        task_id,
+        "task declared denylisted env vars; refusing to inject",
+        sources.denied,
+        sources.invalid_denied,
+    )
+    refused = [name for key in sources.refused_server if (name := _listable_name(key)) is not None]
+    _warn_reserved_names(
+        task_id,
+        "refused server secrets with reserved env names; worker values apply",
+        refused,
+        len(sources.refused_server) - len(refused),
+    )
 
 
 def warn_missing_declared(
