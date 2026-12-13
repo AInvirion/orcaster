@@ -968,11 +968,17 @@ async def test_concurrent_http_login_complete_has_single_winner(
 
     real_take = passkey_service._take_challenge
     taken: list[bool] = []
+    entered = 0
+    entered_while_winner_held: list[int] = []
 
     async def slow_take(db, challenge_id, kind):
+        nonlocal entered
+        entered += 1
         got = await real_take(db, challenge_id, kind)
         taken.append(got is not None)
         await asyncio.sleep(0.2)  # keeps the tx open until the service commit
+        if got is not None:
+            entered_while_winner_held.append(entered)
         return got
 
     monkeypatch.setattr(passkey_service, "_take_challenge", slow_take)
@@ -981,6 +987,9 @@ async def test_concurrent_http_login_complete_has_single_winner(
     )
 
     assert sorted(taken) == [False, True]
+    # The loser entered the take while the winner still held the row: the
+    # requests overlapped, they did not run one after the other.
+    assert entered_while_winner_held == [2]
     assert sorted(r.status_code for r in results) == [200, 401]
     assert sum(bool(r.cookies.get("session")) for r in results) == 1
     assert await _count_sessions(db_session) == 1
@@ -989,7 +998,7 @@ async def test_concurrent_http_login_complete_has_single_winner(
 
 @pytest.mark.asyncio
 async def test_login_complete_value_error_is_500_and_retry_with_same_cookie_is_401(
-    app_client, db_session, monkeypatch
+    app_client, db_session, monkeypatch, caplog
 ):
     # A ValueError raised by verification is not a client error: it takes the
     # generic 500. The challenge was committed as consumed before verifying, so
@@ -1017,9 +1026,14 @@ async def test_login_complete_value_error_is_500_and_retry_with_same_cookie_is_4
 
     # The retry verifies for real: only the missing challenge can reject it.
     monkeypatch.setattr(webauthn, "verify_authentication_response", real_verify)
+    caplog.clear()
+    caplog.set_level(logging.INFO, logger="orcaster_server.auth.service.passkey")
     second = await _post_complete(app, cid, body.encode())
 
     assert second.status_code == 401
+    assert any(
+        "challenge missing, expired or of another kind" in r.getMessage() for r in caplog.records
+    )
     assert second.json() == {"ok": False}
     assert "session=" not in second.headers.get("set-cookie", "")
     assert await _count_sessions(db_session) == 0

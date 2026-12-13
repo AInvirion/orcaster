@@ -1,4 +1,5 @@
 import json
+import logging
 
 import pytest
 from sqlalchemy import text
@@ -70,7 +71,9 @@ async def test_registration_options_require_discoverable_credential(db_session):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attestation", ["invalid", "valid"])
-async def test_failed_register_complete_leaves_challenge_row(app_client, db_session, attestation):
+async def test_failed_register_complete_leaves_challenge_row(
+    app_client, db_session, attestation, caplog
+):
     # Unlike login, registration consumes its challenge inside the handler's
     # single transaction, without its own commit: a failed `register/complete`
     # rolls the consumption back and the challenge row stays until its TTL.
@@ -101,12 +104,17 @@ async def test_failed_register_complete_leaves_challenge_row(app_client, db_sess
     cookie = base64.urlsafe_b64encode(json.dumps({"cid": cid, "name": "Ada"}).encode()).decode()
 
     transport = ASGITransport(app=app, raise_app_exceptions=False)
+    caplog.set_level(logging.INFO, logger="orcaster_server.auth.service.passkey")
     async with AsyncClient(
         transport=transport, base_url="http://test", cookies={"webauthn_challenge": cookie}
     ) as client:
         res = await client.post("/auth/accept/no-such-token/register/complete", content=body)
 
     assert res.status_code == expected_status
+    # The 400 must come from the attestation check, after the take; the cookie
+    # parse or a malformed cid would also give 400 without consuming anything.
+    rejected = [r for r in caplog.records if "attestation rejected" in r.getMessage()]
+    assert len(rejected) == (1 if attestation == "invalid" else 0)
     assert "session=" not in res.headers.get("set-cookie", "")
     await db_session.rollback()
     left = await db_session.execute(
