@@ -192,11 +192,24 @@ ro_fixture() {
 @test "run-fleet: stamps WORKER_COUNT env files with token and name" {
     run bash "$SCRIPT"
     [ "$status" -eq 0 ]
+    refute_out "$output" "ORCH_WORKER_NAME in EXTRA_ENV"
     for i in 1 2 3; do
         [ -f "$CONFIG_DIR/env.$i" ]
         grep -q '^ORCH_ENROLLMENT_TOKEN=tok-fleet$' "$CONFIG_DIR/env.$i"
         grep -q "^ORCH_WORKER_NAME=myfleet-$i\$" "$CONFIG_DIR/env.$i"
     done
+}
+
+@test "run-fleet: warns which name from EXTRA_ENV overrides the stamped name" {
+    printf 'ORCH_WORKER_NAME=existing-name\n' > "$CONFIG_DIR/env.1"
+    printf "EXTRA_ENV='ORCH_WORKER_NAME=earlier-name\n  ORCH_WORKER_NAME=override-name\r\nEXAMPLE_TOKEN=secret-sentinel'\n" >> "$ENV_FILE_OVERRIDE"
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "ORCH_WORKER_NAME in EXTRA_ENV overrides the stamped name. The container will use 'override-name'."
+    refute_out "$output" "earlier-name"
+    refute_out "$output" "secret-sentinel"
+    assert_out "$output" "Worker 1/3 (existing-name)"
+    [ "$(sed -n 's/^ORCH_WORKER_NAME=//p' "$CONFIG_DIR/env.1" | head -n1)" = "existing-name" ]
 }
 
 @test "run-fleet: rerun keeps the name already stamped in env.N" {
@@ -389,7 +402,7 @@ P
     run bash "$SCRIPT"
     [ "$status" -eq 0 ]
     assert_out "$output" "2/2"
-    grep -q 'podman unshare grep' "$CALLS"
+    grep -q 'podman unshare sh -c' "$CALLS"
 }
 
 @test "run-fleet: aborts early if a worker is left without credentials" {
@@ -402,9 +415,8 @@ ORCH_ENROLLMENT_TOKEN=
 WORKER_COUNT=3
 WORKER_NAME_PREFIX=myfleet
 EOF
-    # Real state.json probe: with the default podman mock,
-    # `volume inspect` returns no mountpoint, that is, there is no volume.
     unset ENROLL_CHECK
+    state_podman_mock
     run bash "$SCRIPT"
     [ "$status" -ne 0 ]
     out="$output"
@@ -449,20 +461,32 @@ EOF
 # tests use the REAL probe (worker_enrolled) with a podman mock that resolves
 # the volume to a test directory and runs `podman unshare` directly.
 
-# podman mock with volumes in $FLEET_VOLS. A volume without a directory makes
-# `volume inspect` fail, like the real podman with a nonexistent volume.
+# podman mock with volumes in $FLEET_VOLS. Missing directories are absent
+# volumes, and an existing volume can fail inspection independently.
 state_podman_mock() {
     export FLEET_VOLS="$T/volumes"
     mkdir -p "$FLEET_VOLS"
     cat > "$T/bin/podman" <<'P'
 #!/usr/bin/env bash
 echo "podman $*" >> "$CALLS"
+if [ "${1:-}" = "volume" ] && [ "${2:-}" = "exists" ]; then
+    [ -d "$FLEET_VOLS/$3/_data" ]
+    exit "$?"
+fi
 if [ "${1:-}" = "volume" ] && [ "${2:-}" = "inspect" ]; then
+    if [ "${VOLUME_INSPECT_FAILS:-0}" = 1 ]; then
+        echo "Error: cannot read volume metadata" >&2
+        exit 125
+    fi
     [ -d "$FLEET_VOLS/$3/_data" ] || { echo "Error: no such volume $3" >&2; exit 125; }
     printf '%s/%s/_data\n' "$FLEET_VOLS" "$3"
     exit 0
 fi
 if [ "${1:-}" = "unshare" ]; then
+    if [ "${UNSHARE_FAILS:-0}" = 1 ]; then
+        echo "Error: cannot enter user namespace" >&2
+        exit 125
+    fi
     shift
     exec "$@"
 fi
@@ -503,7 +527,7 @@ EOF
     run bash "$SCRIPT"
     out="$output"
     # The probe ran for worker 2 even though ORCH_API_KEY is set.
-    grep -q 'podman volume inspect orcaster-data-2' "$CALLS"
+    grep -q 'podman volume exists orcaster-data-2' "$CALLS"
     assert_out "$out" "Worker 2 has only ORCH_API_KEY"
     assert_out "$out" "orcaster-data-2"
     refute_out "$out" "Worker 1 has only ORCH_API_KEY"
@@ -592,7 +616,7 @@ EOF
     for i in 1 2 3; do
         grep -qx 'ORCH_TASK_ISOLATION=uid' "$CONFIG_DIR/env.$i"
         grep -qx 'ORCH_ENROLLMENT_TOKEN=' "$CONFIG_DIR/env.$i"
-        grep -q "podman unshare grep .*orcaster-data-$i/_data/state.json" "$CALLS"
+        assert_out "$output" "state.json in orcaster-data-$i holds worker_id and api_key"
     done
 }
 
@@ -614,13 +638,76 @@ EOF
     [ "$status" -ne 0 ]
 }
 
+@test "run-fleet: step 2/2 keeps a worker with an empty api_key pending" {
+    unset ENROLL_CHECK
+    export ENROLL_WAIT=0
+    state_podman_mock
+    write_state 1 "wid-1" "key-1"
+    write_state 2 "wid-2" ""
+    write_state 3 "wid-3" "key-3"
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "1/2"
+    assert_out "$output" "Enrollment timeout (0s): worker(s) not enrolled: 2."
+    refute_out "$output" "2/2"
+}
+
+@test "run-fleet: reports a user namespace failure before touching workers" {
+    empty_token_setup_env
+    unset ENROLL_CHECK
+    state_podman_mock
+    write_state 1 "wid-secret" "key-secret"
+    export UNSHARE_FAILS=1
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "podman unshare failed"
+    assert_out "$output" "cannot enter user namespace"
+    assert_out "$output" "worker 1 (volume orcaster-data-1)"
+    assert_out "$output" "subuid"
+    refute_out "$output" "have no credentials"
+    refute_out "$output" "Mint a multi-use token"
+    refute_out "$output" "key-secret"
+    run grep -q 'up client' "$CALLS"
+    [ "$status" -ne 0 ]
+}
+
+@test "run-fleet: reports a volume inspect failure before touching workers" {
+    empty_token_setup_env
+    unset ENROLL_CHECK
+    state_podman_mock
+    write_state 1 "wid-1" "key-1"
+    export VOLUME_INSPECT_FAILS=1
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "podman volume inspect failed"
+    assert_out "$output" "cannot read volume metadata"
+    refute_out "$output" "have no credentials"
+    run grep -q 'up client' "$CALLS"
+    [ "$status" -ne 0 ]
+}
+
+@test "run-fleet: step 2/2 reports a state read error without a timeout" {
+    unset ENROLL_CHECK
+    export ENROLL_WAIT=0
+    state_podman_mock
+    mkdir -p "$FLEET_VOLS/orcaster-data-1/_data/state.json"
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "1/2"
+    assert_out "$output" "podman unshare failed"
+    assert_out "$output" "worker 1 (volume orcaster-data-1)"
+    refute_out "$output" "Enrollment timeout"
+    refute_out "$output" "2/2"
+}
+
 @test "run-fleet: a worker without state.json aborts before any worker is brought up" {
     empty_token_setup_env
     unset ENROLL_CHECK
     state_podman_mock
     write_state 1 "wid-1" "key-1"
+    mkdir -p "$FLEET_VOLS/orcaster-data-2/_data"
     write_state 3 "wid-3" "key-3"
-    # Worker 2 has no volume (never enrolled). Worker 1 is enrolled and comes
+    # Worker 2 has an empty volume. Worker 1 is enrolled and comes
     # FIRST: it used to be stopped and recreated before the abort (#29).
     run bash "$SCRIPT"
     [ "$status" -ne 0 ]

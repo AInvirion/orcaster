@@ -31,7 +31,8 @@ RUN_AS_WORKER="${RUN_AS_WORKER-as_worker}"
 # root from here.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 : "${AUTOSTART_SCRIPT:=$SCRIPT_DIR/06-autostart.sh}"
-# ENROLL_CHECK: command that answers 0 if worker N (its only arg) already enrolled.
+# ENROLL_CHECK: command for worker N (its only arg). Returns 0 for local state,
+# 1 for missing or incomplete state, and 2 for a probe error.
 # Same "-" convention as RUN_AS_WORKER: an empty value/test mock is respected.
 ENROLL_CHECK="${ENROLL_CHECK-worker_enrolled}"
 
@@ -42,28 +43,56 @@ ENROLL_CHECK="${ENROLL_CHECK-worker_enrolled}"
 # (it then gets 401 and restarts). Step 2/2 and the pre-flight report it as
 # "state.json present", never as "visible on the server".
 #
-# It requires BOTH keys with a non-empty value, the same rule the worker applies
-# on startup (client/src/orcaster_worker/state.py, `load`): with only one, or
-# with an empty value, the worker discards the file and asks for the token
-# again. That way "enrolled" means here the same as for the worker, and both
-# step 2/2 and the credentials pre-flight use it.
+# The probe looks for both keys followed by the start of a non-empty quoted
+# string, as written by state.save. It matches text without parsing JSON, so
+# a truncated file can pass even when the worker cannot load it.
 #
 # Only `grep -q`: the content of state.json (the api_key) is never printed.
 worker_enrolled() {
-    local n="$1" vol mp key
+    local n="$1" vol mp diagnostic rc=0
     vol="$(worker_volume "$n")"
+    # volume inspect fails for both an absent volume and a storage error.
+    # volume exists reserves exit 1 for absence.
     # shellcheck disable=SC2086 # intentional word-split of RUN_AS_WORKER
-    mp="$($RUN_AS_WORKER podman volume inspect "$vol" --format '{{.Mountpoint}}' 2>/dev/null)" || return 1
-    [ -n "$mp" ] || return 1
+    diagnostic="$($RUN_AS_WORKER podman volume exists "$vol" 2>&1 >/dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        [ "$rc" -eq 1 ] && [ -z "$diagnostic" ] && return 1
+        warn "podman volume exists failed (exit $rc)${diagnostic:+: $diagnostic}"
+        return 2
+    fi
+    # shellcheck disable=SC2086 # intentional word-split of RUN_AS_WORKER
+    if ! mp="$($RUN_AS_WORKER podman volume inspect "$vol" --format '{{.Mountpoint}}')" || [ -z "$mp" ]; then
+        warn "podman volume inspect failed to get a mountpoint for $vol."
+        return 2
+    fi
     # podman unshare: the container runs as USER orcaster (internal uid 1000),
     # so in rootless mode state.json ends up 0600 owned by a host SUBUID,
     # unreadable by the host's orcaster (a direct grep would give EACCES and
     # step 2/2 would always time out). Inside the userns the file is readable.
-    for key in worker_id api_key; do
-        # shellcheck disable=SC2086 # intentional word-split of RUN_AS_WORKER
-        $RUN_AS_WORKER podman unshare grep -Eq "\"$key\"[[:space:]]*:[[:space:]]*\"[^\"]" \
-            "$mp/state.json" 2>/dev/null || return 1
-    done
+    # The inner shell uses exit 3 for missing state or no match. Exit 1 from
+    # the outer command can also come from sudo before the probe runs.
+    # shellcheck disable=SC2086,SC2016 # split RUN_AS_WORKER and expand variables inside sh
+    diagnostic="$($RUN_AS_WORKER podman unshare sh -c '
+        cd -- "$1" || exit 2
+        if [ ! -e state.json ] && [ ! -L state.json ]; then exit 3; fi
+        for key in worker_id api_key; do
+            grep -Eq "\"$key\"[[:space:]]*:[[:space:]]*\"[^\"]" state.json || {
+                [ "$?" -eq 1 ] && exit 3
+                exit 2
+            }
+        done
+    ' sh "$mp" 2>&1 >/dev/null)" || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        3) return 1 ;;
+    esac
+    warn "podman unshare failed (exit $rc)${diagnostic:+: $diagnostic}"
+    return 2
+}
+
+enrollment_probe_failed() {
+    die "Enrollment probe failed for worker $1 (volume $(worker_volume "$1")).
+    Check Podman, the subuid/subgid mappings and the runtime directory for $WORKER_USER."
 }
 
 # Existence probe for a systemd --user unit, with THREE answers rather than two:
@@ -175,6 +204,8 @@ for i in $(seq 1 "$WORKER_COUNT"); do
     # shellcheck disable=SC2086 # intentional word-split of ENROLL_CHECK
     if $ENROLL_CHECK "$i"; then
         echo ">> Worker $i: no token, but state.json in $(worker_volume "$i") holds worker_id and api_key: reusing that identity (local check, not verified against the server)."
+    elif [ "$?" -ne 1 ]; then
+        enrollment_probe_failed "$i"
     elif [ -f "$env_file" ] && grep -q '^ORCH_API_KEY=.\+$' "$env_file"; then
         warn "Worker $i has only ORCH_API_KEY in $env_file, no token and no state.json
     with worker_id and api_key in the volume $(worker_volume "$i"). The worker does not
@@ -188,8 +219,8 @@ done
 if [ -n "$no_creds" ]; then
     die "These worker(s) have no credentials, no worker was touched:$no_creds
     ORCH_ENROLLMENT_TOKEN is empty in setup.env, their env.N has no previous
-    token and their volume has no state.json with worker_id and api_key (or it
-    could not be read as $WORKER_USER). ORCH_API_KEY is not a credential: the
+    token and their volume has no state.json with worker_id and api_key.
+    ORCH_API_KEY is not a credential: the
     worker does not read it. Mint a multi-use token and put it in setup.env."
 fi
 
@@ -648,7 +679,12 @@ while true; do
     pending=""
     for i in $(seq 1 "$WORKER_COUNT"); do
         # shellcheck disable=SC2086 # intentional word-split of ENROLL_CHECK
-        $ENROLL_CHECK "$i" || pending="$pending $i"
+        if $ENROLL_CHECK "$i"; then
+            continue
+        elif [ "$?" -ne 1 ]; then
+            enrollment_probe_failed "$i"
+        fi
+        pending="$pending $i"
     done
     [ -z "$pending" ] && break
     if [ "$elapsed" -ge "$ENROLL_WAIT" ]; then
