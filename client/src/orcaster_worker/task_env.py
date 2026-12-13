@@ -559,7 +559,7 @@ def warn_reserved_env(
         )
 
     invalid_reserved = 0
-    for name in secrets or {}:
+    for name in sorted(secrets or {}):
         if _denylisted(name) or not is_reserved_env_name(name):
             continue
         if _listable_name(name) is None:
@@ -572,7 +572,8 @@ def warn_reserved_env(
             )
     if invalid_reserved:
         log.warning(
-            "task_id=%s refused %d server secret(s) with invalid reserved env names (text omitted)",
+            "task_id=%s refused %d server secret(s) with reserved env names that are not "
+            "listable (invalid or token-like; text omitted)",
             task_id,
             invalid_reserved,
         )

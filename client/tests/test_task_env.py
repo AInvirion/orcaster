@@ -447,7 +447,19 @@ def test_warn_reserved_env_uses_only_names_and_counts_invalid_secret_keys(caplog
         warn_reserved_env([], task_id="12345", secrets=secrets)
     assert [r.getMessage() for r in caplog.records] == [
         "task_id=12345 server secret for reserved env var 'HOME' refused; worker value applies",
-        "task_id=12345 refused 1 server secret(s) with invalid reserved env names (text omitted)",
+        "task_id=12345 refused 1 server secret(s) with reserved env names that are not "
+        "listable (invalid or token-like; text omitted)",
+    ]
+
+
+def test_warn_reserved_env_lists_refused_secrets_in_sorted_order(caplog):
+    secrets = _NamesOnly({"LD_PRELOAD": SERVER_SECRET, "HOME": SERVER_SECRET})
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        warn_reserved_env([], task_id="12345", secrets=secrets)
+    assert [r.getMessage() for r in caplog.records] == [
+        "task_id=12345 server secret for reserved env var 'HOME' refused; worker value applies",
+        "task_id=12345 server secret for reserved env var 'LD_PRELOAD' refused; "
+        "worker value applies",
     ]
 
 
