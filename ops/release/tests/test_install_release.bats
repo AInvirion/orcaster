@@ -962,17 +962,136 @@ EOS
     [ "$output" = "old-code" ]
 }
 
-@test "install-release: an empty or commented EXAMPLE_PROTECTED_VAR does not trigger the gate" {
-    # Empty, only spaces, commented, or overridden by a last empty occurrence:
-    # the worker treats it as absent (os.environ.get(...).strip()).
-    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR=\nORCH_ENROLLMENT_TOKEN=tok\n' > "$T/env.vacio"
-    worker_host < "$T/env.vacio"
-    printf 'EXAMPLE_PROTECTED_VAR=  \n# EXAMPLE_PROTECTED_VAR=%s\n' "$GATE_SENTINEL" >> "$CONFIG_DIR/env.1"
-    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR=%s\nEXAMPLE_PROTECTED_VAR=\n' "$GATE_SENTINEL" >> "$CONFIG_DIR/env.1"
-    run_restart_deploy
-    [ "$status" -eq 0 ]
+# Empty, only spaces, commented, or overridden by a last empty occurrence: the
+# worker treats it as absent (os.environ.get(...).strip()). One case each, so
+# none of them passes only because a later line wins.
+assert_gate_passes() {
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    refute_contains "$output" "$GATE_SENTINEL"
     run cat "$INSTALL_DIR/marker.txt"
     [ "$output" = "new-code" ]
+}
+
+@test "install-release: an empty EXAMPLE_PROTECTED_VAR does not trigger the gate" {
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR=\nORCH_ENROLLMENT_TOKEN=tok\n' | worker_host
+    run_restart_deploy
+    assert_gate_passes
+}
+
+@test "install-release: an EXAMPLE_PROTECTED_VAR with only whitespace does not trigger the gate" {
+    # \f and \v included: the worker's str.strip() removes them too.
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR= \t\f\v \n' | worker_host
+    run_restart_deploy
+    assert_gate_passes
+}
+
+@test "install-release: a commented EXAMPLE_PROTECTED_VAR does not trigger the gate" {
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\n# EXAMPLE_PROTECTED_VAR=%s\n  #EXAMPLE_PROTECTED_VAR=%s\n' \
+        "$GATE_SENTINEL" "$GATE_SENTINEL" | worker_host
+    run_restart_deploy
+    assert_gate_passes
+}
+
+@test "install-release: an EXAMPLE_PROTECTED_VAR overridden by a last empty occurrence does not trigger the gate" {
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR=%s\nEXAMPLE_PROTECTED_VAR=\n' "$GATE_SENTINEL" | worker_host
+    run_restart_deploy
+    assert_gate_passes
+}
+
+@test "install-release: a CRLF env.N with EXAMPLE_PROTECTED_VAR aborts, and with an empty value or the flag passes" {
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\r\nEXAMPLE_PROTECTED_VAR=%s\r\nORCH_ENFORCE_ISOLATION=false\r\n' \
+        "$GATE_SENTINEL" | worker_host
+    run_restart_deploy
+    assert_contains "$output" "$CONFIG_DIR/env.1"
+    assert_gate_abort_without_swap
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\r\nEXAMPLE_PROTECTED_VAR=\r\n' | worker_host
+    run_restart_deploy
+    assert_gate_passes
+    rm -rf "$INSTALL_DIR" "$(dirname "$INSTALL_DIR")/.orcaster.old"
+    mkdir -p "$INSTALL_DIR"
+    echo "old-code" > "$INSTALL_DIR/marker.txt"
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\r\nEXAMPLE_PROTECTED_VAR=%s\r\nORCH_ENFORCE_ISOLATION=true\r\n' \
+        "$GATE_SENTINEL" | worker_host
+    run_restart_deploy
+    assert_gate_passes
+}
+
+# A line with only a name makes podman --env-file pass that variable through
+# from the caller's environment: its value is unknown, so a protected name on
+# a bare line must abort (unless the flag is true); any other bare name stays
+# ignored.
+@test "install-release: a bare EXAMPLE_PROTECTED_VAR line aborts before the swap" {
+    for bare in 'EXAMPLE_PROTECTED_VAR' '  EXAMPLE_PROTECTED_VAR ' $'EXAMPLE_PROTECTED_VAR\r' \
+        $'EXAMPLE_PROTECTED_VAR=\nEXAMPLE_PROTECTED_VAR'; do
+        printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\n%s\nORCH_ENFORCE_ISOLATION=false\n' "$bare" | worker_host
+        run_restart_deploy
+        [ "$status" -ne 0 ] || { echo "bare: $bare"; echo "$output"; return 1; }
+        assert_contains "$output" "$CONFIG_DIR/env.1"
+        assert_contains "$output" "bare line without '=' for a variable from the list of variables that require isolation (EXAMPLE_PROTECTED_VAR)"
+        assert_contains "$output" "The installed code was not touched"
+        run cat "$INSTALL_DIR/marker.txt"
+        [ "$output" = "old-code" ]
+        run test -e "$(dirname "$INSTALL_DIR")/.orcaster.old"
+        [ "$status" -ne 0 ]
+        run grep -q "up client" "$CALLS"
+        [ "$status" -ne 0 ]
+    done
+}
+
+@test "install-release: a bare EXAMPLE_PROTECTED_VAR line in EXTRA_ENV aborts naming setup.env" {
+    echo "ORCH_ENROLLMENT_TOKEN=tok" | worker_host
+    printf "ISOLATION_REQUIRED_ENV='EXAMPLE_PROTECTED_VAR'\nEXTRA_ENV='EXAMPLE_VAR_A=x\nEXAMPLE_PROTECTED_VAR'\n" > "$CONFIG_DIR/setup.env"
+    run_restart_deploy
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "EXTRA_ENV of $CONFIG_DIR/setup.env has a bare line"
+    run cat "$INSTALL_DIR/marker.txt"
+    [ "$output" = "old-code" ]
+}
+
+@test "install-release: a bare line with another name, or a bare protected name later assigned empty, does not trigger the gate" {
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_OTHER_VAR\nexample_protected_var\nEXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR=\n' | worker_host
+    run_restart_deploy
+    assert_gate_passes
+}
+
+@test "install-release: a bare EXAMPLE_PROTECTED_VAR line with ORCH_ENFORCE_ISOLATION=true passes the gate" {
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR\nORCH_ENFORCE_ISOLATION=true\n' | worker_host
+    run_restart_deploy
+    assert_gate_passes
+}
+
+# The worker reads ORCH_ENFORCE_ISOLATION and ORCH_ISOLATION_REQUIRED_ENV
+# case-insensitively and which spelling wins is not defined, so two spellings
+# in one file abort, in either line order, naming the spellings and no value.
+@test "install-release: two spellings of ORCH_ENFORCE_ISOLATION abort as ambiguous in both orders" {
+    for pair in $'ORCH_ENFORCE_ISOLATION=false\norch_enforce_isolation=true' \
+        $'orch_enforce_isolation=true\nORCH_ENFORCE_ISOLATION=false' \
+        $'ORCH_ENFORCE_ISOLATION=true\nOrch_Enforce_Isolation=true'; do
+        printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR=%s\n%s\n' "$GATE_SENTINEL" "$pair" | worker_host
+        run_restart_deploy
+        [ "$status" -ne 0 ] || { echo "pair: $pair"; echo "$output"; return 1; }
+        assert_contains "$output" "$CONFIG_DIR/env.1 (worker 1/1) is ambiguous"
+        assert_contains "$output" "ORCH_ENFORCE_ISOLATION"
+        assert_contains "$output" "The installed code was not touched"
+        refute_contains "$output" "$GATE_SENTINEL"
+        refute_contains "$output" "=true"
+        refute_contains "$output" "=false"
+        run cat "$INSTALL_DIR/marker.txt"
+        [ "$output" = "old-code" ]
+        run grep -q "up client" "$CALLS"
+        [ "$status" -ne 0 ]
+    done
+}
+
+@test "install-release: two spellings of ORCH_ISOLATION_REQUIRED_ENV abort as ambiguous" {
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\norch_isolation_required_env=\nEXAMPLE_PROTECTED_VAR=%s\n' "$GATE_SENTINEL" | worker_host
+    run_restart_deploy
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "is ambiguous"
+    assert_contains "$output" "(ORCH_ISOLATION_REQUIRED_ENV orch_isolation_required_env)"
+    refute_contains "$output" "$GATE_SENTINEL"
+    run cat "$INSTALL_DIR/marker.txt"
+    [ "$output" = "old-code" ]
 }
 
 @test "install-release: EXAMPLE_PROTECTED_VAR only in the multiline EXTRA_ENV of setup.env aborts before the swap" {

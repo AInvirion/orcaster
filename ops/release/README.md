@@ -285,6 +285,27 @@ or awk failing), it aborts anyway: it never takes it as clean. `client/.env`
 does not enter: the tarball deploy does not use it. The gate has no override
 and also runs on a rollback to an earlier version.
 
+Two more patterns abort the deploy, naming the file and the variable names,
+never a value:
+
+- **Bare protected name.** A line with only a name and no `=` makes
+  `podman --env-file` pass that variable through from the caller's
+  environment, so its value is unknown. If that line (as the last occurrence
+  of the name) names a variable from the list and `ORCH_ENFORCE_ISOLATION` is
+  not true, the deploy aborts. A bare line with any other name is ignored.
+- **Ambiguous spelling.** `ORCH_ENFORCE_ISOLATION` or
+  `ORCH_ISOLATION_REQUIRED_ENV` written with more than one spelling (case) in
+  the same file, for example `ORCH_ENFORCE_ISOLATION=false` and
+  `orch_enforce_isolation=true`, aborts in either line order: the worker reads
+  the name case-insensitively and which spelling wins is not defined.
+
+Values are trimmed of spaces, tabs, `\r`, `\f` and `\v` before deciding
+whether they are empty, like the worker's `str.strip()`.
+
+Before upgrading, check `EXTRA_ENV` in `setup.env` and each `env.N` for bare
+lines with a protected name and for a second spelling of either variable, and
+fix them in `setup.env` before running `run-fleet.sh`.
+
 The remedy is the worker's `ERROR` one: move the variable to the workspace's
 central secret (the tasks that need it declare it in `task_env`), or drain the
 queue of tasks without `task_env`, add `ORCH_ENFORCE_ISOLATION=true` to the
