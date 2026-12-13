@@ -9,6 +9,19 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ### Fixed
 
+- The worker no longer logs the raw value of a malformed `task_env` or
+  `egress_allowlist` under `ORCH_ENFORCE_ISOLATION`: it logs only the value type
+  (and, for a string, the part before the first `=`), never list items, so a
+  `NAME=value` entry cannot leak a secret into the log. The value is still
+  treated as strict (`[]`). (#21)
+
+- A worker that sent a `busy` poll no longer discards a pushed task that declares
+  no `task_env` names when its executor finished during the request and no cache
+  flush runs: the task runs at once instead of waiting for the lease to expire.
+  A task that declares `task_env` names, or any task while the executor is busy
+  or a flush runs, is still discarded and delivered on a later `idle` poll. No
+  server or config change. (#23)
+
 - The worker injects `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
   forms into every strict `task_env` task environment (task commands and venv
   setup) when it runs with egress isolation, so a task that forgets to declare

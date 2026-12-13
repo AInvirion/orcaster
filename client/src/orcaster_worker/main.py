@@ -572,6 +572,18 @@ def _extract_isolation_payload(
     return task_env, egress
 
 
+def _describe_malformed(value: object) -> str:
+    """Log-safe description of a malformed isolation value: never its content.
+
+    A ``task_env`` entry may be written ``NAME=value`` and hold a secret, so
+    only the type is logged; for a string, at most the part before the first
+    ``=``. List items are never logged."""
+    name = type(value).__name__
+    if isinstance(value, str):
+        return f"{name} {value.split('=', 1)[0][:64]!r}"
+    return name
+
+
 def _resolve_isolation(
     payload: dict[str, Any], *, enforce: bool
 ) -> tuple[list[str] | None, list[str] | None]:
@@ -594,17 +606,17 @@ def _resolve_isolation(
         if task_env is None:
             if "task_env" in payload:
                 log.warning(
-                    "enforce_isolation: task_env present but malformed (%r); "
+                    "enforce_isolation: task_env present but malformed (%s); "
                     "treating as strict ([])",
-                    payload["task_env"],
+                    _describe_malformed(payload["task_env"]),
                 )
             task_env = []
         if egress is None:
             if "egress_allowlist" in payload:
                 log.warning(
-                    "enforce_isolation: egress_allowlist present but malformed (%r); "
+                    "enforce_isolation: egress_allowlist present but malformed (%s); "
                     "treating as strict ([])",
-                    payload["egress_allowlist"],
+                    _describe_malformed(payload["egress_allowlist"]),
                 )
             egress = []
     return task_env, egress
@@ -2241,14 +2253,15 @@ async def poll_loop(
             )
 
         if resp.task is not None:
-            if busy.is_busy or busy.is_flushing or req.status == "busy":
-                # Only a directed push reaches a `busy` poll. The server does not
-                # pick in `busy` a push that uses stored secrets (it stays `queued`
-                # until an idle poll), and what it does deliver in `busy` goes out
-                # without secrets or audit. It is discarded even if the executor
-                # finished while the poll was in flight: the poll was built as
-                # `busy`. Log + reject without re-completing (the server will
-                # reclaim by lease and an idle poll receives it).
+            # Only a directed push reaches a `busy` poll, and the server sends no
+            # stored secrets on it. If the executor finished while the poll was in
+            # flight and no flush runs, a task that declares no `task_env` names
+            # needs no secrets and runs at once; one that declares names is
+            # discarded (the server reclaims it by lease and an idle poll delivers
+            # it with its secrets).
+            needs_secrets = bool(resp.task.payload.get("task_env"))
+            if busy.is_busy or busy.is_flushing or (req.status == "busy" and needs_secrets):
+                # Log + reject without re-completing.
                 log.warning(
                     "received task_id=%s while %s; ignoring (server will reclaim)",
                     resp.task.task_id,
@@ -2259,6 +2272,9 @@ async def poll_loop(
                     else "the poll reported busy",
                 )
             else:
+                # The executor may have finished during a `busy` poll: reap it
+                # first so its crash report is not lost when the slot is reused.
+                await _reap_executor_task(api, busy, settings)
                 # Spawn as an asyncio.Task; do NOT await here.
                 busy.task_id = resp.task.task_id
                 busy.lease_token = resp.task.lease_token
