@@ -34,6 +34,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
   then highest execution ID. Scripts using `executions[0]` may see a different
   execution. (#128, #129)
 
+- CI runs all Chromium browser tests and fails on skips. Task environment form
+  tests check that rejected input stays out of the console and leaves the page
+  URL unchanged when creating or forking a task. The worker kebab menu browser
+  tests, which CI never ran, now match the current worker deck. (#145, #146)
+
 ## [2.0.6] - 2026-12-13
 
 ### Fixed

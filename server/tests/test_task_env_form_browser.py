@@ -6,10 +6,9 @@ the field error (`ORCH_ names are reserved ...: ORCH_X=secret`). A line can be a
 order (token prefix, then name shape, then `ORCH_`). The form now sends the
 lines and shows the server 422, which names only the index `payload.task_env[N]`.
 
-The real `_new_task_modal.html` and `app.js` are served next to a
-`POST /admin/tasks` that validates with the real `AdminCreateTaskRequest` and the
-real 422 handler of `orcaster_server.main`, and the form is driven with headless
-Chromium.
+The real `_new_task_modal.html` and `app.js` are served next to the create and
+fork POST routes, which use the real `AdminCreateTaskRequest` and 422 handler.
+Headless Chromium checks the validation result, console and page URL.
 
 Playwright is NOT a project dependency: without it (or without its Chromium)
 the whole module is skipped. To run it:
@@ -44,6 +43,9 @@ SERVER_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = SERVER_DIR / "orcaster_server" / "static"
 
 MARK = "SECRETMARK123"
+FORK_SOURCE_ID = 42
+CREATE_PATH = "/admin/tasks"
+FORK_PATH = f"{CREATE_PATH}/{FORK_SOURCE_ID}/fork"
 
 
 def _build_app(received: list[dict[str, Any]]) -> FastAPI:
@@ -60,7 +62,8 @@ def _build_app(received: list[dict[str, Any]]) -> FastAPI:
 <script defer src="/static/app.js"></script></head>
 <body><main>{modal}</main></body></html>"""
 
-    @app.post("/admin/tasks")
+    @app.post(CREATE_PATH)
+    @app.post(FORK_PATH)
     def create(body: AdminCreateTaskRequest) -> dict[str, Any]:
         received.append(body.model_dump(mode="json"))
         return {"task_id": 1, "status": "pending"}
@@ -127,19 +130,22 @@ def _submit_env(pg: Any, env_text: str) -> str:
       if (!iso.checked) iso.click();
     }""")
     pg.fill("#nt-task-env", env_text)
+    initial_url = pg.url
     pg.click("#nt-submit")
-    # Done when the server answered (result line) or a client-side field error
-    # stopped the submit, so a client-side echo fails on the MARK assertions below
-    # instead of as a 30 s timeout.
+    # A native form submission navigates away. Finish the wait in that case too
+    # so the URL assertion catches it directly.
     pg.wait_for_function(
-        """() => {
+        """initialUrl => {
+          if (location.href !== initialUrl) return true;
           const r = document.getElementById('nt-result').textContent.trim();
           const fieldErr = Array.from(document.querySelectorAll('#new-task-form .err'))
             .some(e => e.textContent.trim() !== '');
           return (r !== '' && !/Submitting/.test(r)) || fieldErr;
         }""",
+        arg=initial_url,
         timeout=10_000,
     )
+    assert pg.url == initial_url
     return pg.text_content("#nt-result") or ""
 
 
@@ -151,21 +157,38 @@ def _visible_text(pg: Any) -> str:
 
 
 @pytest.mark.parametrize(
-    ("line", "message"),
+    ("line", "message", "submit_path"),
     [
-        (f"ORCH_X={MARK}", "is not a valid environment variable name"),
-        (f"glpat-{MARK}", "looks like a credential (known token prefix)"),
-        (f"A {MARK}", "is not a valid environment variable name"),
-        (f"ORCH_{MARK}", "may not declare ORCH_ vars"),
+        (f"ORCH_X={MARK}", "is not a valid environment variable name", CREATE_PATH),
+        (f"glpat-{MARK}", "looks like a credential (known token prefix)", CREATE_PATH),
+        (f"A {MARK}", "is not a valid environment variable name", CREATE_PATH),
+        (f"ORCH_{MARK}", "may not declare ORCH_ vars", CREATE_PATH),
+        (f"ORCH_X={MARK}", "is not a valid environment variable name", FORK_PATH),
     ],
-    ids=["orch-eq-value", "token-prefix", "space", "orch-name"],
+    ids=["orch-eq-value", "token-prefix", "space", "orch-name", "fork-orch-eq-value"],
 )
 def test_invalid_env_line_names_server_index_without_echo(
-    page: Any, received: list[dict[str, Any]], line: str, message: str
+    page: Any, received: list[dict[str, Any]], line: str, message: str, submit_path: str
 ) -> None:
+    if submit_path == FORK_PATH:
+        page.locator("#new-task-modal").evaluate(
+            """(modal, sourceId) => {
+              modal.dataset.forkMode = '1';
+              modal.dataset.forkSourceId = sourceId;
+            }""",
+            str(FORK_SOURCE_ID),
+        )
+    console_messages: list[str] = []
+    requests: list[Any] = []
+    page.on("console", lambda msg: console_messages.append(msg.text))
+    page.on("request", requests.append)
+    expected_url = page.url.rstrip("/") + submit_path
+
     # Empty lines and surrounding spaces are dropped, so the bad line is index 1,
     # the same index the server reports for the list the form sends.
     result = _submit_env(page, f"\n  API_TOKEN  \n\n   {line}   \nHOME\n")
+    assert all(MARK not in text for text in console_messages), console_messages
+    assert [request.url for request in requests if request.method == "POST"] == [expected_url]
     assert result.startswith("Error 422:"), result
     assert f"payload.task_env[1] {message}" in result, result
     shown = _visible_text(page)
