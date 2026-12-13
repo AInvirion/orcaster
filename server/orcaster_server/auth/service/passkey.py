@@ -12,18 +12,21 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import webauthn
+from cryptography.exceptions import InvalidSignature
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from webauthn.helpers import options_to_json, parse_authentication_credential_json
-from webauthn.helpers.exceptions import (
-    InvalidAuthenticationResponse,
-    InvalidBackupFlags,
-    WebAuthnException,
+from webauthn.helpers import (
+    decode_credential_public_key,
+    decoded_public_key_to_cryptography,
+    options_to_json,
+    parse_authentication_credential_json,
 )
+from webauthn.helpers.exceptions import WebAuthnException
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
     ResidentKeyRequirement,
 )
+from webauthn.helpers.verify_signature import verify_signature
 from webauthn.registration.verify_registration_response import VerifiedRegistration
 
 from orcaster_server.auth.config import AuthConfig
@@ -50,17 +53,29 @@ _evictions_warning = BoundedWarning(
 )
 
 
-# py_webauthn errors caused by the assertion the client sent (its signed
-# authenticator data included). Every other WebAuthnException raised while
-# verifying comes from the stored credential.
-_CLIENT_ASSERTION_ERRORS = (InvalidAuthenticationResponse, InvalidBackupFlags)
-
-
 def _bounded_reason(exc: Exception) -> str:
     reason = str(exc)
     if len(reason) > _LOG_REASON_MAX_CHARS:
         reason = f"{reason[:_LOG_REASON_MAX_CHARS]}... ({len(reason)} chars)"
     return reason
+
+
+def _check_public_key_usable(public_key_cose: bytes) -> None:
+    """Raises if py_webauthn cannot verify a signature with this COSE key.
+
+    Runs the same steps `verify_authentication_response` runs on the stored
+    key: decode, build the `cryptography` key and pick the signature scheme for
+    the key's `alg`. The empty signature always fails, so `InvalidSignature` is
+    the only outcome of a usable key; anything else (any exception type: the
+    library raises `KeyError`, `IndexError` and `ValueError` too) means the key
+    can never verify a login.
+    """
+    decoded = decode_credential_public_key(public_key_cose)
+    crypto_key = decoded_public_key_to_cryptography(decoded)
+    try:
+        verify_signature(public_key=crypto_key, signature_alg=decoded.alg, signature=b"", data=b"")
+    except InvalidSignature:
+        return
 
 
 async def _store_challenge(
@@ -198,23 +213,40 @@ async def verify_registration(
         return None
     try:
         # verify_registration_response acepta str | dict | RegistrationCredential.
-        return webauthn.verify_registration_response(
+        verification = webauthn.verify_registration_response(
             credential=response,
             expected_challenge=expected,
             expected_rp_id=config.rp_id,
             expected_origin=config.origin,
         )
-    except (WebAuthnException, ValueError, RecursionError) as exc:
+    except (WebAuthnException, ValueError, LookupError, RecursionError) as exc:
         # Invalid attestation or a body that is not a credential (broken JSON,
         # `{}`, missing fields, invalid base64) = registration rejected with the
-        # generic `400`, not a `500`. Same as in login: type and
-        # truncated message, with %r; never the challenge or the body.
+        # generic `400`, not a `500`. `LookupError`: py_webauthn decodes the
+        # credential key without wrapping errors, so a key without `kty` or
+        # `crv` raises a bare `KeyError`. Same as in login: type and truncated
+        # message, with %r; never the challenge or the body.
         logger.warning(
             "passkey registration: attestation rejected: %s: %r",
             type(exc).__name__,
             _bounded_reason(exc),
         )
         return None
+    try:
+        # "none" attestation accepts keys the library cannot use later (unknown
+        # curve, off-curve point, `alg` that does not fit the key type). Such a
+        # key would make every login of this credential fail on the stored key,
+        # so the registration is rejected before anything is written.
+        _check_public_key_usable(verification.credential_public_key)
+    except Exception as exc:
+        # Class name only: the message may quote the key, whose bytes the
+        # client chose.
+        logger.warning(
+            "passkey registration: credential public key cannot verify assertions: %s",
+            type(exc).__name__,
+        )
+        return None
+    return verification
 
 
 async def complete_registration(
@@ -317,6 +349,23 @@ async def complete_authentication(
         )
         return None
     try:
+        _check_public_key_usable(cred.public_key_cose)
+    except Exception as exc:
+        # The stored key cannot verify any assertion (corrupt row, or a key
+        # stored before registration checked it): a server data problem, not a
+        # client failure, so ERROR. It is told apart by where it fails, not by
+        # exception class, so a `KeyError` or `ValueError` from a corrupt key
+        # is the same generic 401 as a library error. Only the class name is
+        # logged: the message may quote the decoded key, whose bytes the
+        # registering client chose, so it is not safe log text.
+        logger.error(
+            "passkey login: stored credential %s (user %s) cannot verify assertions: %s",
+            cred.id,
+            cred.user_id,
+            type(exc).__name__,
+        )
+        return None
+    try:
         verification = webauthn.verify_authentication_response(
             credential=parsed,
             expected_challenge=expected,
@@ -325,9 +374,11 @@ async def complete_authentication(
             credential_public_key=cred.public_key_cose,
             credential_current_sign_count=cred.sign_count,
         )
-    except _CLIENT_ASSERTION_ERRORS as exc:
-        # Invalid assertion = failed login. The client only gets the generic
-        # 401; the reason stays in the server log. The exception type and
+    except WebAuthnException as exc:
+        # The stored key was checked above, so a py_webauthn error here comes
+        # from the assertion the client sent (its signed authenticator data
+        # included). Invalid assertion = failed login. The client only gets
+        # the generic 401; the reason stays in the server log. The exception type and
         # message and the DB ids are logged; never the challenge, the
         # credential id sent by the client or the raw clientDataJSON. The
         # py_webauthn message may quote client values (e.g. the origin), so
@@ -343,24 +394,9 @@ async def complete_authentication(
             reason,
         )
         return None
-    except WebAuthnException as exc:
-        # Any other py_webauthn error comes from the stored credential (corrupt
-        # or unsupported public key, key type, algorithm or curve): a server
-        # data problem, not a client failure, so ERROR. Only the class name is
-        # logged: the library message may quote the decoded stored key, whose
-        # bytes the registering client chose, so it is not safe log text.
-        # The login still fails closed with the generic 401. A stored key that
-        # breaks the library in a non-WebAuthnException way takes the 500 below.
-        logger.error(
-            "passkey login: stored credential %s (user %s) cannot verify assertions: %s",
-            cred.id,
-            cred.user_id,
-            type(exc).__name__,
-        )
-        return None
     except Exception:
-        # Error not anticipated by py_webauthn (bug, corrupt stored key, changed
-        # library API): this is not a rejected login but a server
+        # Error not anticipated by py_webauthn (bug, changed library API): this
+        # is not a rejected login but a server
         # failure, so it propagates and the request ends in a 500.
         # The traceback is logged by uvicorn ("Exception in ASGI application");
         # here only a short line is left, without exc_info, with the DB ids
