@@ -15,6 +15,9 @@ This project versions the system as a whole (server + client + CLI) under a sing
   target line. The page also reads the workspace name and its disabled state
   in one query, so a workspace that is disabled and renamed at the same time
   is never named with its new name. (#38, #49)
+- The CLI checks `--env` size limits before sending task create and fork
+  requests. The server reports known token prefixes before name length and
+  omits the entry from either error. (#44)
 
 - Migration tests: the 0056 test now upgrades with one pre-existing audit row
   for each old action and `target_kind` and checks that the downgrade refuses

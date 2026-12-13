@@ -342,21 +342,36 @@ async def test_create_with_invalid_task_env_gives_422_not_500(app_client: AsyncC
 
 
 @pytest.mark.asyncio
-async def test_create_with_huge_task_env_gives_422_without_echoing_the_input(
-    app_client: AsyncClient,
+@pytest.mark.parametrize("fork", [False, True], ids=["create", "fork"])
+@pytest.mark.parametrize(
+    ("task_env", "message"),
+    [
+        ([f"SECRETMARK_{i}" for i in range(257)], "payload.task_env may have at most 256 entries"),
+        (
+            ["SECRETMARK".ljust(129, "A")],
+            "payload.task_env[0] exceeds the 128-character name limit",
+        ),
+        (["ghp_SECRETMARK".ljust(129, "A")], "payload.task_env[0] looks like a credential"),
+    ],
+    ids=["count", "name-length", "token-prefix-before-length"],
+)
+async def test_task_env_bounds_and_token_errors_do_not_echo_input(
+    app_client: AsyncClient, fork: bool, task_env: list[str], message: str
 ) -> None:
-    """More than 256 entries or a name longer than 128 characters -> 422, and the
-    error body does not return any of the entries."""
     token, _ = await mint_pat_via_app()
-    for env in (
-        [f"SECRETMARK_{i}" for i in range(257)],
-        ["SECRETMARK" + "A" * 200],
-    ):
-        resp = await app_client.post(
-            "/api/v1/tasks", headers=_bearer(token), json={"payload": {"task_env": env}}
-        )
-        assert resp.status_code == 422, resp.text
-        assert "SECRETMARK" not in resp.text
+    path = "/api/v1/tasks"
+    if fork:
+        parent_id = await _create_task(app_client, token)
+        path = f"{path}/{parent_id}/fork"
+    resp = await app_client.post(
+        path, headers=_bearer(token), json={"payload": {"task_env": task_env}}
+    )
+    assert resp.status_code == 422, resp.text
+    error = resp.json()["detail"][0]
+    assert message in error["msg"]
+    assert "input" not in error and "ctx" not in error
+    assert "SECRETMARK" not in resp.text
+    assert "ghp_" not in resp.text
 
 
 @pytest.mark.asyncio

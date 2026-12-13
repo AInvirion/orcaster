@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"unicode/utf8"
 
 	"github.com/AInvirion/orcaster/orcaster/internal/api"
 	"github.com/spf13/cobra"
@@ -841,7 +842,7 @@ func buildTaskBody(cmd *cobra.Command, p *taskParams, includeDefaults bool) (map
 const envHint = "use --env NAME to forward a variable from the worker, not NAME=value"
 
 // envNameRe and envTokenPrefixRe mirror `_ENV_NAME_RE` and `_TOKEN_PREFIX_RE` of
-// server/app/env_names.py (validate_task_env_entries). Explicit ASCII classes:
+// server/orcaster_server/env_names.py (validate_task_env_entries). Explicit ASCII classes:
 // a name with Unicode letters is not a valid environment variable. The token
 // prefix is anchored and case-sensitive, so HF_TOKEN, GITHUB_TOKEN and
 // http_proxy are still valid names.
@@ -854,16 +855,24 @@ var (
 // task_env (case-sensitive, like RESERVED_ENV_PREFIX).
 const reservedEnvPrefix = "ORCH_"
 
+// These bounds mirror TASK_ENV_MAX_ENTRIES and TASK_ENV_NAME_MAX_LEN on the server.
+const (
+	taskEnvMaxEntries = 256
+	taskEnvNameMaxLen = 128
+)
+
 // validateTaskEnvEntries applies to the --env values the same rules and the same
-// order as the server's validate_task_env_entries: known token prefix, name shape
-// (covers NAME=value, spaces, newline and the empty string) and the ORCH_ prefix.
-// It stops at the first invalid entry.
+// order as the server's validate_task_env_entries: entry count, then known token
+// prefix, name length, name shape and the ORCH_ prefix for each entry. It stops
+// at the first failure.
 //
-// The error names only the flag's position, counted from 1 in the order in which
-// it appears on the command line (the server counts from 0 in
-// payload.task_env[N]; here we count the way the user sees it). It never repeats
-// the entry or any part of it: it may be a secret's value or the token itself.
+// Entry errors give the flag's position, counted from 1 in command-line order.
+// The server counts from 0 in payload.task_env[N]. Diagnostics omit entry text
+// because it may contain a secret value.
 func validateTaskEnvEntries(entries []string) error {
+	if len(entries) > taskEnvMaxEntries {
+		return fmt.Errorf("--env may have at most %d entries", taskEnvMaxEntries)
+	}
 	for i, entry := range entries {
 		pos := i + 1
 		switch {
@@ -871,6 +880,8 @@ func validateTaskEnvEntries(entries []string) error {
 			return fmt.Errorf(
 				"invalid --env #%d: looks like a credential (known token prefix), not a variable name; %s",
 				pos, envHint)
+		case utf8.RuneCountInString(entry) > taskEnvNameMaxLen:
+			return fmt.Errorf("invalid --env #%d: exceeds the %d-character name limit", pos, taskEnvNameMaxLen)
 		case !envNameRe.MatchString(entry):
 			return fmt.Errorf(
 				"invalid --env #%d: not a valid environment variable name (letters, digits and underscores, not starting with a digit); %s",
