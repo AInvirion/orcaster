@@ -7,6 +7,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+## [2.0.8] - 2026-12-13
+
 ### Fixed
 
 - Under a `root_path`, an unauthenticated `/admin` request now redirects to
