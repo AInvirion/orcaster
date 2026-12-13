@@ -128,9 +128,17 @@ def _submit_env(pg: Any, env_text: str) -> str:
     }""")
     pg.fill("#nt-task-env", env_text)
     pg.click("#nt-submit")
+    # Done when the server answered (result line) or a client-side field error
+    # stopped the submit, so a client-side echo fails on the MARK assertions below
+    # instead of as a 30 s timeout.
     pg.wait_for_function(
-        "() => !/Submitting/.test(document.getElementById('nt-result').textContent)"
-        " && document.getElementById('nt-result').textContent.trim() !== ''"
+        """() => {
+          const r = document.getElementById('nt-result').textContent.trim();
+          const fieldErr = Array.from(document.querySelectorAll('#new-task-form .err'))
+            .some(e => e.textContent.trim() !== '');
+          return (r !== '' && !/Submitting/.test(r)) || fieldErr;
+        }""",
+        timeout=10_000,
     )
     return pg.text_content("#nt-result") or ""
 
