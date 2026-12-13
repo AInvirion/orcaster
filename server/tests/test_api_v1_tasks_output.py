@@ -3,7 +3,8 @@
 `GET /api/v1/tasks/{id}/output` serves the stdout/stderr of an execution via PAT,
 reusing the on-demand gzip builder of the dashboard download. Inherits the
 multi-tenant isolation of PatContext: cross-tenant -> 404. Attempt selection:
-latest assignment by default, `--attempt N` for a per-worker attempt index.
+latest execution by default (`COALESCE(started_at, assigned_at)`, then the
+largest UUID), `--attempt N` for a per-worker attempt index.
 """
 
 from __future__ import annotations
@@ -80,6 +81,7 @@ async def _seed_execution(
     *,
     execution_id: str | None = None,
     assigned_at: datetime | None = None,
+    started_at: datetime | None = None,
 ) -> str:
     """Insert an execution and return its UUID (to seed output_events)."""
     engine = create_async_engine(_db_url())
@@ -89,9 +91,10 @@ async def _seed_execution(
             await conn.execute(
                 text(
                     "INSERT INTO task_executions "
-                    "(id, task_id, worker_id, status, attempt_index, assigned_at) "
+                    "(id, task_id, worker_id, status, attempt_index, assigned_at, started_at) "
                     "VALUES (:id, :t, :w, 'completed', :a, "
-                    "COALESCE(CAST(:assigned_at AS timestamptz), now()))"
+                    "COALESCE(CAST(:assigned_at AS timestamptz), now()), "
+                    "CAST(:started_at AS timestamptz))"
                 ),
                 {
                     "id": execution_id,
@@ -99,6 +102,7 @@ async def _seed_execution(
                     "w": worker_id,
                     "a": attempt,
                     "assigned_at": assigned_at,
+                    "started_at": started_at,
                 },
             )
             return execution_id
@@ -124,7 +128,7 @@ async def _insert_output_events(execution_id: str, events: list[tuple[int, str, 
 
 @pytest.mark.asyncio
 async def test_output_text_latest_attempt(app_client: AsyncClient) -> None:
-    """Without --attempt it serves the latest assignment as raw text."""
+    """Without --attempt it serves the latest execution as raw text."""
     token, _ = await mint_pat_via_app()
     task_id = await _create_task(app_client, token)
     w = await _seed_worker_default()
@@ -174,6 +178,59 @@ async def test_output_latest_assignment_across_workers(
     resp = await app_client.get(f"/api/v1/tasks/{task_id}/output", headers=_bearer(token))
     assert resp.status_code == 200, resp.text
     assert resp.text == "newer retry\n"
+
+
+@pytest.mark.asyncio
+async def test_output_preassigned_rows_pick_the_latest_start(app_client: AsyncClient) -> None:
+    """all-available pre-assigns rows with one shared assigned_at: the latest start wins.
+
+    The UUIDs are chosen so the UUID tiebreaker alone would pick the wrong row.
+    """
+    token, _ = await mint_pat_via_app()
+    task_id = await _create_task(app_client, token)
+    shared = datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
+    rows = [
+        ("ffffffff-ffff-4fff-bfff-ffffffffffff", None, "never started\n"),
+        ("eeeeeeee-eeee-4eee-beee-eeeeeeeeeeee", datetime(2026, 6, 1, 0, 1, tzinfo=UTC), "early\n"),
+        ("11111111-1111-4111-8111-111111111111", datetime(2026, 6, 1, 0, 2, tzinfo=UTC), "late\n"),
+    ]
+    for execution_id, started_at, out in rows:
+        worker = await _seed_worker_default()
+        await _seed_execution(
+            task_id,
+            worker,
+            1,
+            execution_id=execution_id,
+            assigned_at=shared,
+            started_at=started_at,
+        )
+        await _insert_output_events(execution_id, [(1, "stdout", out)])
+
+    resp = await app_client.get(f"/api/v1/tasks/{task_id}/output", headers=_bearer(token))
+    assert resp.status_code == 200, resp.text
+    assert resp.text == "late\n"
+
+
+@pytest.mark.asyncio
+async def test_output_equal_timestamps_break_ties_by_largest_uuid(
+    app_client: AsyncClient,
+) -> None:
+    """Unstarted pre-assigned rows with the same assigned_at resolve deterministically."""
+    token, _ = await mint_pat_via_app()
+    task_id = await _create_task(app_client, token)
+    shared = datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
+    for execution_id, out in (
+        ("22222222-2222-4222-8222-222222222222", "small\n"),
+        ("dddddddd-dddd-4ddd-bddd-dddddddddddd", "large\n"),
+        ("33333333-3333-4333-8333-333333333333", "middle\n"),
+    ):
+        worker = await _seed_worker_default()
+        await _seed_execution(task_id, worker, 1, execution_id=execution_id, assigned_at=shared)
+        await _insert_output_events(execution_id, [(1, "stdout", out)])
+
+    resp = await app_client.get(f"/api/v1/tasks/{task_id}/output", headers=_bearer(token))
+    assert resp.status_code == 200, resp.text
+    assert resp.text == "large\n"
 
 
 @pytest.mark.asyncio

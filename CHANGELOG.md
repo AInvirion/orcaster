@@ -14,8 +14,9 @@ This project versions the system as a whole (server + client + CLI) under a sing
   is still rejected on its own before continuing the drain (#43).
 
 - `GET /api/v1/tasks/{id}/output` without `attempt` (and `orcaster task output
-  <id>`) now serves the most recently assigned execution across workers,
-  instead of the highest per-worker `attempt_index`. `?attempt=N` keeps its
+  <id>`) now serves the latest execution across workers (most recent
+  `COALESCE(started_at, assigned_at)`, then latest `assigned_at`, then largest
+  execution UUID), instead of the highest per-worker `attempt_index`. `?attempt=N` keeps its
   per-worker meaning. `GET /api/v1/tasks/{id}` adds an `id` to each execution,
   and `orcaster task get` shows it for use with `task output --execution`. (#64)
 

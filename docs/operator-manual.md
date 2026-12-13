@@ -444,7 +444,7 @@ Reference: [Task states](user-manual.md#task-states) and
 ### Logs
 
 ```sh
-orcaster task output 42                     # log of the most recently assigned execution
+orcaster task output 42                     # log of the latest started (or assigned) execution
 orcaster task output 42 --attempt 1         # attempt 1 on a worker (per-worker index)
 orcaster task output 42 --format jsonl -o run-42.jsonl
 orcaster task output --execution 550e8400-e29b-41d4-a716-446655440000

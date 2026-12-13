@@ -220,7 +220,8 @@ _SQL_TASK_BELONGS = text("SELECT id FROM tasks WHERE id = :id AND workspace_id =
 
 _SQL_LATEST_EXECUTION = text(
     "SELECT id::text AS id FROM task_executions "
-    "WHERE task_id = :id ORDER BY assigned_at DESC NULLS LAST, id DESC LIMIT 1"
+    "WHERE task_id = :id "
+    "ORDER BY COALESCE(started_at, assigned_at) DESC, assigned_at DESC, id DESC LIMIT 1"
 )
 
 _SQL_EXECUTION_BY_ATTEMPT = text(
@@ -583,8 +584,10 @@ async def get_task_output(
 ) -> StreamingResponse:
     """Output (stdout/stderr log) of an execution of the task.
 
-    Without `attempt` it serves the latest assignment (the largest
-    execution UUID breaks ties on equal `assigned_at`). `attempt` is the 1-based
+    Without `attempt` it serves the latest execution: the most recent
+    `COALESCE(started_at, assigned_at)`, then the latest `assigned_at`, then the
+    largest execution UUID (pre-assigned `all-available` rows share one
+    `assigned_at`, so the start time decides among them). `attempt` is the 1-based
     index on a worker. If several workers match, the largest UUID wins. Use
     `GET /api/v1/executions/{execution_id}/output` to select a specific execution.
     Use `format=text` (default) for the raw log or `jsonl` for one event per line.

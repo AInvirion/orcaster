@@ -125,9 +125,10 @@ representative run— and a few `sample task ids` for drill-down.
 `task output` downloads the log of one execution. It has **two mutually
 exclusive modes**:
 
-- **By task id** (`orcaster task output 123`) serves the execution with the most
-  recent assignment time across all workers. The largest execution UUID breaks
-  ties. `--attempt N` selects the Nth execution
+- **By task id** (`orcaster task output 123`) serves the latest execution across all
+  workers: the most recent start time, or assignment time for an execution
+  that never started. The later assignment, then the largest execution UUID,
+  break ties. `--attempt N` selects the Nth execution
   on a worker (1-based). If several workers match, the largest UUID wins.
 - **By execution** (`orcaster task output --execution <uuid>`) downloads any
   specific execution. Find its UUID in `orcaster task get <id>` (table or

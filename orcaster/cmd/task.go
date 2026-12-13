@@ -137,7 +137,8 @@ var taskForkCmd = &cobra.Command{
 var taskOutputCmd = &cobra.Command{
 	Use:   "output [<id>]",
 	Short: "Fetch the stdout/stderr log of a task's execution",
-	Long: "Fetches the log of the most recently assigned execution for a task ID.\n" +
+	Long: "Fetches the log of the latest execution for a task ID: the most recent\n" +
+		"start time, or assignment time if it never started.\n" +
 		"Use --attempt to select by per-worker index.\n\n" +
 		"For a specific execution, use --execution <uuid> without a task ID or --attempt.\n" +
 		"Find execution UUIDs in `orcaster task get` or `orcaster insights failures`.",
@@ -211,7 +212,7 @@ func init() {
 
 	of := taskOutputCmd.Flags()
 	of.IntVar(&outputAttempt, "attempt", 0,
-		"1-based attempt index on a worker (default: latest assignment across workers). Use --execution to select by UUID.")
+		"1-based attempt index on a worker (default: latest start or assignment across workers). Use --execution to select by UUID.")
 	of.StringVar(&outputFormat, "format", "text", "output format: text|jsonl")
 	of.StringVarP(&outputFile, "output", "o", "", "write to file instead of stdout")
 	of.StringVar(&outputExecution, "execution", "", "fetch one execution by its UUID instead of a task id")
