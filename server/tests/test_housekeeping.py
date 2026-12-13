@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -273,7 +274,7 @@ async def test_expire_assigned_checks_each_affected_task_once(caplog) -> None:
     conn.execute = AsyncMock(side_effect=[expired, [(1, DEFAULT_WS)], closed])
 
     with caplog.at_level("INFO", logger=housekeeping.__name__):
-        assert await _expire_assigned(engine) == 2
+        assert await _expire_assigned(engine, in_grace=False) == 2
 
     engine.begin.assert_called_once()
     assert conn.execute.await_count == 3
@@ -302,7 +303,7 @@ async def test_expire_assigned_past_claim_timeout(app_client, migrated_db_url: s
             await conn.execute(
                 text("UPDATE tasks SET status = 'dispatching' WHERE id = :t"), {"t": tid}
             )
-        n = await _expire_assigned(engine)
+        n = await _expire_assigned(engine, in_grace=False)
     finally:
         await engine.dispose()
     assert n == 1
@@ -333,23 +334,42 @@ async def test_expire_assigned_no_claim_timeout(app_client, migrated_db_url: str
     )
     engine = create_async_engine(migrated_db_url)
     try:
-        n = await _expire_assigned(engine)
+        n = await _expire_assigned(engine, in_grace=False)
     finally:
         await engine.dispose()
     assert n == 0
 
 
-async def _expire_with_refused_worker(
-    db_url: str,
-    *,
-    mark_age_seconds: int | None,
-    payload: dict[str, Any],
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "in_grace, mark_age_seconds, heartbeat_age_seconds, deleted, payload, expected",
+    [
+        pytest.param(True, 600, 540, False, {"task_env": ["API_KEY"]}, "assigned", id="frozen"),
+        pytest.param(True, 600, 0, False, {"task_env": ["API_KEY"]}, "expired", id="old-refusal"),
+        pytest.param(True, 0, 0, True, {"task_env": ["API_KEY"]}, "expired", id="deleted"),
+        pytest.param(True, 600, 540, False, {}, "expired", id="no-task-env"),
+        pytest.param(True, None, 540, False, {"task_env": ["API_KEY"]}, "expired", id="no-refusal"),
+        pytest.param(
+            False, 600, 540, False, {"task_env": ["API_KEY"]}, "expired", id="after-grace"
+        ),
+        pytest.param(
+            False, 0, 0, True, {"task_env": ["API_KEY"]}, "assigned", id="recent-no-grace"
+        ),
+    ],
+)
+async def test_run_once_expires_overdue_preassignments_and_warns_for_grace_holds(
+    app_client,
+    migrated_db_url: str,
+    caplog: pytest.LogCaptureFixture,
     in_grace: bool,
-    hostname: str = "refused",
-) -> str:
-    """Expired pre-assigned execution of a worker with a refusal mark of that age;
-    returns the execution status after a pass of `_expire_assigned`."""
-    wid = await _insert_worker(db_url, hostname=hostname)
+    mark_age_seconds: int | None,
+    heartbeat_age_seconds: int,
+    deleted: bool,
+    payload: dict[str, Any],
+    expected: str,
+) -> None:
+    db_url = migrated_db_url
+    wid = await _insert_worker(db_url, heartbeat_age_seconds=heartbeat_age_seconds)
     if mark_age_seconds is not None:
         engine = create_async_engine(db_url)
         try:
@@ -357,9 +377,10 @@ async def _expire_with_refused_worker(
                 await conn.execute(
                     text(
                         "UPDATE workers SET task_secrets_refused_at = "
-                        "now() - make_interval(secs => :a) WHERE id = :w"
+                        "now() - make_interval(secs => :a), "
+                        "deleted_at = CASE WHEN :deleted THEN now() END WHERE id = :w"
                     ),
-                    {"a": mark_age_seconds, "w": wid},
+                    {"a": mark_age_seconds, "w": wid, "deleted": deleted},
                 )
         finally:
             await engine.dispose()
@@ -374,7 +395,9 @@ async def _expire_with_refused_worker(
     )
     engine = create_async_engine(db_url)
     try:
-        await _expire_assigned(engine, in_grace=in_grace)
+        # Keep real housekeeping SQL and skip the periodic artifact checks.
+        with caplog.at_level("WARNING", logger=housekeeping.__name__):
+            await housekeeping._run_once(engine, Settings(), passes=1, in_grace=in_grace)
     finally:
         await engine.dispose()
     row = await _fetch_one(
@@ -382,61 +405,23 @@ async def _expire_with_refused_worker(
         "SELECT status FROM task_executions WHERE task_id=:t AND worker_id=:w",
         {"t": tid, "w": wid},
     )
-    return str(row[0])
+    assert row[0] == expected
+    warnings = [
+        (level, msg) for name, level, msg in caplog.record_tuples if name == housekeeping.__name__
+    ]
+    if in_grace and expected == "assigned":
+        assert len(warnings) == 1
+        level, message = warnings[0]
+        assert level == logging.WARNING
+        assert "startup grace holding 1 overdue preassigned execution" in message
+    else:
+        assert warnings == []
 
 
 @pytest.mark.asyncio
-async def test_expire_assigned_restart_keeps_refused_worker_execution_in_grace(
-    app_client, migrated_db_url: str
-) -> None:
-    """With the server down the mark ages past the 120 s window;
-    the startup housekeeping pass, before the worker polls again,
-    must not expire its pre-assigned execution. Within the startup grace it is kept."""
-    status = await _expire_with_refused_worker(
-        migrated_db_url,
-        mark_age_seconds=3600,
-        payload={"task_env": ["API_KEY"]},
-        in_grace=True,
-    )
-    assert status == "assigned"
-
-
-@pytest.mark.asyncio
-async def test_expire_assigned_stale_mark_expires_after_grace(
-    app_client, migrated_db_url: str
-) -> None:
-    """Past the grace the mark counts again only for its window: if the worker has not
-    polled again, its pre-assigned execution expires as usual."""
-    status = await _expire_with_refused_worker(
-        migrated_db_url,
-        mark_age_seconds=3600,
-        payload={"task_env": ["API_KEY"]},
-        in_grace=False,
-    )
-    assert status == "expired"
-
-
-@pytest.mark.asyncio
-async def test_expire_assigned_grace_does_not_shield_unrelated_executions(
-    app_client, migrated_db_url: str
-) -> None:
-    """The grace only covers workers with a mark and tasks that declare `task_env`."""
-    no_env = await _expire_with_refused_worker(
-        migrated_db_url,
-        mark_age_seconds=3600,
-        payload={},
-        in_grace=True,
-        hostname="refused-noenv",
-    )
-    assert no_env == "expired"
-    never_refused = await _expire_with_refused_worker(
-        migrated_db_url,
-        mark_age_seconds=None,
-        payload={"task_env": ["API_KEY"]},
-        in_grace=True,
-        hostname="never-refused",
-    )
-    assert never_refused == "expired"
+async def test_expire_assigned_requires_explicit_grace() -> None:
+    with pytest.raises(TypeError, match="in_grace"):
+        await _expire_assigned(MagicMock())
 
 
 # ---------- orphan push tasks: cleanup removed ----------
@@ -952,12 +937,14 @@ async def test_run_once_in_grace_omits_sticky_offline_lease(monkeypatch):
     expire = AsyncMock(return_value=0)
     reconcile = AsyncMock(return_value=0)
     count = AsyncMock(return_value=0)
+    count_held = AsyncMock(return_value=0)
     monkeypatch.setattr(housekeeping, "_mark_offline_workers", mark)
     monkeypatch.setattr(housekeeping, "_reclaim_expired_leases", reclaim)
     monkeypatch.setattr(housekeeping, "_relax_sticky_pool", relax)
     monkeypatch.setattr(housekeeping, "_expire_assigned", expire)
     monkeypatch.setattr(housekeeping, "_reconcile_workspace_usage", reconcile)
     monkeypatch.setattr(housekeeping, "_count_expired_leases", count)
+    monkeypatch.setattr(housekeeping, "_count_held_assigned", count_held)
     commitment = AsyncMock(return_value=None)
     monkeypatch.setattr(housekeeping, "_check_quota_commitment", commitment)
 
@@ -972,6 +959,7 @@ async def test_run_once_in_grace_omits_sticky_offline_lease(monkeypatch):
     reconcile.assert_called_once()
     commitment.assert_called_once()  # clock-independent: also runs in grace
     count.assert_called_once()  # grace observability signal
+    count_held.assert_awaited_once_with(None)
 
 
 @pytest.mark.asyncio
@@ -1014,6 +1002,7 @@ async def test_run_once_in_grace_emits_signal_if_there_are_held_leases(monkeypat
     monkeypatch.setattr(housekeeping, "_expire_assigned", AsyncMock(return_value=0))
     monkeypatch.setattr(housekeeping, "_reconcile_workspace_usage", AsyncMock(return_value=0))
     monkeypatch.setattr(housekeeping, "_count_expired_leases", AsyncMock(return_value=3))
+    monkeypatch.setattr(housekeeping, "_count_held_assigned", AsyncMock(return_value=0))
     monkeypatch.setattr(housekeeping, "_check_quota_commitment", AsyncMock(return_value=None))
 
     settings = Settings()
@@ -1034,6 +1023,7 @@ def _patch_run_once_helpers(monkeypatch) -> dict[str, AsyncMock]:
             "_expire_assigned",
             "_reconcile_workspace_usage",
             "_count_expired_leases",
+            "_count_held_assigned",
             "_sweep_expired_challenges",
         )
     }

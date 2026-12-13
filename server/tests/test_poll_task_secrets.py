@@ -1562,7 +1562,7 @@ async def test_refused_preassigned_execution_is_not_expired_while_the_refusal_la
 
     engine = create_async_engine(migrated_db_url)
     try:
-        assert await _expire_assigned(engine) == 0
+        assert await _expire_assigned(engine, in_grace=False) == 0
         assert await _exec_statuses(migrated_db_url, task_id) == ["assigned"]
         assert await _rows(
             migrated_db_url,
@@ -1577,7 +1577,7 @@ async def test_refused_preassigned_execution_is_not_expired_while_the_refusal_la
             "WHERE id = CAST(:id AS uuid)",
             {"id": wid},
         )
-        assert await _expire_assigned(engine) == 1
+        assert await _expire_assigned(engine, in_grace=False) == 1
         assert await _exec_statuses(migrated_db_url, task_id) == ["expired"]
         assert await _rows(
             migrated_db_url,
@@ -1616,7 +1616,7 @@ async def test_deleting_the_last_secret_does_not_expire_the_refused_preassigned_
 
     engine = create_async_engine(migrated_db_url)
     try:
-        assert await _expire_assigned(engine) == 0
+        assert await _expire_assigned(engine, in_grace=False) == 0
     finally:
         await engine.dispose()
     assert await _exec_statuses(migrated_db_url, task_id) == ["assigned"]
@@ -1652,7 +1652,7 @@ async def test_expiry_exemption_is_still_gated_by_the_refusal_mark(
     await _past_claim_timeout(migrated_db_url, never_refused_id)
     engine = create_async_engine(migrated_db_url)
     try:
-        assert await _expire_assigned(engine) == 1
+        assert await _expire_assigned(engine, in_grace=False) == 1
         assert await _exec_statuses(migrated_db_url, never_refused_id) == ["expired"]
 
         # Refused and with the last secret already deleted, but with the mark expired.
@@ -1663,14 +1663,14 @@ async def test_expiry_exemption_is_still_gated_by_the_refusal_mark(
         assert (await _poll(authed_admin_client, wid, key))["task"] is None  # refused
         await _past_claim_timeout(migrated_db_url, refused_id)
         await _exec(migrated_db_url, "DELETE FROM task_secrets WHERE name = 'API_TOKEN'")
-        assert await _expire_assigned(engine) == 0
+        assert await _expire_assigned(engine, in_grace=False) == 0
         await _exec(
             migrated_db_url,
             "UPDATE workers SET task_secrets_refused_at = now() - interval '10 minutes' "
             "WHERE id = CAST(:id AS uuid)",
             {"id": wid},
         )
-        assert await _expire_assigned(engine) == 1
+        assert await _expire_assigned(engine, in_grace=False) == 1
         assert await _exec_statuses(migrated_db_url, refused_id) == ["expired"]
     finally:
         await engine.dispose()
@@ -1699,7 +1699,7 @@ async def test_recent_refusal_does_not_hold_the_expiry_of_tasks_without_stored_s
 
     engine = create_async_engine(migrated_db_url)
     try:
-        assert await _expire_assigned(engine) == 1
+        assert await _expire_assigned(engine, in_grace=False) == 1
     finally:
         await engine.dispose()
     assert await _exec_statuses(migrated_db_url, blocked_id) == ["assigned"]
@@ -1720,6 +1720,53 @@ async def _refusal_mark(db_url: str, wid: str):
         {"id": wid},
     )
     return rows[0]["at"]
+
+
+@pytest.mark.asyncio
+async def test_returning_worker_restamps_refusal_and_keeps_preassignment_after_grace(
+    authed_admin_client: AsyncClient,
+    keys_file: Path,
+    migrated_db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orcaster_server.api import poll
+    from orcaster_server.housekeeping import _run_once
+
+    await _block_api_token(monkeypatch, keys_file, "keys_missing")
+    wid, key = await _register(authed_admin_client)
+    assert (await _poll(authed_admin_client, wid, key))["task"] is None
+    task_id = await _create_task(
+        authed_admin_client, target="all-available", payload={"task_env": ["API_TOKEN"]}
+    )
+    assert (await _poll(authed_admin_client, wid, key))["task"] is None
+    assert await _refusal_mark(migrated_db_url, wid) is not None
+    await _exec(
+        migrated_db_url,
+        "UPDATE workers SET task_secrets_refused_at = now() - interval '10 minutes', "
+        "last_heartbeat_at = now() - interval '10 minutes' WHERE id = CAST(:id AS uuid)",
+        {"id": wid},
+    )
+    await _past_claim_timeout(migrated_db_url, task_id)
+
+    engine = create_async_engine(migrated_db_url)
+    try:
+        await _run_once(engine, settings, passes=1, in_grace=True)
+        assert await _exec_statuses(migrated_db_url, task_id) == ["assigned"]
+
+        poll._refusal_mark_written.clear()
+        poll._refusal_memory.clear()
+        assert (await _poll(authed_admin_client, wid, key))["task"] is None
+        assert await _rows(
+            migrated_db_url,
+            "SELECT task_secrets_refused_at > now() - interval '120 seconds' AS fresh "
+            "FROM workers WHERE id = CAST(:id AS uuid)",
+            {"id": wid},
+        ) == [{"fresh": True}]
+
+        await _run_once(engine, settings, passes=1, in_grace=False)
+        assert await _exec_statuses(migrated_db_url, task_id) == ["assigned"]
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -1795,11 +1842,11 @@ async def test_gated_worker_does_not_renew_the_refusal_mark(
     try:
         if gate == "none":
             assert await _refusal_mark(migrated_db_url, wid) > stale
-            assert await _expire_assigned(engine) == 0
+            assert await _expire_assigned(engine, in_grace=False) == 0
             assert await _exec_statuses(migrated_db_url, task_id) == ["assigned"]
         else:
             assert await _refusal_mark(migrated_db_url, wid) == stale
-            assert await _expire_assigned(engine) == 1
+            assert await _expire_assigned(engine, in_grace=False) == 1
             assert await _exec_statuses(migrated_db_url, task_id) == ["expired"]
     finally:
         await engine.dispose()
