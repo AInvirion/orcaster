@@ -780,9 +780,11 @@ isolation_vars_status() {
                     prefix = substr(line, 1, length(line) - 1)
                     globs[prefix] = NR
                     # The worker reads both settings case-insensitively.
+                    # Compare with substr, not index: index(s, "") for a
+                    # lone * is 0 in some awks (busybox).
                     upper_prefix = toupper(prefix)
-                    if (index("ORCH_ENFORCE_ISOLATION", upper_prefix) == 1) flag = ""
-                    if (index("ORCH_ISOLATION_REQUIRED_ENV", upper_prefix) == 1) list_unknown = 1
+                    if (substr("ORCH_ENFORCE_ISOLATION", 1, length(prefix)) == upper_prefix) flag = ""
+                    if (substr("ORCH_ISOLATION_REQUIRED_ENV", 1, length(prefix)) == upper_prefix) list_unknown = 1
                     next
                 }
                 bare[line] = 1

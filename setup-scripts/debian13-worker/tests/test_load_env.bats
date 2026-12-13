@@ -369,6 +369,13 @@ EOF2
     [[ "$output" == *"ORCH_ISOLATION_REQUIRED_ENV"* ]]
 }
 
+@test "load_env: aborts if EXTRA_ENV declares a tab-indented ORCH_ISOLATION_REQUIRED_ENV" {
+    printf "ORCH_BASE_URL=https://orch.example.com\nEXTRA_ENV='OTHER=1\n \tORCH_ISOLATION_REQUIRED_ENV='\n" > "$ENV_FILE_OVERRIDE"
+    run load_env
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"ORCH_ISOLATION_REQUIRED_ENV"* ]]
+}
+
 @test "load_env: aborts if setup.env and EXTRA_ENV declare the flag with different values" {
     cat > "$ENV_FILE_OVERRIDE" <<'EOF2'
 ORCH_BASE_URL=https://orch.example.com

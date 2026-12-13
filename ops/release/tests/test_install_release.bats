@@ -1118,7 +1118,8 @@ assert_gate_passes() {
 }
 
 @test "install-release: a bare or prefix-matched isolation list without strict isolation aborts before the swap" {
-    for bare in 'ORCH_ISOLATION_REQUIRED_ENV' 'ORCH_ISOLATION_*' 'ORCH*' '*'; do
+    for bare in 'ORCH_ISOLATION_REQUIRED_ENV' 'ORCH_ISOLATION_*' 'ORCH*' '*' \
+        $'ORCH_ISOLATION_REQUIRED_ENV\r' $'ORCH*\r' 'orch_isolation*'; do
         printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR=%s\nORCH_ENFORCE_ISOLATION=false\n%s\n' \
             "$GATE_SENTINEL" "$bare" | worker_host
         run_restart_deploy
@@ -1139,6 +1140,18 @@ assert_gate_passes() {
     run_restart_deploy
     [ "$status" -ne 0 ]
     assert_contains "$output" "$CONFIG_DIR/env.1 (worker 1/1) has an unknown ORCH_ISOLATION_REQUIRED_ENV list"
+    [ "$(cat "$INSTALL_DIR/marker.txt")" = "old-code" ]
+}
+
+# busybox awk returns 0 for index(s, ""), so a lone * must not rely on index.
+@test "install-release: a lone * leaves the list and flag unknown under busybox awk" {
+    command -v busybox >/dev/null 2>&1 && busybox awk 'BEGIN { exit 0 }' 2>/dev/null \
+        || skip "busybox awk not installed"
+    ln -sf "$(command -v busybox)" "$FAKE_ROOT_BIN/awk"
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nORCH_ENFORCE_ISOLATION=true\n*\n' | worker_host
+    run_restart_deploy
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "has an unknown ORCH_ISOLATION_REQUIRED_ENV list"
     [ "$(cat "$INSTALL_DIR/marker.txt")" = "old-code" ]
 }
 
