@@ -13,8 +13,9 @@ PAT?, used by `orcaster_server/api_docs.py`). The scheme name is compared
 case-insensitively, as RFC 7235 section 2.1 requires.
 
 Mapping of `resolve_pat` states to HTTP:
-  - `INVALID`    -> generic 401 (token missing, unknown, revoked, expired or owned by
-                   a disabled user; which check failed is not disclosed).
+  - `INVALID`    -> generic 401 (token missing, unknown, revoked, expired, owner row
+                   missing or owned by a disabled user; which check failed is not
+                   disclosed).
   - `LEGACY_PREFIX` -> 401 whose message says the token prefix is an unsupported
                    legacy name and a new token must be minted (never accepted).
   - `NOT_MEMBER` -> 403 (valid token but the owner is no longer a member).
@@ -110,8 +111,9 @@ async def require_pat_workspace(
         )
     if resolution.state is PatState.NOT_MEMBER:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="not a workspace member")
-    # The owner was loaded by resolve_pat's JOIN (no second query). Guard it
-    # anyway: a missing or disabled owner gets the same generic 401.
+    # The owner was loaded by resolve_pat's JOIN (no second query, so no
+    # fresher read than resolve_pat's own check). Defensive guard on the object
+    # we hand out: a missing or disabled owner gets the same generic 401.
     user = resolution.user
     if user is None or user.disabled_at is not None:
         raise HTTPException(

@@ -496,12 +496,13 @@ async def test_resolve_disabled_owner_is_rejected_by_a_single_statement(db_sessi
     await db_session.commit()
     await _set_disabled(db_session, user_id, True)
 
+    await db_session.execute(text("SELECT 1"))  # connection already open: no setup queries
     statements.statements.clear()
     res = await resolve_pat(db_session, token)
     assert res.state is PatState.INVALID
     assert res.user is None
     assert len(statements.statements) == 1
-    assert "users" in statements.statements[0]
+    assert "FROM personal_access_tokens JOIN users" in statements.statements[0]
 
 
 async def test_resolve_ok_returns_the_loaded_owner(db_session, statements):
@@ -510,6 +511,7 @@ async def test_resolve_ok_returns_the_loaded_owner(db_session, statements):
     token = await mint_pat(db_session, user_id=user_id, workspace_id=DEFAULT_WORKSPACE_ID)
     await db_session.commit()
 
+    await db_session.execute(text("SELECT 1"))  # connection already open: no setup queries
     statements.statements.clear()
     res = await resolve_pat(db_session, token)
     assert res.state is PatState.OK
@@ -540,9 +542,20 @@ async def test_resolve_pat_without_owner_row_is_invalid(db_session):
     user_id = await _make_member(db_session, role="member")
     token = await mint_pat(db_session, user_id=user_id, workspace_id=DEFAULT_WORKSPACE_ID)
     await db_session.commit()
-    # Disabling the FK triggers (inside a transaction rolled back below) leaves
-    # the token behind without its owner, a state the FK otherwise forbids.
-    await db_session.execute(text("ALTER TABLE users DISABLE TRIGGER ALL"))
+    # Dropping the PAT -> users FK (inside a transaction rolled back below)
+    # leaves the token behind without its owner, a state the FK otherwise
+    # forbids. Table ownership is enough: no superuser needed (unlike
+    # `DISABLE TRIGGER ALL`, which touches the system FK triggers).
+    fk = (
+        await db_session.execute(
+            text(
+                "SELECT conname FROM pg_constraint "
+                "WHERE conrelid = 'personal_access_tokens'::regclass "
+                "AND confrelid = 'users'::regclass AND contype = 'f'"
+            )
+        )
+    ).scalar_one()
+    await db_session.execute(text(f'ALTER TABLE personal_access_tokens DROP CONSTRAINT "{fk}"'))
     try:
         await db_session.execute(text("DELETE FROM users WHERE id = :u"), {"u": user_id})
         left = await db_session.execute(text("SELECT count(*) FROM personal_access_tokens"))
