@@ -379,8 +379,9 @@ class BusyState:
     # NOT cleared in `reset()`: it must survive the reap between the end of the
     # executor and the next poll (same criterion as `cache_flush_pending_ack`).
     self_flush_requested: bool = False
-    # Captured at worker startup and kept across task resets.
-    egress_proxy_configured: bool = False
+    # Captured at worker startup and kept across task resets. ``run()`` always
+    # sets it; the default keeps the writes on for any other ``BusyState()``.
+    egress_proxy_configured: bool = True
 
     @property
     def is_busy(self) -> bool:
@@ -853,7 +854,13 @@ def _take_egress_key_from_environ(settings: Settings) -> bool:
     """
     os.environ.pop(EGRESS_KEY_ENV, None)
     proxy_configured = bool(os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY"))
-    if not proxy_configured:
+    if not proxy_configured and os.environ.get("ORCH_EGRESS_ISOLATION") == "1":
+        log.warning(
+            "startup: ORCH_EGRESS_ISOLATION=1 but neither HTTPS_PROXY nor HTTP_PROXY is set: "
+            "per-task allowlist is not written and tasks get no proxy. "
+            "Recreate with `make up client`."
+        )
+    elif not proxy_configured:
         log.info("startup: egress isolation off: per-task allowlist is not written")
     elif settings.egress_key_bytes is not None:
         log.info("startup: per-task egress allowlist is signed (%s set)", EGRESS_KEY_ENV)
@@ -2670,8 +2677,9 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     # Per-task allowlist orphaned by a hard kill during the egress window. It goes
     # before the fail-fasts (isolation and pubkey): even if the worker aborts, the
     # sidecar proxy keeps serving with that file.
-    if busy.egress_proxy_configured:
-        _sweep_orphan_egress_allowlist(settings.egress_allow_file, settings.egress_key_bytes)
+    # Unconditional: a missing file is a silent no-op, and a worker recreated
+    # without proxy variables still clears a leftover the sidecar may serve.
+    _sweep_orphan_egress_allowlist(settings.egress_allow_file, settings.egress_key_bytes)
 
     # Isolation guard: warns if strict mode is off and aborts if the worker also
     # has a variable from the list that requires it. It aborts before registering,

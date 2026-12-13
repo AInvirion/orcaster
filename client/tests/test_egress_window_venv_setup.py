@@ -517,7 +517,8 @@ async def test_startup_proxy_configuration_controls_allowlist_io(
         await run(settings)
 
     assert complete_calls and complete_calls[0]["status"] == "completed"
-    assert read_allowlist(allow_file) == ([] if proxy_names else ["stale.example"])
+    # The boot sweep runs with or without a proxy: a hard-kill leftover is always cleared.
+    assert read_allowlist(allow_file) == []
     startup = [
         record
         for record in caplog.records
