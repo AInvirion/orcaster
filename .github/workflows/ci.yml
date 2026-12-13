@@ -322,7 +322,18 @@ jobs:
 
       - name: ShellCheck setup scripts
         # Keep style findings enabled for SC2006 in the Caddyfile heredoc.
-        run: shellcheck -x -P SCRIPTDIR --severity=style setup-scripts/debian13/*.sh setup-scripts/debian13-worker/*.sh
+        run: |
+          shellcheck --version
+          shellcheck -x -P SCRIPTDIR --severity=style setup-scripts/debian13/*.sh setup-scripts/debian13-worker/*.sh
+          # Self-check (#45): a backtick in the unquoted Caddyfile heredoc must
+          # fail this step. If it does not, the check above is too weak.
+          probe="$RUNNER_TEMP/06-caddy-probe.sh"
+          sed '/^cat > "\$caddyfile_tmp" <<EOF$/a # probe `true`' setup-scripts/debian13/06-caddy.sh > "$probe"
+          grep -Fq '# probe `true`' "$probe"
+          if shellcheck -x -P setup-scripts/debian13 --severity=style "$probe" >/dev/null; then
+            echo "ShellCheck did not report a backtick in the Caddyfile heredoc" >&2
+            exit 1
+          fi
 
       - name: Install uv for the release wheel tests
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2

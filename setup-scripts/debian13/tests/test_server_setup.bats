@@ -1686,7 +1686,9 @@ CLIENT_IP_HEADER="X Bad{"'
 # The stubbed tests above never parse the Caddyfile. These run the real binary:
 # REAL_CADDY names it (default: caddy on PATH). Without one they skip, unless
 # ORCASTER_REQUIRE_REAL_CADDY=1 (CI), which turns the absence into a failure.
-# CI can use CADDY_VALIDATION_IMAGE to run validate in the official container.
+# CI can use CADDY_VALIDATION_IMAGE to run validate in the official container
+# (needs docker). REAL_CADDY is still required: real_caddy_or_skip checks it and
+# the integration tests below run it.
 # The integration tests also need the server virtualenv for the probe app:
 # ORCASTER_SERVER_PYTHON, default server/.venv/bin/python of this checkout.
 
