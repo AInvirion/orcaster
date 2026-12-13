@@ -318,6 +318,7 @@ async def test_worker_startup_runs_the_guard(tmp_path: Path, monkeypatch) -> Non
     logging (and its redaction) and the orphaned-allowlist sweep (the
     sidecar keeps serving even if the worker aborts), and before the pubkey
     fail-fast and any poll."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:3128")
     settings = _settings(tmp_path, enforce_isolation=False)
     order: list[str] = []
     called: list[Settings] = []

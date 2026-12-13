@@ -45,6 +45,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   gets that 401 too (it got a 403). Tokens keep working without configuration
   changes and re-enabling a user restores them. (#50)
 
+- Workers skip per-task egress allowlist writes and startup cleanup when neither
+  `HTTPS_PROXY` nor `HTTP_PROXY` is configured. Proxied workers still warn when
+  a write fails. (#89)
+
 ## [2.0.5] - 2026-12-13
 
 ### Added

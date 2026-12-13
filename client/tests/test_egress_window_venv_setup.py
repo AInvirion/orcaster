@@ -169,7 +169,7 @@ async def _run(
     venv: Callable[..., Any],
     dispatch: Callable[..., Any],
 ) -> None:
-    busy = BusyState()
+    busy = BusyState(egress_proxy_configured=True)
     stop = asyncio.Event()
     async with OrchestratorAPI(BASE, worker_id=WID, api_key="k", stop=stop) as api:
         from unittest.mock import patch
@@ -370,7 +370,7 @@ async def test_cancelled_before_run_batch_closes_window_before_cleanup_and_repor
         },
     )
 
-    busy = BusyState()
+    busy = BusyState(egress_proxy_configured=True)
     stop = asyncio.Event()
 
     @contextlib.asynccontextmanager
@@ -414,7 +414,9 @@ async def test_cancelled_before_run_batch_closes_window_before_cleanup_and_repor
 # --- Boot sweep: orphaned allowlist from a hard kill --------------------------
 
 
-async def test_boot_sweep_clears_orphaned_allowlist(settings: Settings) -> None:
+async def test_boot_sweep_clears_orphaned_allowlist(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A hard kill (SIGKILL/OOM/power loss) during the open window leaves the
     task's allowlist dead in the volume; the worker startup cleans it
     up before anything else."""
@@ -422,6 +424,7 @@ async def test_boot_sweep_clears_orphaned_allowlist(settings: Settings) -> None:
 
     from orcaster_worker.main import run
 
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:3128")
     write_allowlist(settings.egress_allow_file, ["github.com", "evil.example"])
 
     with (
@@ -436,13 +439,15 @@ async def test_boot_sweep_clears_orphaned_allowlist(settings: Settings) -> None:
     assert read_allowlist(settings.egress_allow_file) == []
 
 
-async def test_boot_sweep_does_not_create_missing_allowlist_file(settings: Settings) -> None:
-    """Without egress topology (the file does not exist) the boot sweep creates
-    nothing: dev/CI without an egress volume do not gain a spurious file."""
+async def test_boot_sweep_does_not_create_missing_allowlist_file(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A proxied worker's boot sweep leaves a missing allowlist file absent."""
     from unittest.mock import patch
 
     from orcaster_worker.main import run
 
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:3128")
     assert not settings.egress_allow_file.exists()
 
     with (
@@ -456,6 +461,77 @@ async def test_boot_sweep_does_not_create_missing_allowlist_file(settings: Setti
 
     assert not settings.egress_allow_file.exists()
     assert not settings.egress_allow_file.parent.exists()
+
+
+@pytest.mark.parametrize(
+    "proxy_names",
+    [(), ("HTTPS_PROXY",), ("HTTP_PROXY",), ("HTTPS_PROXY", "HTTP_PROXY")],
+    ids=["no-proxy", "https-proxy", "http-proxy", "both-proxies"],
+)
+@respx.mock
+async def test_startup_proxy_configuration_controls_allowlist_io(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    proxy_names: tuple[str, ...],
+) -> None:
+    from unittest.mock import patch
+
+    from orcaster_worker.main import run
+    from orcaster_worker.state import Credentials, save
+
+    for name in ("HTTPS_PROXY", "HTTP_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("ORCH_EGRESS_ISOLATION", raising=False)
+    for name in proxy_names:
+        monkeypatch.setenv(name, "http://proxy.test:3128")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "server.test")
+
+    settings = settings.model_copy(update={"enforce_isolation": True})
+    save(settings.state_dir, Credentials(worker_id=WID, api_key="k"))
+    allow_file = settings.egress_allow_file
+    write_allowlist(allow_file, ["stale.example"])
+    task = _task(task_id=906, payload={"requirements": [], "commands": ["echo hi"]})
+    complete_calls = _mock_routes(task.task_id)
+    respx.post(f"{BASE}/v1/workers/{WID}/goodbye").respond(200)
+    events: list[tuple[str, list[str]]] = []
+
+    async def poll_once(api, settings, busy, stop, *, gc_wakeup):
+        # Changing the environment after startup must not change allowlist handling.
+        for name in proxy_names:
+            monkeypatch.delenv(name)
+        with patch(
+            "orcaster_worker.main.write_allowlist", side_effect=OSError("disk full")
+        ) as write:
+            await _run_external(api, settings, busy, stop, task)
+        assert write.call_count == (3 if proxy_names else 0)
+
+    with (
+        patch("orcaster_worker.main._ensure_pubkey_loadable_or_die"),
+        patch("orcaster_worker.main.poll_loop", new=poll_once),
+        patch("orcaster_worker.main.ephemeral_venv", new=_fake_venv(events, allow_file)),
+        patch("orcaster_worker.main.dispatch_run_batch", new=_fake_dispatch(events, allow_file)),
+        caplog.at_level("INFO", logger="orcaster.worker"),
+    ):
+        await run(settings)
+
+    assert complete_calls and complete_calls[0]["status"] == "completed"
+    assert read_allowlist(allow_file) == ([] if proxy_names else ["stale.example"])
+    startup = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("startup: egress isolation off:")
+    ]
+    assert [record.levelname for record in startup] == ([] if proxy_names else ["INFO"])
+    write_warnings = [
+        record
+        for record in caplog.records
+        if "failed to write egress allowlist" in record.getMessage()
+    ]
+    assert [record.levelname for record in write_warnings] == (
+        ["WARNING"] * 3 if proxy_names else []
+    )
 
 
 # --- Legacy: without egress_allowlist the file is not touched ---------------

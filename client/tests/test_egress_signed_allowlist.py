@@ -275,6 +275,7 @@ def test_settings_malformed_key_error_hides_value_from_env_file(
 def test_worker_removes_key_from_environ(monkeypatch, tmp_path: Path, caplog) -> None:
     """Without the pop, a legacy task (``dict(os.environ)``) would inherit the key."""
     monkeypatch.setenv(EGRESS_KEY_ENV, KEY_HEX)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:3128")
     s = Settings(**_settings_kwargs(tmp_path))
     with caplog.at_level(logging.INFO):
         _take_egress_key_from_environ(s)

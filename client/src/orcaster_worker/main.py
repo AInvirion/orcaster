@@ -379,6 +379,8 @@ class BusyState:
     # NOT cleared in `reset()`: it must survive the reap between the end of the
     # executor and the next poll (same criterion as `cache_flush_pending_ack`).
     self_flush_requested: bool = False
+    # Captured at worker startup and kept across task resets.
+    egress_proxy_configured: bool = False
 
     @property
     def is_busy(self) -> bool:
@@ -631,8 +633,8 @@ def _apply_task_egress(
     key ignores entries from a file without a valid signature, so a task
     that rewrites the file does not widen its egress.
 
-    ``None`` (key absent, legacy) -> does not touch the file. List (even []) ->
-    writes it; with [] the proxy is left with only the base allowlist.
+    ``None`` (no proxy or legacy payload) leaves the file untouched. A list
+    (even []) is written. With [] the proxy is left with only the base allowlist.
 
     Sanitizes each entry before writing: ``write_allowlist`` serializes
     one entry per line without escaping, so a domain with an embedded
@@ -643,15 +645,9 @@ def _apply_task_egress(
     still written. Empty entries (``""``) are also dropped
     (they truncate nothing by themselves, but would produce a blank line).
 
-    A write failure (disk full, permissions, or the filesystem mounted
-    read-only when the egress volume does not exist yet -
-    ``EGRESS_ISOLATION=0``) must never propagate over the real result of the
-    task: the generic handler would mark it "runner crashed". With the
-    topology off the file is irrelevant (no proxy reads it);
-    with the topology on, a stale or missing file fails closed at
-    the network layer (the proxy denies any host not in the base
-    allowlist). It is caught and logged as a warning, like
-    ``_clear_task_egress``.
+    A write failure (disk full, permissions, or a read-only filesystem) is
+    logged as a warning so it cannot replace the task result with "runner
+    crashed".
     """
     if egress_allowlist is None:
         return
@@ -675,10 +671,8 @@ def _clear_task_egress(
 ) -> None:
     """Closes a task's egress window, tolerating write failures.
 
-    The tri-state lives here, not at the call sites: with ``egress_allowlist is
-    None`` (legacy) the file is not touched, an exact mirror of the early return of
-    ``_apply_task_egress``. This way a new call site cannot forget the guard
-    and overwrite a pre-existing allowlist of a legacy flow.
+    With ``egress_allowlist is None`` (no proxy or legacy payload), the file
+    stays untouched, as in ``_apply_task_egress``.
 
     Called from ``_run_external`` (the window opens before the
     venv setup): the inner ``finally``, which wraps ``dispatch_run_batch``
@@ -848,8 +842,8 @@ def _ensure_strict_isolation_or_die(settings: Settings) -> None:
     sys.exit(1)
 
 
-def _take_egress_key_from_environ(settings: Settings) -> None:
-    """Removes ``ORCH_EGRESS_KEY`` from ``os.environ`` and logs the mode.
+def _take_egress_key_from_environ(settings: Settings) -> bool:
+    """Removes ``ORCH_EGRESS_KEY`` from ``os.environ`` and returns whether a proxy is configured.
 
     ``Settings`` already holds the key. Without this ``pop`` a task in legacy mode
     (without ``task_env``) would inherit it with ``dict(os.environ)`` and could sign
@@ -858,15 +852,19 @@ def _take_egress_key_from_environ(settings: Settings) -> None:
     and the task cannot read it. It never logs the value.
     """
     os.environ.pop(EGRESS_KEY_ENV, None)
-    if settings.egress_key_bytes is not None:
+    proxy_configured = bool(os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY"))
+    if not proxy_configured:
+        log.info("startup: egress isolation off: per-task allowlist is not written")
+    elif settings.egress_key_bytes is not None:
         log.info("startup: per-task egress allowlist is signed (%s set)", EGRESS_KEY_ENV)
-    elif os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY"):
+    else:
         log.warning(
             "startup: %s not set: the per-task egress allowlist is written unsigned. "
             "A proxy with the key ignores it (tasks lose per-task egress); a proxy "
             "without it lets task code add hosts. Recreate with `make up client`.",
             EGRESS_KEY_ENV,
         )
+    return proxy_configured
 
 
 def _sweep_orphan_egress_allowlist(allow_file: Path, key: bytes | None = None) -> None:
@@ -881,9 +879,8 @@ def _sweep_orphan_egress_allowlist(allow_file: Path, key: bytes | None = None) -
     process: the sidecar proxy keeps serving with that file even if the
     worker dies in a boot loop.
 
-    It only acts if the file exists with entries: if it does not exist, it is not
-    created (dev/CI without egress topology); the file is exclusively owned by the
-    worker (the operator's base allowlist lives in
+    The sweep only acts if the file exists with entries. The file is exclusively
+    owned by the worker (the operator's base allowlist lives in
     ``ORCASTER_PROXY_BASE_ALLOW``, not here), so overwriting it at boot does not
     delete anyone's configuration.
     """
@@ -1236,8 +1233,8 @@ async def _run_external(
 
     Steps:
         1. Validate the payload; on failure -> complete failed/exit_code=2.
-        2. ``_apply_task_egress``: opens the per-task egress window, which
-           covers the venv setup and the commands.
+        2. ``_apply_task_egress``: opens the per-task egress window when a proxy
+           is configured. The window covers the venv setup and the commands.
         3. ``async with ephemeral_venv(...)``: creates the venv + installs deps.
         4. ``dispatch_run_batch(commands, env=venv.env, ...)`` runs the
            shell strings inside the venv (PATH and VIRTUAL_ENV injected).
@@ -1415,6 +1412,8 @@ async def _run_external(
     task_env, egress_allowlist = _resolve_isolation(
         task.payload, enforce=settings.enforce_isolation
     )
+    if not busy.egress_proxy_configured:
+        egress_allowlist = None
     # Server secrets: same `task_env` in all modes, with
     # the server's value taking precedence over the worker environment. The
     # origin of each name is recorded, never values nor the text of an entry that is not
@@ -1551,11 +1550,8 @@ async def _run_external(
                     on_output=disk_scanner.feed,
                 )
             finally:
-                # Close the egress window as soon as the task ends (legacy:
-                # egress_allowlist is None -> _clear_task_egress does not touch the
-                # file). Catch and log instead of letting a write failure (disk
-                # full/permissions) propagate over the real result of
-                # dispatch_run_batch and end up marking the task as "runner crashed".
+                # Close the egress window as soon as dispatch ends. The clear
+                # helper logs write failures so they cannot replace the task result.
                 _clear_task_egress(
                     settings.egress_allow_file, egress_allowlist, settings.egress_key_bytes
                 )
@@ -2650,7 +2646,7 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     # closed: if it cannot be done, the worker does not start. It goes after
     # basicConfig only so that the ERROR reaches the log with formatting.
     make_process_non_dumpable()
-    _take_egress_key_from_environ(settings)
+    busy = BusyState(egress_proxy_configured=_take_egress_key_from_environ(settings))
     warn_lowercase_proxy_mismatch()
 
     # Local logs mask the secrets of the task in progress.
@@ -2674,7 +2670,8 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     # Per-task allowlist orphaned by a hard kill during the egress window. It goes
     # before the fail-fasts (isolation and pubkey): even if the worker aborts, the
     # sidecar proxy keeps serving with that file.
-    _sweep_orphan_egress_allowlist(settings.egress_allow_file, settings.egress_key_bytes)
+    if busy.egress_proxy_configured:
+        _sweep_orphan_egress_allowlist(settings.egress_allow_file, settings.egress_key_bytes)
 
     # Isolation guard: warns if strict mode is off and aborts if the worker also
     # has a variable from the list that requires it. It aborts before registering,
@@ -2752,7 +2749,6 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     ) as api:
         await ensure_credentials(api, settings)
 
-        busy = BusyState()
         # The poll disk gate uses this event to ask the GC for an immediate pass
         # when it closes, instead of waiting for its interval.
         gc_wakeup = asyncio.Event()

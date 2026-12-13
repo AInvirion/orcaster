@@ -46,11 +46,7 @@ def test_apply_drops_empty_string_entries(tmp_path: Path, caplog):
 
 
 def test_apply_task_egress_swallows_write_failure(tmp_path: Path, monkeypatch, caplog):
-    """If writing the allowlist fails (e.g. EROFS with EGRESS_ISOLATION=0 in a
-    --read-only container, where /var/lib/orcaster-egress does not exist as a
-    volume), _apply_task_egress must not propagate: that would overwrite the real
-    result of dispatch_run_batch and the generic "runner crashed" handler
-    would mark as failed a task whose runner never actually ran."""
+    """A proxied worker logs allowlist write errors and continues the task."""
 
     def _boom(path: Path, domains: list[str], key: bytes | None = None) -> None:
         raise OSError("[Errno 30] Read-only file system")
