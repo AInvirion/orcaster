@@ -696,7 +696,9 @@ active:
   with no absent names, as `task_env has N entry(ies) that are not valid
   variable names (text omitted, not injected)`. For an entry with the `ORCH_`
   prefix (denylist) the worker logs only the part before the first `=`, and if
-  that part is not a valid name, it only counts it. The line
+  that part is not a valid name, it only counts it. Denied names and refused
+  reserved server secrets warn once per name per execution with `task_id`, and
+  malformed entries are counted without logging their text in the warnings. The line
   `task_id=<id> task_env sources: ...` lists in `missing` and `denied` only
   valid variable names without a token prefix, and appends `invalid_missing=N`
   or `invalid_denied=N` after the list when there were entries that are only
@@ -708,8 +710,8 @@ active:
   not touch `server=[...]` or the rest of the line. What is printed are names:
   those in `missing`, `denied` and in the absent-name and denied-name warnings
   are valid variable names, and those in `server`, `worker_env`,
-  `ignored_server_secrets`, `refused_server` and in the ignored- or
-  refused-secret warnings are keys that really exist in the server's secrets or
+  `ignored_server_secrets`, `refused_server` and in the ignored-secret warnings
+  are keys that really exist in the server's secrets or
   in the worker's environment, quoted and escaped with `repr` if they do not
   have the shape of a name (unlikely: the server validates secret names when
   storing them). Injection does not change: a name with a token prefix that the

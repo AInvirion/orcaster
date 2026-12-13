@@ -22,6 +22,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   responses, and made startup logging setup failures print the startup error
   banner and traceback to stderr. (#19, #33)
 
+- The worker logs denied environment names and refused reserved secrets once
+  per task execution with `task_id`, omitting values and counting malformed
+  entries without logging their text (#20).
+
 ## [2.0.4] - 2026-12-13
 
 ### Fixed

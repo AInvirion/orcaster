@@ -25,7 +25,11 @@ from orcaster_worker.idempotency import get_push_result, store_push_result
 from orcaster_worker.output_streamer import OutputStreamer
 from orcaster_worker.poll import PollResponse, PollTaskPayload
 from orcaster_worker.secret_redaction import MASK, MIN_MASK_LEN, SecretRedactor
-from orcaster_worker.task_env import build_scrubbed_base_env, describe_env_sources
+from orcaster_worker.task_env import (
+    build_scrubbed_base_env,
+    describe_env_sources,
+    warn_reserved_env,
+)
 from orcaster_worker.venv_manager import _build_env, _spawn_uv
 
 WID = "11111111-1111-1111-1111-111111111111"
@@ -1156,7 +1160,7 @@ def test_reserved_server_value_logs_warning_with_name_only(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.WARNING, logger="orcaster.worker.task_env")
-    build_scrubbed_base_env(["LD_PRELOAD"], source=RESERVED_SRC, secrets={"LD_PRELOAD": SECRET})
+    warn_reserved_env(["LD_PRELOAD"], task_id="42", secrets={"LD_PRELOAD": SECRET})
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert any("LD_PRELOAD" in r.getMessage() for r in warnings)
     assert all(SECRET not in r.getMessage() for r in caplog.records)
@@ -1292,6 +1296,7 @@ async def test_run_external_refused_server_name_logged_and_masked(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     from orcaster_worker import main as main_mod
+    from orcaster_worker import venv_manager
 
     monkeypatch.setenv("HOME", "/home/orcaster")
     captured: dict[str, Any] = {}
@@ -1309,21 +1314,25 @@ async def test_run_external_refused_server_name_logged_and_masked(
         payload={"requirements": [], "commands": ["echo hi"], "task_env": ["HOME"]},
         secrets={"HOME": SECRET},
     )
+
+    async def fake_spawn_uv(*args, **kwargs):
+        return 0, "", ""
+
+    monkeypatch.setattr(venv_manager, "_spawn_uv", fake_spawn_uv)
+    monkeypatch.setattr(venv_manager, "_venv_python", lambda _: Path(sys.executable))
     caplog.set_level(logging.DEBUG)
-    with (
-        patch("orcaster_worker.main.dispatch_run_batch", new=fake_dispatch),
-        patch("orcaster_worker.main.ephemeral_venv", new=_fake_venv_factory(captured)),
-    ):
+    with patch("orcaster_worker.main.dispatch_run_batch", new=fake_dispatch):
         await main_mod._run_external(api, settings, main_mod.BusyState(), asyncio.Event(), task)
 
     assert captured["env"]["HOME"] == "/home/orcaster"
     assert _joined(api.events, "stdout") == f"echo {MASK}\n"
     line = next(r.getMessage() for r in caplog.records if "task_env sources" in r.getMessage())
     assert "refused_server=[HOME]" in line
-    assert any(
-        r.levelno == logging.WARNING and "HOME" in r.getMessage() and "refused" in r.getMessage()
+    assert [
+        r.getMessage()
         for r in caplog.records
-    )
+        if r.levelno == logging.WARNING and "HOME" in r.getMessage() and "refused" in r.getMessage()
+    ] == ["task_id=42 server secret for reserved env var 'HOME' refused; worker value applies"]
     assert all(SECRET not in r.getMessage() for r in caplog.records)
 
 

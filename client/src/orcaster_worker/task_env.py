@@ -258,7 +258,7 @@ def _listable_name(entry: str) -> str | None:
     token prefix (``_TOKEN_PREFIX_RE``; ``hf_...`` looks like a name but is almost
     certainly a secret) it returns ``None``: the entry may be a secret or contain
     newlines, so it is only counted and the caller does not write its text as missing
-    or denied. Used by ``build_scrubbed_base_env``, ``missing_declared_names`` and
+    or denied. Used by ``warn_reserved_env``, ``missing_declared_names`` and
     ``describe_env_sources``. Outside the denylist, the last two consult it only when
     ``_value_origin`` does not locate the name: one that exists in the worker
     environment or in the server secrets is reported by origin without going through
@@ -418,7 +418,8 @@ def build_scrubbed_base_env(
 
     ``secrets`` takes precedence over ``source`` for the declared names,
     except reserved ones (``is_reserved_env_name``), where the server value is
-    discarded; the ORCH_* denylist applies to both origins."""
+    discarded; the ORCH_* denylist applies to both origins. Execution-level
+    warnings are emitted separately because the environment is built several times."""
     src = os.environ if source is None else source
     if declared is None:
         return dict(src)
@@ -431,36 +432,14 @@ def build_scrubbed_base_env(
     if "PATH" in src:
         env["PATH"] = src["PATH"]
     env.update(proxy_env(src))
-    invalid_denylisted = 0
     for name in declared:
         if _denylisted(name):
-            # Only the part before the first "=" (`_listable_name`): what follows
-            # may be a value (`ORCH_X=secret`) and is never logged.
-            bare = _listable_name(name)
-            if bare is not None:
-                log.warning("task declared denylisted env var %r; refusing to inject", bare)
-            else:
-                invalid_denylisted += 1
             continue
-        if name in server and is_reserved_env_name(name):
-            log.warning("server secret for reserved env var %r refused; worker value applies", name)
         origin = _value_origin(name, src, server)
         if origin == "server":
             env[name] = server[name]
         elif origin == "worker":
             env[name] = _worker_value(name, src)
-        # nonexistent name -> not injected; the warning is emitted by
-        # `warn_missing_declared` once per execution (this function is called
-        # several times per execution and must not warn) and `describe_env_sources`
-        # reports it as `missing` in the per-task log.
-    if invalid_denylisted:
-        # No text: an entry that is not a valid name may be a secret
-        # or contain newlines. Only the count is reported.
-        log.warning(
-            "task declared %d denylisted env entry(ies) that are not valid variable "
-            "names (text omitted); refusing to inject",
-            invalid_denylisted,
-        )
     return env
 
 
@@ -547,6 +526,56 @@ def required_env_names(payload: Mapping[str, object]) -> list[str] | None:
         ):
             return None
     return list(required)
+
+
+def warn_reserved_env(
+    declared: list[str] | None,
+    *,
+    task_id: str,
+    secrets: Mapping[str, str] | None = None,
+) -> None:
+    """Warn once per execution for each denied name and refused reserved secret key."""
+    if declared is None:
+        return
+    seen: set[str] = set()
+    invalid_denied = 0
+    for entry in declared:
+        if not _denylisted(entry):
+            continue
+        name = _listable_name(entry)
+        if name is None:
+            invalid_denied += 1
+        elif name not in seen:
+            seen.add(name)
+            log.warning(
+                "task_id=%s task declared denylisted env var %r; refusing to inject", task_id, name
+            )
+    if invalid_denied:
+        log.warning(
+            "task_id=%s task declared %d denylisted env entry(ies) that are not valid variable "
+            "names (text omitted); refusing to inject",
+            task_id,
+            invalid_denied,
+        )
+
+    invalid_reserved = 0
+    for name in secrets or {}:
+        if _denylisted(name) or not is_reserved_env_name(name):
+            continue
+        if _listable_name(name) is None:
+            invalid_reserved += 1
+        else:
+            log.warning(
+                "task_id=%s server secret for reserved env var %r refused; worker value applies",
+                task_id,
+                name,
+            )
+    if invalid_reserved:
+        log.warning(
+            "task_id=%s refused %d server secret(s) with invalid reserved env names (text omitted)",
+            task_id,
+            invalid_reserved,
+        )
 
 
 def warn_missing_declared(

@@ -1,4 +1,4 @@
-"""The warning for a missing ``task_env`` is emitted once per execution.
+"""Task environment warnings are emitted once per execution.
 
 ``build_scrubbed_base_env`` is invoked several times per execution (``uv venv``,
 ``uv pip install`` and ``_build_env``), so the warning cannot live there:
@@ -294,3 +294,25 @@ async def test_proxy_warning_once_across_venv_install_and_task(fake_uv, monkeypa
     assert len(fake_uv) == 2
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert warnings == ["task_id=task-68 the worker supplied the undeclared egress proxy variables"]
+
+
+@pytest.mark.parametrize("requirements", [[], ["six"]])
+async def test_denied_and_reserved_names_warn_once_per_execution(
+    requirements, fake_uv, monkeypatch, caplog
+):
+    monkeypatch.setenv("ORCH_X", "worker-only-value")
+    monkeypatch.setenv("HOME", "/home/test")
+    declared = ["ORCH_X=inline-value", "ORCH_X", "ORCH_bad\nname=inline-value", "HOME", "HOME"]
+    await _run("exec-reserved", declared, requirements, secrets={"HOME": "server-only-value"})
+
+    assert len(fake_uv) == 1 + bool(requirements)
+    for env in fake_uv:
+        assert "ORCH_X" not in env
+        assert env["HOME"] == "/home/test"
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
+        "task_id=exec-reserved task declared denylisted env var 'ORCH_X'; refusing to inject",
+        "task_id=exec-reserved task declared 1 denylisted env entry(ies) that are not valid "
+        "variable names (text omitted); refusing to inject",
+        "task_id=exec-reserved server secret for reserved env var 'HOME' refused; "
+        "worker value applies",
+    ]
