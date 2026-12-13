@@ -16,5 +16,5 @@ Payload:
 }
 
 Executions:
-ATTEMPT  WORKER  STATUS  EXIT  FINISHED
-0        w-abc   failed  1     2026-06-02 16:25:40
+ATTEMPT  WORKER  STATUS  EXIT  FINISHED             EXECUTION ID
+0        w-abc   failed  1     2026-06-02 16:25:40  07c04892-0052-49fe-ac33-f3cf8232063d

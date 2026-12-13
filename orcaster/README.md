@@ -125,14 +125,15 @@ representative run— and a few `sample task ids` for drill-down.
 `task output` downloads the log of one execution. It has **two mutually
 exclusive modes**:
 
-- **By task id** (`orcaster task output 123`): serves the task's most recent
-  execution; `--attempt N` picks another attempt.
-- **By execution** (`orcaster task output --execution <uuid>`): downloads one
-  specific execution by its UUID, ideal for opening the log of the signature
-  that `insights failures` showed. `--attempt` does not apply here (the UUID
-  already identifies a single execution) and passing both —an id and
-  `--execution`— is a usage error. The UUID is validated locally before calling
-  the API.
+- **By task id** (`orcaster task output 123`) serves the latest execution across all
+  workers: the most recent start time, or assignment time for an execution
+  that never started. The later assignment, then the largest execution UUID,
+  break ties. `--attempt N` selects the Nth execution
+  on a worker (1-based). If several workers match, the largest UUID wins.
+- **By execution** (`orcaster task output --execution <uuid>`) downloads any
+  specific execution. Find its UUID in `orcaster task get <id>` (table or
+  `--json`) or in the representative run from `insights failures`. Use
+  `--execution` on its own, without a task id or `--attempt`.
 
 Common to both modes: `--format text|jsonl` (default `text`: raw log; `jsonl`: one
 JSON event per line) and `-o/--output <file>` (writes to a file instead of

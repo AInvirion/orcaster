@@ -190,10 +190,12 @@ class TaskChildListResponse(BaseModel):
 
 
 class TaskExecutionSummary(BaseModel):
-    """Execution inside `TaskDetail`. The output is NOT inline (it can be
-    large); it is fetched via `GET /v1/tasks/{id}/output`.
+    """Execution inside `TaskDetail`.
+
+    Fetch its output via `GET /api/v1/executions/{execution_id}/output`.
     """
 
+    id: str
     worker_id: str
     status: str
     attempt_index: int

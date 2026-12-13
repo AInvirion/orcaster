@@ -59,17 +59,18 @@ async def _seed_worker(workspace_id: str) -> str:
         await engine.dispose()
 
 
-async def _seed_execution(task_id: int, worker_id: str, status: str, attempt: int = 1) -> None:
+async def _seed_execution(task_id: int, worker_id: str, status: str, attempt: int = 1) -> str:
     engine = create_async_engine(_db_url())
     try:
         async with engine.begin() as conn:
-            await conn.execute(
+            result = await conn.execute(
                 text(
                     "INSERT INTO task_executions (task_id, worker_id, status, attempt_index) "
-                    "VALUES (:t, :w, :s, :a)"
+                    "VALUES (:t, :w, :s, :a) RETURNING id::text"
                 ),
                 {"t": task_id, "w": worker_id, "s": status, "a": attempt},
             )
+            return result.scalar_one()
     finally:
         await engine.dispose()
 
@@ -295,7 +296,7 @@ async def test_get_task_detail(app_client: AsyncClient) -> None:
         claim_timeout_seconds=30,
     )
     w1 = await _seed_worker_default()
-    await _seed_execution(task_id, w1, "completed", attempt=1)
+    execution_id = await _seed_execution(task_id, w1, "completed", attempt=1)
 
     resp = await app_client.get(f"/api/v1/tasks/{task_id}", headers=_bearer(token))
     assert resp.status_code == 200, resp.text
@@ -308,6 +309,7 @@ async def test_get_task_detail(app_client: AsyncClient) -> None:
     assert body["total"] == 1
     assert len(body["executions"]) == 1
     ex = body["executions"][0]
+    assert ex["id"] == execution_id
     assert ex["worker_id"] == w1
     assert ex["status"] == "completed"
     assert ex["attempt_index"] == 1
