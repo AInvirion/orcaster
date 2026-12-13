@@ -52,11 +52,18 @@ worker_enrolled() {
     local n="$1" vol mp diagnostic rc=0
     vol="$(worker_volume "$n")"
     # volume inspect fails for both an absent volume and a storage error.
-    # volume exists reserves exit 1 for absence.
-    # shellcheck disable=SC2086 # intentional word-split of RUN_AS_WORKER
-    diagnostic="$($RUN_AS_WORKER podman volume exists "$vol" 2>&1 >/dev/null)" || rc=$?
+    # volume exists reserves exit 1 for absence. The inner shell maps it to
+    # exit 3 so that exit 1 from sudo, or harmless sudo stderr such as
+    # "unable to resolve host", is not read as a probe result.
+    # shellcheck disable=SC2086,SC2016 # split RUN_AS_WORKER and expand variables inside sh
+    diagnostic="$($RUN_AS_WORKER sh -c '
+        podman volume exists "$1"
+        rc=$?
+        [ "$rc" -eq 1 ] && exit 3
+        exit "$rc"
+    ' sh "$vol" 2>&1 >/dev/null)" || rc=$?
     if [ "$rc" -ne 0 ]; then
-        [ "$rc" -eq 1 ] && [ -z "$diagnostic" ] && return 1
+        [ "$rc" -eq 3 ] && return 1
         warn "podman volume exists failed (exit $rc)${diagnostic:+: $diagnostic}"
         return 2
     fi

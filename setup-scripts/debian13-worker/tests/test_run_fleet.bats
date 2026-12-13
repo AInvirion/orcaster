@@ -470,6 +470,10 @@ state_podman_mock() {
 #!/usr/bin/env bash
 echo "podman $*" >> "$CALLS"
 if [ "${1:-}" = "volume" ] && [ "${2:-}" = "exists" ]; then
+    if [ "${VOLUME_EXISTS_FAILS:-0}" = 1 ]; then
+        echo "Error: database is locked" >&2
+        exit 125
+    fi
     [ -d "$FLEET_VOLS/$3/_data" ]
     exit "$?"
 fi
@@ -667,6 +671,43 @@ EOF
     refute_out "$output" "have no credentials"
     refute_out "$output" "Mint a multi-use token"
     refute_out "$output" "key-secret"
+    run grep -q 'up client' "$CALLS"
+    [ "$status" -ne 0 ]
+}
+
+@test "run-fleet: harmless sudo stderr keeps an absent volume as missing credentials" {
+    empty_token_setup_env
+    unset ENROLL_CHECK
+    state_podman_mock
+    # sudo prints this on hosts whose hostname does not resolve, then runs
+    # the command. It must not turn "no volume" into a probe error.
+    cat > "$T/bin/noisy-sudo" <<'W'
+#!/usr/bin/env bash
+echo "sudo: unable to resolve host test-host: Name or service not known" >&2
+exec "$@"
+W
+    chmod +x "$T/bin/noisy-sudo"
+    export RUN_AS_WORKER="$T/bin/noisy-sudo"
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "have no credentials"
+    refute_out "$output" "Enrollment probe failed"
+    run grep -q 'up client' "$CALLS"
+    [ "$status" -ne 0 ]
+}
+
+@test "run-fleet: reports a volume exists failure before touching workers" {
+    empty_token_setup_env
+    unset ENROLL_CHECK
+    state_podman_mock
+    write_state 1 "wid-1" "key-1"
+    export VOLUME_EXISTS_FAILS=1
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "podman volume exists failed (exit 125)"
+    assert_out "$output" "database is locked"
+    assert_out "$output" "Enrollment probe failed for worker 1"
+    refute_out "$output" "have no credentials"
     run grep -q 'up client' "$CALLS"
     [ "$status" -ne 0 ]
 }
