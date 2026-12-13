@@ -25,6 +25,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -130,6 +131,7 @@ def _build_app() -> FastAPI:
             "_workers_deck.html",
             {
                 "workers": workers,
+                "is_owner": True,
                 "common_platform": "linux · amd64",
                 "heartbeat_timeout_seconds": 60,
                 "claim_min_free_fraction": 0.0,
@@ -208,6 +210,21 @@ def _polls(pg: Any, count: int = 1) -> None:
             pass
     # Margin for the swap and the settle (20ms) of the last poll to finish.
     pg.wait_for_timeout(120)
+
+
+def _delete_of(wid: str, *, force: bool = False) -> Any:
+    """Match the DELETE of a worker card. The button sits inside the no-JS
+    fallback form, so htmx also sends that form's hidden fields in the query."""
+
+    def matches(response: Any) -> bool:
+        url = urlsplit(response.url)
+        return (
+            response.request.method == "DELETE"
+            and url.path == f"/admin/workers/{wid}"
+            and ("true" in parse_qs(url.query).get("force", [])) == force
+        )
+
+    return matches
 
 
 def _open(pg: Any, wid: str) -> None:
@@ -307,9 +324,9 @@ def test_choosing_an_action_closes_menu_and_action_still_works(page: Any) -> Non
 def test_force_delete_removes_card_and_leaves_no_orphan(page: Any) -> None:
     _open(page, "w3")
     _polls(page, 1)
-    page.locator("body > ul.row-actions-portal a", has_text="Delete worker").click()
+    page.locator("body > ul.row-actions-portal button", has_text="Delete worker").click()
     page.wait_for_selector("#confirm-dialog[open]")
-    with page.expect_response("**/admin/workers/w3"):
+    with page.expect_response(_delete_of("w3")):
         page.locator("#confirm-dialog-ok").click()
     page.wait_for_selector("#worker-card-w3", state="detached")
     _polls(page, 1)
@@ -323,10 +340,10 @@ def test_confirmed_force_delete_leaves_focus_on_body(page: Any) -> None:
     # document.body; it does not jump to a neighbouring card.
     _open(page, "w2")
     _polls(page, 1)
-    page.locator("body > ul.row-actions-portal a", has_text="Delete (force)").click()
+    page.locator("body > ul.row-actions-portal button", has_text="Delete (force)").click()
     page.wait_for_selector("#confirm-dialog[open]")
     _assert_closed(page)
-    with page.expect_response("**/admin/workers/w2?force=true"):
+    with page.expect_response(_delete_of("w2", force=True)):
         page.locator("#confirm-dialog-ok").click()
     page.wait_for_selector("#worker-card-w2", state="detached")
     assert page.evaluate(FOCUS_ON_BODY_JS)
@@ -354,7 +371,7 @@ def test_card_morphed_away_by_poll_leaves_focus_on_body(page: Any, base_url: str
 def test_cancelled_force_delete_returns_focus_to_kebab(page: Any) -> None:
     _open(page, "w2")
     _polls(page, 1)
-    page.locator("body > ul.row-actions-portal a", has_text="Delete (force)").click()
+    page.locator("body > ul.row-actions-portal button", has_text="Delete (force)").click()
     page.wait_for_selector("#confirm-dialog[open]")
     page.locator("[data-confirm-cancel]").click()
     page.wait_for_selector("#confirm-dialog", state="hidden")

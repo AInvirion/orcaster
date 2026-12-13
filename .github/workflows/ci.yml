@@ -85,7 +85,31 @@ jobs:
           uv run ruff format --check .
 
       - name: Tests (pytest)
-        run: uv run pytest
+        run: uv run pytest --ignore-glob='tests/*_browser.py'
+
+      # Playwright is not a project dependency (the browser tests are skipped
+      # without it), so CI adds it ad hoc. It is pinned like the rest of the
+      # toolchain: a floating version would let an upstream release break or
+      # silently change the browser tests. Bump it here on purpose.
+      - name: Install Playwright Chromium
+        env:
+          PLAYWRIGHT_VERSION: "1.66.0"
+        run: uv run --frozen --extra dev --with "playwright==$PLAYWRIGHT_VERSION" playwright install --with-deps chromium
+
+      - name: Browser tests (Chromium)
+        env:
+          PLAYWRIGHT_VERSION: "1.66.0"
+        run: |
+          results="$RUNNER_TEMP/orcaster-browser-results.xml"
+          uv run --frozen --extra dev --with "playwright==$PLAYWRIGHT_VERSION" pytest tests/*_browser.py --junitxml="$results"
+          python3 - "$results" <<'PY'
+          import sys
+          from xml.etree.ElementTree import parse
+
+          skipped = parse(sys.argv[1]).findall(".//skipped")
+          if skipped:
+              sys.exit(f"{len(skipped)} Chromium browser test(s) skipped")
+          PY
 
   # Go CLI job (orcaster/ directory). Its name is a check required by the
   # ruleset of main: renaming the job requires changing the ruleset in the same step.
