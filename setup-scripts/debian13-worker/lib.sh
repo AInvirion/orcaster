@@ -382,16 +382,16 @@ load_env() {
     # deployment of an entire fleet over a duplicate that now resolves correctly
     # would be worse than the problem being reported.
     #
-    # The grep tolerates indentation (^[[:space:]]*): a multiline EXTRA_ENV
-    # written with indentation in the user-data is still honored by podman
-    # --env-file (which does a TrimSpace of each line), so the duplicate is real
-    # and must be reported anyway.
+    # Podman's pkg/env.ParseFile removes leading spaces and tabs and one
+    # terminal CR from each line. It preserves the remaining key and value
+    # whitespace. An assignment indented with spaces or tabs still duplicates
+    # the disk gate key.
     if [ -n "$ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION" ] && \
-       printf '%s\n' "$EXTRA_ENV" | grep -qE '^[[:space:]]*ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION='; then
+       printf '%s\n' "$EXTRA_ENV" | grep -qE $'^[ \t]*ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION='; then
         warn "ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION is declared both in EXTRA_ENV and in the disk gate of setup.env; in the stamped .env the gate value wins ('$ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION'). Remove the leftover from EXTRA_ENV."
     fi
     if [ -n "$ORCH_ORCASTER_CACHE_CLAIM_GATE_MAX_SECONDS" ] && \
-       printf '%s\n' "$EXTRA_ENV" | grep -qE '^[[:space:]]*ORCH_ORCASTER_CACHE_CLAIM_GATE_MAX_SECONDS='; then
+       printf '%s\n' "$EXTRA_ENV" | grep -qE $'^[ \t]*ORCH_ORCASTER_CACHE_CLAIM_GATE_MAX_SECONDS='; then
         warn "ORCH_ORCASTER_CACHE_CLAIM_GATE_MAX_SECONDS is declared both in EXTRA_ENV and in the disk gate of setup.env; in the stamped .env the gate value wins ('$ORCH_ORCASTER_CACHE_CLAIM_GATE_MAX_SECONDS'). Remove the leftover from EXTRA_ENV."
     fi
 
@@ -420,20 +420,20 @@ load_env() {
     # A single channel for the list: if declared inside EXTRA_ENV, a later line
     # of the .env could replace or empty it and turn the guard off without
     # notice. The grep tolerates indentation, like the one for the disk gate.
-    if printf '%s\n' "$EXTRA_ENV" | grep -qE '^[[:space:]]*ORCH_ISOLATION_REQUIRED_ENV='; then
+    if printf '%s\n' "$EXTRA_ENV" | grep -qE $'^[ \t]*ORCH_ISOLATION_REQUIRED_ENV='; then
         die "EXTRA_ENV declares ORCH_ISOLATION_REQUIRED_ENV. That list goes only in ISOLATION_REQUIRED_ENV in setup.env (a single channel, so that no other line replaces or empties it). Move it and remove it from EXTRA_ENV."
     fi
     # Explicit conflict: setup.env and EXTRA_ENV declare the flag with different
     # values. One is not chosen silently: in the stamped .env the one from
     # setup.env would win (it comes later), and if it is 'false' it would weaken
     # what the operator asked for in EXTRA_ENV. The last occurrence in EXTRA_ENV
-    # is compared (the one that wins with --env-file), without trailing spaces
-    # or CR.
+    # is compared. Ignore trailing whitespace for this comparison because
+    # the canonical setup.env value will be stamped after EXTRA_ENV.
     if [ -n "$ORCH_ENFORCE_ISOLATION" ]; then
         local extra_enforce
-        extra_enforce="$(printf '%s\n' "$EXTRA_ENV" | sed -n 's/^[[:space:]]*ORCH_ENFORCE_ISOLATION=//p' | tail -n1)"
+        extra_enforce="$(printf '%s\n' "$EXTRA_ENV" | sed -n $'s/^[ \t]*ORCH_ENFORCE_ISOLATION=//p' | tail -n1)"
         extra_enforce="${extra_enforce%"${extra_enforce##*[![:space:]]}"}"
-        if printf '%s\n' "$EXTRA_ENV" | grep -qE '^[[:space:]]*ORCH_ENFORCE_ISOLATION=' && \
+        if printf '%s\n' "$EXTRA_ENV" | grep -qE $'^[ \t]*ORCH_ENFORCE_ISOLATION=' && \
            [ "$extra_enforce" != "$ORCH_ENFORCE_ISOLATION" ]; then
             die "ORCH_ENFORCE_ISOLATION has different values in setup.env ('$ORCH_ENFORCE_ISOLATION') and in EXTRA_ENV ('$extra_enforce'). Declare the flag in a single place (preferably ORCH_ENFORCE_ISOLATION in setup.env) and run again."
         fi
@@ -627,17 +627,17 @@ should_bootstrap() {
 # one in the file (first occurrence, same read as stamp_worker_env). EXTRA_ENV
 # is stamped AFTER that line and podman's --env-file keeps the last value, so
 # an ORCH_ENROLLMENT_TOKEN declared in extra (last occurrence) wins over both.
-# Surrounding whitespace and CR are stripped, as podman does (TrimSpace): a
-# token made only of blanks or a CR is empty for the worker. Lets run-fleet.sh
-# decide whether a worker has a token BEFORE stamping or restarting anything.
+# The credential preflight trims surrounding whitespace to treat an all-blank
+# token as missing. Podman preserves value whitespace apart from one terminal
+# CR. This lets run-fleet.sh check for a token before stamping or restarting.
 # Prints the token; callers only test it for emptiness and never echo it.
 effective_enrollment_token() {
     local token="$1" env_path="$2" extra="${3:-}"
     if [ -z "$token" ] && [ -f "$env_path" ]; then
         token="$(sed -n 's/^ORCH_ENROLLMENT_TOKEN=//p' "$env_path" | head -n1)"
     fi
-    if printf '%s\n' "$extra" | grep -qE '^[[:space:]]*ORCH_ENROLLMENT_TOKEN='; then
-        token="$(printf '%s\n' "$extra" | sed -n 's/^[[:space:]]*ORCH_ENROLLMENT_TOKEN=//p' | tail -n1)"
+    if printf '%s\n' "$extra" | grep -qE $'^[ \t]*ORCH_ENROLLMENT_TOKEN='; then
+        token="$(printf '%s\n' "$extra" | sed -n $'s/^[ \t]*ORCH_ENROLLMENT_TOKEN=//p' | tail -n1)"
     fi
     token="${token#"${token%%[![:space:]]*}"}"
     token="${token%"${token##*[![:space:]]}"}"
@@ -689,16 +689,16 @@ stamp_worker_env() {
         env_existed=1
         prev_api_key="$(sed -n 's/^ORCH_API_KEY=//p' "$env_path" | head -n1)"
         prev_token="$(sed -n 's/^ORCH_ENROLLMENT_TOKEN=//p' "$env_path" | head -n1)"
-        # Last occurrence, tolerating indentation and stripping trailing spaces
-        # and CR (podman --env-file does a TrimSpace of each line).
-        prev_enforce="$(sed -n 's/^[[:space:]]*ORCH_ENFORCE_ISOLATION=//p' "$env_path" | tail -n1)"
+        # Read the last assignment, allowing Podman's space and tab indentation.
+        # Trim trailing whitespace when carrying the value into the new file.
+        prev_enforce="$(sed -n $'s/^[ \t]*ORCH_ENFORCE_ISOLATION=//p' "$env_path" | tail -n1)"
         prev_enforce="${prev_enforce%"${prev_enforce##*[![:space:]]}"}"
     fi
     [ -z "$token" ] && token="$prev_token"
     local stamp_enforce
     if [ -n "$enforce_isolation" ]; then
         stamp_enforce="$enforce_isolation"
-    elif printf '%s\n' "$extra" | grep -qE '^[[:space:]]*ORCH_ENFORCE_ISOLATION='; then
+    elif printf '%s\n' "$extra" | grep -qE $'^[ \t]*ORCH_ENFORCE_ISOLATION='; then
         stamp_enforce=""
     elif [ -n "$prev_enforce" ]; then
         stamp_enforce="$prev_enforce"

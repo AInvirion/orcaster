@@ -260,9 +260,9 @@ that require isolation** (non-empty value) and does not have a true
 `ORCH_ENFORCE_ISOLATION` refuses to start; the gate stops the deploy before
 it recreates such a worker into a crash loop.
 
-The list comes from the `ORCH_ISOLATION_REQUIRED_ENV=<a,b>` line of each
-`env.N`, which `run-fleet.sh` stamps from `ISOLATION_REQUIRED_ENV` in
-`setup.env` (names separated by commas or spaces, each one
+The configured list comes from the last `ORCH_ISOLATION_REQUIRED_ENV=<a,b>`
+assignment in each `env.N`. `run-fleet.sh` stamps it from
+`ISOLATION_REQUIRED_ENV` in `setup.env` (names separated by commas or spaces, each one
 `[A-Za-z_][A-Za-z0-9_]*`). The built-in list is empty: the core names no
 variable, and with an empty list the gate does not fire. It can only be added
 to; nothing replaces it. A malformed name (a pattern, a `NAME=value`, quotes)
@@ -274,10 +274,11 @@ that reach the worker's environment on a fleet host: each `env.N` (what the
 deploy's `make up client` passes to podman via `--env-file`) and the
 `EXTRA_ENV` of `setup.env` (what the next `run-fleet.sh` re-stamps into each
 `env.N`; there the list is `ISOLATION_REQUIRED_ENV` of `setup.env`).
-`EXTRA_ENV` is measured on its own: an `ORCH_ENFORCE_ISOLATION=true` added by
-hand to the `env.N` does not survive the re-stamping. The pydantic values (`1`,
+For the `EXTRA_ENV` check, the installer appends the flag from `setup.env` when
+set and the configured list, in the same order as `run-fleet.sh`. A flag added
+by hand to `env.N` does not survive re-stamping. The pydantic values (`1`,
 `true`, `yes`, `on`, `t`, `y`, case-insensitive) written as is count as true:
-`podman --env-file` does not strip quotes or spaces and pydantic rejects them,
+`podman --env-file` preserves quotes and spaces in values and pydantic rejects them,
 so `"on"` or ` yes ` do not count (only the trailing `\r` of a CRLF file is
 discounted). With a repeated key the last occurrence wins, as in the
 `--env-file`. If the gate cannot evaluate a file (unreadable, malformed list,
@@ -285,8 +286,9 @@ or awk failing), it aborts anyway: it never takes it as clean. `client/.env`
 does not enter: the tarball deploy does not use it. The gate has no override
 and also runs on a rollback to an earlier version.
 
-Two more patterns abort the deploy, naming the file and the variable names,
-never a value:
+These checks identify the file and variable names while keeping values private.
+Podman ignores leading spaces and tabs and one terminal `\r`. Trailing spaces
+and tabs stay part of a bare name or prefix.
 
 - **Bare protected name.** A line with only a name and no `=` makes
   `podman --env-file` pass that variable through from the caller's
@@ -296,8 +298,10 @@ never a value:
   caller variable whose name starts with `PREFIX` (a lone `*` passes them
   all), so it counts as a bare line for each protected name it matches. A
   bare `ORCH_ENFORCE_ISOLATION` line (or a `PREFIX*` that matches it) leaves
-  the flag unknown, so it counts as not true. A bare line with any other name
-  is ignored.
+  the flag unknown, so it counts as not true.
+- **Unknown isolation list.** A bare `ORCH_ISOLATION_REQUIRED_ENV` or a matching
+  `PREFIX*` leaves the list unknown if no explicit list assignment follows it.
+  The gate aborts unless `ORCH_ENFORCE_ISOLATION` is true.
 - **Ambiguous spelling.** `ORCH_ENFORCE_ISOLATION` or
   `ORCH_ISOLATION_REQUIRED_ENV` written with more than one spelling (case) in
   the same file (bare lines included), for example
