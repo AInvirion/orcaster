@@ -244,14 +244,19 @@ teardown() { rm -rf "$TEST_TMP"; }
 }
 
 @test "load_env: warns even if the key is indented in a multiline EXTRA_ENV" {
-    # An EXTRA_ENV written with indentation in the user-data is still honored by
-    # podman --env-file (it does a TrimSpace of each line), so the duplicate is
-    # real: the warning's grep cannot anchor on a bare '^'.
+    # Podman drops leading spaces and tabs, so this assignment uses the gate key.
     printf 'ORCH_BASE_URL=https://orch.example.com\nORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION=0.05\nEXTRA_ENV="API_TOKEN=tok_xxx\n    ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION=0.10"\n' > "$ENV_FILE_OVERRIDE"
     run load_env
     [ "$status" -eq 0 ]
     [[ "$output" == *"ORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION"* ]]
     [[ "$output" == *"EXTRA_ENV"* ]]
+}
+
+@test "load_env: a form feed before an EXTRA_ENV gate key is part of the name" {
+    printf 'ORCH_BASE_URL=https://example.invalid\nORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION=0.05\nEXTRA_ENV="\fORCH_ORCASTER_CACHE_CLAIM_MIN_FREE_FRACTION=0.10"\n' > "$ENV_FILE_OVERRIDE"
+    run load_env
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"is declared both in EXTRA_ENV"* ]]
 }
 
 @test "load_env: does not warn when EXTRA_ENV declares no gate key" {
@@ -359,6 +364,13 @@ ORCH_BASE_URL=https://orch.example.com
 EXTRA_ENV='OTHER=1
     ORCH_ISOLATION_REQUIRED_ENV='
 EOF2
+    run load_env
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"ORCH_ISOLATION_REQUIRED_ENV"* ]]
+}
+
+@test "load_env: aborts if EXTRA_ENV declares a tab-indented ORCH_ISOLATION_REQUIRED_ENV" {
+    printf "ORCH_BASE_URL=https://orch.example.com\nEXTRA_ENV='OTHER=1\n \tORCH_ISOLATION_REQUIRED_ENV='\n" > "$ENV_FILE_OVERRIDE"
     run load_env
     [ "$status" -ne 0 ]
     [[ "$output" == *"ORCH_ISOLATION_REQUIRED_ENV"* ]]

@@ -476,7 +476,7 @@ EOF
 @test "effective_enrollment_token: a token in EXTRA_ENV wins (podman last-wins), last occurrence" {
     f="$BATS_TEST_TMPDIR/env.1"
     printf 'ORCH_ENROLLMENT_TOKEN=\n' > "$f"
-    extra=$'FOO=1\nORCH_ENROLLMENT_TOKEN=a\n  ORCH_ENROLLMENT_TOKEN=b'
+    extra=$'FOO=1\nORCH_ENROLLMENT_TOKEN=a\n \tORCH_ENROLLMENT_TOKEN=b\n\fORCH_ENROLLMENT_TOKEN=other-key'
     run effective_enrollment_token "" "$f" "$extra"
     [ "$output" = "b" ]
     # An empty one in EXTRA_ENV also wins: the worker sees it empty.
@@ -484,7 +484,7 @@ EOF
     [ "$output" = "" ]
 }
 
-@test "effective_enrollment_token: a token of only blanks or a CR is empty (podman TrimSpace)" {
+@test "effective_enrollment_token: the credential preflight treats a whitespace-only token as empty" {
     f="$BATS_TEST_TMPDIR/env.1"
     printf 'ORCH_ENROLLMENT_TOKEN=\r\n' > "$f"
     run effective_enrollment_token "" "$f"
@@ -493,4 +493,11 @@ EOF
     [ "$output" = "" ]
     run effective_enrollment_token " tok"$'\r' "$f"
     [ "$output" = "tok" ]
+}
+
+@test "stamp_worker_env: the previous isolation flag accepts spaces and tabs as indentation" {
+    f="$BATS_TEST_TMPDIR/env.1"
+    printf ' \tORCH_ENFORCE_ISOLATION=true\r\n\fORCH_ENFORCE_ISOLATION=false\n' > "$f"
+    stamp_worker_env "$f" https://example.invalid "" example-worker
+    grep -qx 'ORCH_ENFORCE_ISOLATION=true' "$f"
 }

@@ -17,6 +17,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   middlewares; the check also applies when the unstripped path is under
   `/auth/`, as Starlette routes it with a trailing-slash `root_path`.
   (#149, #150)
+- The worker release installer aborts before the swap when an env-file
+  pass-through leaves the protected variable list unknown and strict isolation
+  is off or unknown. The installer and worker setup now match env-file names
+  using Podman's whitespace rules. (#152, #153)
 
 ## [2.0.7] - 2026-12-13
 

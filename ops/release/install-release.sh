@@ -730,11 +730,10 @@ worker_ro_mounts=""
 # comments) from stdin and returns 3 if any variable in the list of variables
 # that require isolation has a value and ORCH_ENFORCE_ISOLATION is not set to
 # a true value, 0 otherwise. The list comes from the LAST ORCH_ISOLATION_REQUIRED_ENV
-# line of the same file (names separated by commas or spaces, each
-# [A-Za-z_][A-Za-z0-9_]*, the worker's grammar); without that line, or with it
-# empty, there is nothing to protect. Returns 4 if the list is malformed (fails
-# closed, like the worker). With 3 it prints to stdout the names found,
-# separated by commas, and nothing else. Returns 5 when, under the same flag
+# assignment in the same file (names separated by commas or spaces, each
+# [A-Za-z_][A-Za-z0-9_]*, the worker's grammar). A known empty or absent list
+# protects nothing. Returns 4 if the list is malformed. With 3 it prints
+# the names found, separated by commas. Returns 5 when, under the same flag
 # condition, the LAST line that sets a protected name is a bare line without
 # '=' (NAME, or PREFIX* matching it; a lone * matches every name): podman
 # passes it through from the caller's environment, so its value is unknown; it
@@ -743,10 +742,12 @@ worker_ro_mounts=""
 # Returns 6 when ORCH_ENFORCE_ISOLATION or ORCH_ISOLATION_REQUIRED_ENV is
 # written with more than one spelling (case) in the file, bare lines included,
 # whatever the order, because which one the worker reads is not defined; it
-# prints the spellings, never the values. Values are trimmed with
-# [ \t\r\f\v] (str.strip() also strips other characters, which the gate
-# then sees as a value: it fails closed). With any other code it prints
-# nothing.
+# prints the spellings, never the values. Returns 7 when the list may be
+# passed through by a bare ORCH_ISOLATION_REQUIRED_ENV or a matching PREFIX*
+# after its last assignment, and the flag is not true. For the emptiness check,
+# trim [ \t\r\f\v] from protected values. str.strip() also strips other
+# characters, which the gate treats as a value to fail closed. Only codes 3,
+# 5 and 6 print output.
 # Any other code is a failure of awk itself (missing binary, runtime error,
 # unreadable stdin) and the caller treats it as a failure, never as "clean": a
 # broken awk must not let the deploy through. Values are compared inside awk
@@ -765,28 +766,32 @@ isolation_vars_status() {
         }
         {
             line = $0
+            # Match Podman: one terminal CR and leading spaces and tabs.
+            sub(/\r$/, "", line)
             sub(/^[ \t]+/, "", line)
-            if (line ~ /^#/) next
+            if (line == "" || line ~ /^#/) next
             eq = index(line, "=")
             if (eq == 0) {
                 # Bare NAME line: podman --env-file passes NAME through from
                 # the caller environment, so its value is unknown here. A
                 # bare PREFIX* line passes through every caller variable
                 # whose name starts with PREFIX (a lone * passes them all).
-                sub(/[ \t\r\f\v]+$/, "", line)
-                if (line == "") next
                 if (line ~ /[*]$/) {
                     prefix = substr(line, 1, length(line) - 1)
                     globs[prefix] = NR
-                    # The flag may come from the caller too: unknown, so
-                    # never truthy.
-                    if (substr("ORCH_ENFORCE_ISOLATION", 1, length(prefix)) == toupper(prefix)) flag = ""
+                    # The worker reads both settings case-insensitively.
+                    # Compare with substr, not index: index(s, "") for a
+                    # lone * is 0 in some awks (busybox).
+                    upper_prefix = toupper(prefix)
+                    if (substr("ORCH_ENFORCE_ISOLATION", 1, length(prefix)) == upper_prefix) flag = ""
+                    if (substr("ORCH_ISOLATION_REQUIRED_ENV", 1, length(prefix)) == upper_prefix) list_unknown = 1
                     next
                 }
                 bare[line] = 1
                 up = toupper(line)
                 if (up == "ORCH_ISOLATION_REQUIRED_ENV" || up == "ORCH_ENFORCE_ISOLATION") {
                     spell(up, line)
+                    if (up == "ORCH_ISOLATION_REQUIRED_ENV") list_unknown = 1
                     if (up == "ORCH_ENFORCE_ISOLATION") flag = ""
                 }
                 next
@@ -798,8 +803,10 @@ isolation_vars_status() {
             delete bare[name]
             up = toupper(name)
             if (up == "ORCH_ISOLATION_REQUIRED_ENV" || up == "ORCH_ENFORCE_ISOLATION") spell(up, name)
-            if (up == "ORCH_ISOLATION_REQUIRED_ENV") list = val
-            else if (up == "ORCH_ENFORCE_ISOLATION") flag = val
+            if (up == "ORCH_ISOLATION_REQUIRED_ENV") {
+                list = val
+                list_unknown = 0
+            } else if (up == "ORCH_ENFORCE_ISOLATION") flag = val
         }
         END {
             amb = ""
@@ -812,6 +819,8 @@ isolation_vars_status() {
             n = split(list, names, " ")
             for (i = 1; i <= n; i++)
                 if (names[i] !~ /^[A-Za-z_][A-Za-z0-9_]*$/) exit 4
+            if (tolower(flag) ~ /^(1|true|yes|on|t|y)$/) exit 0
+            if (list_unknown) exit 7
             found = ""
             passed = ""
             for (i = 1; i <= n; i++) {
@@ -829,8 +838,6 @@ isolation_vars_status() {
                     found = (found == "" ? names[i] : found "," names[i])
             }
             if (found == "" && passed == "") exit 0
-            sub(/\r$/, "", flag)
-            if (tolower(flag) ~ /^(1|true|yes|on|t|y)$/) exit 0
             if (found != "") { print found; exit 3 }
             print passed
             exit 5
@@ -863,6 +870,11 @@ isolation_vars_gate() {
         4)
             rm -rf "$staging"
             echo "ERROR: $2 has a malformed ORCH_ISOLATION_REQUIRED_ENV list (expected names [A-Za-z_][A-Za-z0-9_]* separated by commas or spaces, without quotes or patterns). The worker refuses to start with it and the gate cannot know which variables to protect, so it aborts. Fix ISOLATION_REQUIRED_ENV in $setup_env and run run-fleet.sh. The installed code was not touched." >&2
+            exit 1
+            ;;
+        7)
+            rm -rf "$staging"
+            echo "ERROR: $2 has an unknown ORCH_ISOLATION_REQUIRED_ENV list because a bare name or matching PREFIX* can pass it through from the caller's environment. The gate requires strict isolation when the list is unknown. Remove the pass-through line or enable ORCH_ENFORCE_ISOLATION in $setup_env, then run run-fleet.sh and retry the deploy. The installed code was not touched." >&2
             exit 1
             ;;
         *)
@@ -1258,10 +1270,11 @@ if [ "$RESTART" -eq 1 ]; then
     # as ambiguous, whatever the order: which one the worker reads is not
     # defined.
     #
-    # The list comes from the last ORCH_ISOLATION_REQUIRED_ENV line of each
+    # The list comes from the last ORCH_ISOLATION_REQUIRED_ENV assignment in each
     # env.N; for EXTRA_ENV, which cannot declare it, it comes from
-    # ISOLATION_REQUIRED_ENV in setup.env (appended as the last line). An
-    # empty list protects nothing; a malformed one aborts.
+    # ISOLATION_REQUIRED_ENV in setup.env (appended as the last line). A later
+    # pass-through leaves the list unknown and requires strict isolation. A
+    # known empty list protects nothing. A malformed assignment aborts.
     #
     # It does not depend on the release being installed: it also stops a
     # rollback to an earlier version, which would start but would leave the
