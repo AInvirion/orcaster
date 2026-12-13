@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from orcaster_server.api_errors import API_V1_ERROR_CODES
+from orcaster_server.paths import is_api_v1_path, strip_root_path
 
 
 @dataclass(frozen=True)
@@ -39,11 +40,7 @@ class _BodyTooLarge(Exception):
 
 
 def _route_path(scope: Scope) -> str:
-    path: str = scope["path"]
-    root_path: str = scope.get("root_path", "")
-    if root_path and path.startswith(root_path):
-        return path[len(root_path) :]
-    return path
+    return strip_root_path(scope["path"], scope.get("root_path", ""))
 
 
 class BodyLimitMiddleware:
@@ -120,8 +117,8 @@ class BodyLimitMiddleware:
 
 async def _respond(scope: Scope, send: Send, status_code: int, message: str) -> None:
     payload = {"detail": message}
-    if _route_path(scope).startswith("/api/v1/"):
-        payload.update(error=API_V1_ERROR_CODES[status_code], message=message)
+    if is_api_v1_path(_route_path(scope)):
+        payload.update(error=API_V1_ERROR_CODES.get(status_code, "error"), message=message)
     body = json.dumps(payload).encode()
     await send(
         {

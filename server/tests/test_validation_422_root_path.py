@@ -290,3 +290,40 @@ def test_app_relative_path(scope_path: str, root_path: str, expected: str) -> No
     from orcaster_server.main import _app_relative_path
 
     assert _app_relative_path(_request(scope_path, root_path)) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_path,build", DEPLOYMENTS, ids=DEPLOYMENT_IDS)
+async def test_api_docs_no_store_survives_a_root_path(
+    root_path: str, build: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`_docs_cache_control` matches the app-relative path, not the raw one."""
+    from orcaster_server.db import get_session
+    from orcaster_server.main import app
+
+    async def no_db() -> None:
+        return None
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, no_db)
+    transport = ASGITransport(app=app, root_path=root_path)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(build("/docs"))
+
+    assert response.status_code == 303
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("/api/v1", True),
+        ("/api/v1/tasks", True),
+        ("/api/v1foo", False),
+        ("/api/v10/tasks", False),
+        ("/v1/tasks", False),
+    ],
+)
+def test_is_api_v1_path(path: str, expected: bool) -> None:
+    from orcaster_server.paths import is_api_v1_path
+
+    assert is_api_v1_path(path) is expected

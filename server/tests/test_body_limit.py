@@ -20,7 +20,7 @@ async def _echo_len(request: Request) -> JSONResponse:
     return JSONResponse({"n": len(await request.body())})
 
 
-def _client() -> httpx.AsyncClient:
+def _client(root_path: str = "") -> httpx.AsyncClient:
     app = Starlette(
         routes=[
             Route("/any", _echo_len, methods=["POST"]),
@@ -34,7 +34,8 @@ def _client() -> httpx.AsyncClient:
         default_max_bytes=LIMIT,
         rules=(BodyLimitRule(re.compile(r"/v1/tasks/\d+/output"), BIG),),
     )
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t")
+    transport = httpx.ASGITransport(app=app, root_path=root_path)
+    return httpx.AsyncClient(transport=transport, base_url="http://t")
 
 
 @pytest.mark.asyncio
@@ -244,3 +245,30 @@ async def test_unicode_digit_artifacts_path_gets_the_default_limit_over_http() -
         ascii_digit = await c.post("/v1/tasks/1/artifacts", content=body)
     assert unicode_digit.status_code == 413
     assert ascii_digit.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "root_path,path,api_shape",
+    [
+        # The API root itself uses the API error model too.
+        ("", "/api/v1", True),
+        # Not under `/api/v1`: only `detail`.
+        ("", "/api/v1foo", False),
+        # A trailing slash in `root_path` is normalized, as in `_app_relative_path`.
+        ("/prefix/", "/prefix/api/v1/tasks", True),
+        # `/pre` is not a segment prefix of `/prefix/...`: nothing is stripped.
+        ("/pre", "/prefix/api/v1/tasks", False),
+    ],
+)
+async def test_api_error_shape_uses_the_app_relative_path(
+    root_path: str, path: str, api_shape: bool
+) -> None:
+    async with _client(root_path) as c:
+        r = await c.post(path, content=b"x" * (LIMIT + 1))
+    assert r.status_code == 413
+    message = f"request body exceeds {LIMIT} bytes"
+    expected = {"detail": message}
+    if api_shape:
+        expected.update(error="payload_too_large", message=message)
+    assert r.json() == expected

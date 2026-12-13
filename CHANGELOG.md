@@ -66,7 +66,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 - Public API body-limit errors now include `error` and `message` alongside
   `detail`, so the CLI can report the request size limit. Under a proxy prefix,
   the server applies the usual security and cache headers and renders public
-  API errors and admin error pages using the app-relative path. (#79, #60)
+  API errors, admin error pages and the API docs `Cache-Control` using the
+  app-relative path. (#79, #60)
 
 ## [2.0.3] - 2026-12-12
 

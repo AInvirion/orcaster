@@ -43,6 +43,7 @@ from orcaster_server.body_limit import BodyLimitMiddleware, BodyLimitRule
 from orcaster_server.config import settings, webauthn_rp_id_mismatch
 from orcaster_server.deps import SESSION_COOKIE
 from orcaster_server.housekeeping import housekeeping_loop
+from orcaster_server.paths import is_api_v1_path, strip_root_path
 from orcaster_server.sse_bus import SseBus
 from orcaster_server.sse_listener import dashboard_listen_loop
 from orcaster_server.task_secrets import keyring as task_secrets_keyring
@@ -617,7 +618,7 @@ def _render_api_v1_error(exc: HTTPException) -> JSONResponse:
 
 async def _http_exception_handler(request: Request, exc: HTTPException) -> Response:
     path = _app_relative_path(request)
-    if path.startswith("/api/v1"):
+    if is_api_v1_path(path):
         # Public API: always JSON with the uniform error model, never a redirect.
         return _render_api_v1_error(exc)
     if exc.status_code == 403 and path.startswith("/admin"):
@@ -726,17 +727,7 @@ def _app_relative_path(request: Request) -> str:
     request dies with a 404 before reaching here — but that is a fact about this
     Starlette version, not an invariant on which to base a statement.
     """
-    path = request.url.path
-    root = (request.scope.get("root_path") or "").rstrip("/")
-    if root and path.startswith(root):
-        rest = path[len(root) :]
-        # It is only a prefix of SEGMENTS: with `root_path="/pre"` a path
-        # `/prefix/x` starts with the prefix but is not under it.
-        if rest.startswith("/"):
-            return rest
-        if rest == "":
-            return "/"
-    return path
+    return strip_root_path(request.url.path, request.scope.get("root_path") or "")
 
 
 def _drop_echoed_input(errors: list[dict]) -> list[dict]:
@@ -784,7 +775,7 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
         # payload of a new task.
         errors = _drop_echoed_input(errors)
     detail = _json_safe(jsonable_encoder(errors))
-    if path.startswith("/api/v1"):
+    if is_api_v1_path(path):
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content={

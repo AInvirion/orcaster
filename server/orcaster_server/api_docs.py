@@ -33,12 +33,17 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 from orcaster_server.config import settings
 from orcaster_server.db import get_session
 from orcaster_server.deps import require_session
+from orcaster_server.paths import strip_root_path
 from orcaster_server.pats.deps import has_bearer_scheme, require_pat_workspace
 
 _LOGIN_URL = "/auth/login"
 _DOCS_PATHS = frozenset({"/openapi.json", "/docs", "/redoc"})
 _METHODS = ["GET", "HEAD"]
 _DbSession = Annotated[AsyncSession, Depends(get_session)]
+
+
+def _app_path(request: Request) -> str:
+    return strip_root_path(request.url.path, request.scope.get("root_path") or "")
 
 
 def install_api_docs(app: FastAPI) -> None:
@@ -51,7 +56,7 @@ def install_api_docs(app: FastAPI) -> None:
     @app.middleware("http")
     async def _docs_cache_control(request: Request, call_next):
         response = await call_next(request)
-        if request.url.path in _DOCS_PATHS and "cache-control" not in response.headers:
+        if _app_path(request) in _DOCS_PATHS and "cache-control" not in response.headers:
             response.headers["Cache-Control"] = "no-store"
         return response
 
