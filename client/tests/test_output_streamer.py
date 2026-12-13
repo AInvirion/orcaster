@@ -1,8 +1,8 @@
 """Tests for the reliable OutputStreamer.
 
-Model: feed() enqueues {seq, ts, stream, text} events; a single sender loop
-sends them in FIFO batches and only dequeues after a 2xx. Transient error ->
-retries the same batch (nothing is dropped). LeaseLostError (409) -> aborts
+feed() enqueues {seq, ts, stream, text} events for a single sender loop to
+send in FIFO batches. Transient errors retry the same batch. A 413 splits a
+batch or logs and skips a rejected single event. LeaseLostError (409) aborts
 and discards the backlog. aclose() drains everything pending.
 """
 
@@ -10,10 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import logging
 from datetime import datetime
 from typing import Any
 
-from orcaster_worker.api import LeaseLostError
+import httpx
+import pytest
+
+from orcaster_worker.api import LeaseLostError, OrchestratorAPI
 from orcaster_worker.output_streamer import OutputStreamer
 
 
@@ -38,7 +43,7 @@ class _FakeAPI:
         return [ev for batch in self.batches for ev in batch]
 
 
-def _mk(api: _FakeAPI, **kw: Any) -> OutputStreamer:
+def _mk(api: _FakeAPI | OrchestratorAPI, **kw: Any) -> OutputStreamer:
     kw.setdefault("max_bytes", 8)
     kw.setdefault("interval", 0.01)
     kw.setdefault("buffer_max_bytes", 1024 * 1024)
@@ -52,6 +57,110 @@ async def test_drain_on_aclose_without_start() -> None:
     await s.feed(stdout="hello")
     await s.aclose()
     assert [e["text"] for e in api.all_events()] == ["hello"]
+
+
+@pytest.mark.parametrize("char", ["x", "\x00"])
+async def test_backlog_request_sizes_and_order(char: str) -> None:
+    api = _FakeAPI()
+    s = _mk(api)
+    texts = [char] * 200_000
+    if char == "\x00":
+        texts.extend([char * (64 * 1024)] * 5)
+    for chunk in texts:
+        await s.feed(stdout=chunk)
+    await s.aclose()
+
+    for batch in api.batches:
+        request = httpx.Request("POST", "/output", json={"lease_token": "tok", "events": batch})
+        assert len(request.content) < 4 * 1024 * 1024
+    events = api.all_events()
+    assert [ev["seq"] for ev in events] == list(range(1, len(texts) + 1))
+    assert [ev["text"] for ev in events] == texts
+
+
+async def test_output_413_splits_by_size_and_drains_in_order() -> None:
+    attempted = []
+    delivered = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seqs = [ev["seq"] for ev in json.loads(request.content)["events"]]
+        attempted.append(seqs)
+        if len(request.content) > 500:
+            return httpx.Response(413)
+        delivered.extend(seqs)
+        return httpx.Response(202)
+
+    async with OrchestratorAPI(
+        "http://test", api_key="key", transport=httpx.MockTransport(handle)
+    ) as api:
+        s = _mk(api)
+        for _ in range(4):
+            await s.feed(stdout="é" * 100)
+        await asyncio.wait_for(s.aclose(), timeout=2)
+
+    assert attempted == [[1, 2, 3, 4], [1, 2], [1], [2], [3, 4], [3], [4]]
+    assert delivered == [1, 2, 3, 4]
+    assert s._queue_bytes == 0
+
+
+async def test_output_413_logs_and_skips_rejected_single_event(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rejected_text = "unique-output-that-must-stay-out-of-the-log\x00"
+    delivered = []
+    rejected_sizes = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        events = json.loads(request.content)["events"]
+        seqs = [ev["seq"] for ev in events]
+        if 2 in seqs:
+            if seqs == [2]:
+                encoded = httpx.Request("POST", "/output", json=events[0]).content
+                rejected_sizes.append(len(encoded))
+            return httpx.Response(413)
+        delivered.extend(seqs)
+        return httpx.Response(202)
+
+    async with OrchestratorAPI(
+        "http://test", api_key="key", transport=httpx.MockTransport(handle)
+    ) as api:
+        s = _mk(api)
+        for chunk in ("before", rejected_text, "after"):
+            await s.feed(stdout=chunk)
+        await asyncio.wait_for(s.aclose(), timeout=2)
+
+    assert delivered == [1, 3]
+    assert s._queue_bytes == 0
+    (encoded_size,) = rejected_sizes
+    (message,) = [record.message for record in caplog.records if record.levelno == logging.ERROR]
+    assert "task_id=1 " in message
+    assert "seq=2" in message
+    assert f"encoded_bytes={encoded_size}" in message
+    assert rejected_text.rstrip("\x00") not in caplog.text
+
+
+async def test_output_413_split_stops_after_lease_lost() -> None:
+    attempted = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seqs = [ev["seq"] for ev in json.loads(request.content)["events"]]
+        attempted.append(seqs)
+        if len(seqs) > 1:
+            return httpx.Response(413)
+        return httpx.Response(409)
+
+    async with OrchestratorAPI(
+        "http://test", api_key="key", transport=httpx.MockTransport(handle)
+    ) as api:
+        s = _mk(api)
+        for _ in range(4):
+            await s.feed(stdout="x")
+        await asyncio.wait_for(s.aclose(), timeout=2)
+
+    # The 409 on the first half kills the streamer: the second half is never sent.
+    assert attempted == [[1, 2, 3, 4], [1, 2], [1]]
+    assert s._queue_bytes == 0
+    assert not s._queue
 
 
 async def test_seq_is_monotonic_and_ts_iso8601() -> None:
