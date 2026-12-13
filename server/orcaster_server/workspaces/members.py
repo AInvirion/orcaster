@@ -42,9 +42,15 @@ invalidates the issuer (remove, leave, disable, demote, global disable) revokes
 the issuer's pending invitations with an UPDATE of that same row. So either the
 offboarding commits first and the consumption finds the invitation revoked, or
 the consumption commits first (its issuer check saw the issuer still valid)
-and the offboarding then finds the invitation accepted. The membership insert
-of the join takes `FOR KEY SHARE` on the workspace row, which does not conflict
-with the mutex.
+and the offboarding then finds the invitation accepted. The consumption does
+read the workspace row `FOR SHARE` (issue #53, `is_workspace_disabled(lock=True)`)
+before it updates the invitation row, and holds it until its commit: that lock
+conflicts with the mutex, so a mutation waits for an in-flight acceptance (or
+the acceptance waits for the mutation). Both sides take the workspace row
+before the invitation row, and the acceptance holds no other row that a
+mutation locks before it, so the two do not form a lock cycle. The membership
+insert of the join takes `FOR KEY SHARE` on the workspace row, which does not
+conflict with the mutex.
 
 No function commits; the caller does (after writing the audit row). A target
 that is not a member of `workspace_id` is `NOT_FOUND`, which the HTTP layer maps
@@ -137,7 +143,9 @@ async def _lock_workspace(db: AsyncSession, workspace_id: str) -> None:
     `admin_actions` or `workspace_members` by another transaction (host CLI
     audit row, invitation join) therefore does not wait for the mutex, which
     would deadlock when that transaction holds a row the mutex holder needs next
-    (the issuer's `users` row, the invitation row).
+    (the issuer's `users` row, the invitation row). The `FOR SHARE` read of an
+    invitation acceptance (issue #53) DOES conflict with the mutex: the
+    acceptance takes it before the invitation row, so the order matches.
     """
     await db.execute(
         select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(key_share=True)
