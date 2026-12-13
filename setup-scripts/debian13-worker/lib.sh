@@ -291,6 +291,15 @@ load_env() {
     EXTRA_ENV="${EXTRA_ENV:-}"
     ORCH_ENROLLMENT_TOKEN="${ORCH_ENROLLMENT_TOKEN:-}"
 
+    # EXTRA_ENV follows the stamped name in the env file. Podman keeps the
+    # last assignment, including an explicitly empty value.
+    local extra_worker_name
+    extra_worker_name="$(printf '%s\n' "$EXTRA_ENV" | sed -n 's/^[[:blank:]]*\(ORCH_WORKER_NAME=.*\)$/\1/p' | tail -n1)"
+    if [ -n "$extra_worker_name" ]; then
+        extra_worker_name="${extra_worker_name%$'\r'}"
+        warn "ORCH_WORKER_NAME in EXTRA_ENV overrides the stamped name. The container will use '${extra_worker_name#*=}'."
+    fi
+
     # Egress isolation: the authoritative default is on. The fleet deployment
     # propagates it to `make up client`; opt out with EGRESS_ISOLATION=0.
     EGRESS_ISOLATION="${EGRESS_ISOLATION:-1}"

@@ -50,6 +50,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   runs, proxied workers still warn when a write fails, and a worker with
   `ORCH_EGRESS_ISOLATION=1` but no proxy variable logs a WARNING. (#89)
 
+- `run-fleet.sh` reports local enrollment probe failures separately from
+  missing worker state. The worker setup scripts warn which name the container
+  will use when `EXTRA_ENV` overrides `ORCH_WORKER_NAME`. (#31, #32)
+
 ## [2.0.5] - 2026-12-13
 
 ### Added
