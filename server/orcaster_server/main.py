@@ -635,20 +635,23 @@ async def _http_exception_handler(request: Request, exc: HTTPException) -> Respo
             )
         return await _default_http_exception_handler(request, exc)
     if exc.status_code == 401 and path.startswith("/admin"):
+        # The `Location` is seen by the browser: under a `root_path` it needs the prefix.
+        login_url = (request.scope.get("root_path") or "").rstrip("/") + _LOGIN_URL
         if _is_hx(request):
             # htmx: 401 + HX-Redirect makes the browser navigate to the login.
             # We try to preserve the deep link via HX-Current-URL if it is present
             # and points to an /admin route.
             hx_current = request.headers.get("HX-Current-URL")
-            redirect_target = _LOGIN_URL
+            redirect_target = login_url
             if hx_current:
                 parsed = urllib.parse.urlsplit(hx_current)
-                hx_path = parsed.path
+                # The browser URL carries the `root_path` prefix; `next` is app-relative.
+                hx_path = strip_root_path(parsed.path, request.scope.get("root_path", ""))
                 if hx_path.startswith("/admin"):
                     target = hx_path
                     if parsed.query:
                         target = target + "?" + parsed.query
-                    redirect_target = _LOGIN_URL + "?next=" + urllib.parse.quote(target, safe="")
+                    redirect_target = login_url + "?next=" + urllib.parse.quote(target, safe="")
             return Response(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 headers={"HX-Redirect": redirect_target},
@@ -658,8 +661,9 @@ async def _http_exception_handler(request: Request, exc: HTTPException) -> Respo
             target = path
             if request.url.query:
                 target = target + "?" + request.url.query
-            login_url = _LOGIN_URL + "?next=" + urllib.parse.quote(target, safe="")
-            return RedirectResponse(url=login_url, status_code=303)
+            return RedirectResponse(
+                url=login_url + "?next=" + urllib.parse.quote(target, safe=""), status_code=303
+            )
     # Rest: FastAPI default rendering (JSON with {"detail": ...}).
     return await _default_http_exception_handler(request, exc)
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 from fastapi import HTTPException
@@ -253,6 +254,100 @@ async def test_plane_headers_and_admin_forbidden_page_survive_a_root_path(
     assert status_response.headers["cache-control"] == "no-store"
     assert admin_response.headers["cache-control"] == "no-store"
     assert "cache-control" not in auth_response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_path,build", DEPLOYMENTS, ids=DEPLOYMENT_IDS)
+async def test_admin_401_login_redirect_keeps_the_root_path_prefix(
+    app_client: AsyncClient, root_path: str, build: Any
+) -> None:
+    """The `Location` is for the browser: it carries the prefix; `next` stays app-relative."""
+    from orcaster_server.main import app
+
+    transport = ASGITransport(app=app, root_path=root_path)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(
+            build("/admin/tasks") + "?page=2", headers={"accept": "text/html"}
+        )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == (
+        root_path + "/auth/login?next=" + quote("/admin/tasks?page=2", safe="")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_path,build", DEPLOYMENTS, ids=DEPLOYMENT_IDS)
+async def test_admin_401_hx_redirect_keeps_the_deep_link_under_a_root_path(
+    app_client: AsyncClient, root_path: str, build: Any
+) -> None:
+    """`HX-Current-URL` is the browser URL, with the prefix: the deep link survives it."""
+    from orcaster_server.main import app
+
+    transport = ASGITransport(app=app, root_path=root_path)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(
+            build("/admin/tasks"),
+            headers={
+                "HX-Request": "true",
+                "HX-Current-URL": "http://test" + root_path + "/admin/workers?tab=all",
+            },
+        )
+
+    assert response.status_code == 401
+    assert response.headers["hx-redirect"] == (
+        root_path + "/auth/login?next=" + quote("/admin/workers?tab=all", safe="")
+    )
+
+
+@pytest.mark.asyncio
+async def test_admin_401_redirects_drop_the_trailing_slash_of_the_root_path(
+    app_client: AsyncClient,
+) -> None:
+    """`root_path="/prefix/"` gives `/prefix/auth/login`, not `/prefix//auth/login`.
+
+    Prefix stripped by the proxy: Starlette does not route a kept prefix when the
+    `root_path` has a trailing slash (404), so only this shape reaches the handler.
+    """
+    from orcaster_server.main import app
+
+    transport = ASGITransport(app=app, root_path=PREFIX + "/")
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        html = await client.get("/admin/tasks", headers={"accept": "text/html"})
+        hx = await client.get(
+            "/admin/tasks",
+            headers={
+                "HX-Request": "true",
+                "HX-Current-URL": "http://test" + PREFIX + "/admin/workers",
+            },
+        )
+
+    expected = PREFIX + "/auth/login?next="
+    assert html.status_code == 303
+    assert html.headers["location"] == expected + quote("/admin/tasks", safe="")
+    assert hx.status_code == 401
+    assert hx.headers["hx-redirect"] == expected + quote("/admin/workers", safe="")
+
+
+@pytest.mark.asyncio
+async def test_admin_401_hx_redirect_ignores_a_current_url_outside_admin(
+    app_client: AsyncClient,
+) -> None:
+    """Under a prefix, a page that is not `/admin` is not kept as `next`."""
+    from orcaster_server.main import app
+
+    transport = ASGITransport(app=app, root_path=PREFIX)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(
+            PREFIX + "/admin/tasks",
+            headers={
+                "HX-Request": "true",
+                "HX-Current-URL": "http://test" + PREFIX + "/status/abc",
+            },
+        )
+
+    assert response.status_code == 401
+    assert response.headers["hx-redirect"] == PREFIX + "/auth/login"
 
 
 # --- `_app_relative_path` directly ------------------------------------------

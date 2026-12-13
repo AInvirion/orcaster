@@ -7,6 +7,17 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Fixed
+
+- Under a `root_path`, an unauthenticated `/admin` request now redirects to
+  the prefixed `/auth/login`, with an app-relative `next`, and the htmx
+  `HX-Redirect` keeps the deep link from a prefixed `HX-Current-URL`. The
+  `/auth/*` origin check strips `root_path` with the shared helper, so a
+  trailing slash or a non-segment prefix is handled like in the other
+  middlewares; the check also applies when the unstripped path is under
+  `/auth/`, as Starlette routes it with a trailing-slash `root_path`.
+  (#149, #150)
+
 ## [2.0.7] - 2026-12-13
 
 ### Fixed
