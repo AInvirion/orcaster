@@ -15,7 +15,11 @@ import webauthn
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from webauthn.helpers import options_to_json, parse_authentication_credential_json
-from webauthn.helpers.exceptions import WebAuthnException
+from webauthn.helpers.exceptions import (
+    InvalidAuthenticationResponse,
+    InvalidBackupFlags,
+    WebAuthnException,
+)
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
     ResidentKeyRequirement,
@@ -44,6 +48,12 @@ _evictions_warning = BoundedWarning(
     "(a flood of anonymous begin requests, or a cap too low for the real load; "
     "evicted users must restart their login)",
 )
+
+
+# py_webauthn errors caused by the assertion the client sent (its signed
+# authenticator data included). Every other WebAuthnException raised while
+# verifying comes from the stored credential.
+_CLIENT_ASSERTION_ERRORS = (InvalidAuthenticationResponse, InvalidBackupFlags)
 
 
 def _bounded_reason(exc: Exception) -> str:
@@ -315,11 +325,11 @@ async def complete_authentication(
             credential_public_key=cred.public_key_cose,
             credential_current_sign_count=cred.sign_count,
         )
-    except WebAuthnException as exc:
+    except _CLIENT_ASSERTION_ERRORS as exc:
         # Invalid assertion = failed login. The client only gets the generic
         # 401; the reason stays in the server log. The exception type and
-        # message and the DB ids are logged; never the
-        # challenge, the credential or the raw clientDataJSON. The
+        # message and the DB ids are logged; never the challenge, the
+        # credential id sent by the client or the raw clientDataJSON. The
         # py_webauthn message may quote client values (e.g. the origin), so
         # it goes through %r: it escapes line breaks and does not allow forging lines.
         # It is also truncated to _LOG_REASON_MAX_CHARS so that the client cannot
@@ -331,6 +341,21 @@ async def complete_authentication(
             cred.user_id,
             type(exc).__name__,
             reason,
+        )
+        return None
+    except WebAuthnException as exc:
+        # Any other py_webauthn error comes from the stored credential (corrupt
+        # or unsupported public key, key type, algorithm or curve): a server
+        # data problem, not a client failure, so ERROR. Only the class name is
+        # logged: the library message may quote the decoded stored key, whose
+        # bytes the registering client chose, so it is not safe log text.
+        # The login still fails closed with the generic 401. A stored key that
+        # breaks the library in a non-WebAuthnException way takes the 500 below.
+        logger.error(
+            "passkey login: stored credential %s (user %s) cannot verify assertions: %s",
+            cred.id,
+            cred.user_id,
+            type(exc).__name__,
         )
         return None
     except Exception:
