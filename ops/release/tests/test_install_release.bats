@@ -1060,6 +1060,72 @@ assert_gate_passes() {
     assert_gate_passes
 }
 
+# A bare PREFIX* line makes podman pass through every caller variable whose
+# name starts with PREFIX (a lone * passes them all): for a protected name it
+# matches, the value is unknown too, unless a later NAME= line sets it.
+@test "install-release: a bare PREFIX* line matching EXAMPLE_PROTECTED_VAR aborts before the swap" {
+    for glob in 'EXAMPLE_PROTECTED_VAR*' 'EXAMPLE_*' '*' $'EXAMPLE_PROTECTED_VAR=\nEXAMPLE*'; do
+        printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\n%s\nORCH_ENFORCE_ISOLATION=false\n' "$glob" | worker_host
+        run_restart_deploy
+        [ "$status" -ne 0 ] || { echo "glob: $glob"; echo "$output"; return 1; }
+        assert_contains "$output" "bare line without '=' for a variable from the list of variables that require isolation (EXAMPLE_PROTECTED_VAR)"
+        assert_contains "$output" "The installed code was not touched"
+        run cat "$INSTALL_DIR/marker.txt"
+        [ "$output" = "old-code" ]
+        run grep -q "up client" "$CALLS"
+        [ "$status" -ne 0 ]
+    done
+}
+
+@test "install-release: a bare PREFIX* line that does not match, or is overridden later, passes the gate" {
+    for glob in 'EXAMPLE_OTHER*' 'example_*' $'EXAMPLE*\nEXAMPLE_PROTECTED_VAR='; do
+        printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\n%s\n' "$glob" | worker_host
+        run_restart_deploy
+        assert_gate_passes
+    done
+}
+
+# A bare ORCH_ENFORCE_ISOLATION (or a PREFIX* that matches it) takes the flag
+# from the caller's environment: unknown, so never true. A bare second
+# spelling is ambiguous.
+@test "install-release: a bare ORCH_ENFORCE_ISOLATION line after a true value does not let a protected variable through" {
+    for tail in 'ORCH_ENFORCE_ISOLATION' 'ORCH_*' '*'; do
+        printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR=%s\nORCH_ENFORCE_ISOLATION=true\n%s\n' "$GATE_SENTINEL" "$tail" | worker_host
+        run_restart_deploy
+        [ "$status" -ne 0 ] || { echo "tail: $tail"; echo "$output"; return 1; }
+        refute_contains "$output" "$GATE_SENTINEL"
+        run cat "$INSTALL_DIR/marker.txt"
+        [ "$output" = "old-code" ]
+    done
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR=%s\nORCH_ENFORCE_ISOLATION=true\norch_enforce_isolation\n' "$GATE_SENTINEL" | worker_host
+    run_restart_deploy
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "is ambiguous"
+    assert_contains "$output" "(ORCH_ENFORCE_ISOLATION orch_enforce_isolation)"
+    refute_contains "$output" "$GATE_SENTINEL"
+}
+
+@test "install-release: a bare ORCH_ENFORCE_ISOLATION line followed by a true value passes the gate" {
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR=x\nORCH_ENFORCE_ISOLATION\nORCH_ENFORCE_ISOLATION=true\n' | worker_host
+    run_restart_deploy
+    assert_gate_passes
+}
+
+# A protected name with a value is reported first (code 3); a bare protected
+# line later assigned a value is a value, not a bare line.
+@test "install-release: a value wins over a bare line in the message, and a bare line later assigned a value aborts as a value" {
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR EXAMPLE_PROTECTED_VAR_B\nEXAMPLE_PROTECTED_VAR=%s\nEXAMPLE_PROTECTED_VAR_B\n' "$GATE_SENTINEL" | worker_host
+    run_restart_deploy
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "declares with a value a variable from the list of variables that require isolation (EXAMPLE_PROTECTED_VAR)"
+    refute_contains "$output" "$GATE_SENTINEL"
+    printf 'ORCH_ISOLATION_REQUIRED_ENV=EXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR\nEXAMPLE_PROTECTED_VAR=%s\n' "$GATE_SENTINEL" | worker_host
+    run_restart_deploy
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "declares with a value a variable from the list of variables that require isolation (EXAMPLE_PROTECTED_VAR)"
+    refute_contains "$output" "$GATE_SENTINEL"
+}
+
 # The worker reads ORCH_ENFORCE_ISOLATION and ORCH_ISOLATION_REQUIRED_ENV
 # case-insensitively and which spelling wins is not defined, so two spellings
 # in one file abort, in either line order, naming the spellings and no value.

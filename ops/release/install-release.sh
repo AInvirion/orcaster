@@ -735,14 +735,18 @@ worker_ro_mounts=""
 # empty, there is nothing to protect. Returns 4 if the list is malformed (fails
 # closed, like the worker). With 3 it prints to stdout the names found,
 # separated by commas, and nothing else. Returns 5 when, under the same flag
-# condition, a protected name appears only as a bare line without '=' (its
-# LAST occurrence): podman passes it through from the caller's environment, so
-# its value is unknown; it prints those names. Returns 6 when
-# ORCH_ENFORCE_ISOLATION or ORCH_ISOLATION_REQUIRED_ENV is written with more
-# than one spelling (case) in the file, whatever the order, because which one
-# the worker reads is not defined; it prints the spellings, never the values.
-# Values are trimmed with [ \t\r\f\v], like the worker's str.strip(). With
-# any other code it prints nothing.
+# condition, the LAST line that sets a protected name is a bare line without
+# '=' (NAME, or PREFIX* matching it; a lone * matches every name): podman
+# passes it through from the caller's environment, so its value is unknown; it
+# prints those names. A bare ORCH_ENFORCE_ISOLATION (or a PREFIX* matching it,
+# case-insensitively) makes the flag unknown, so it counts as not true.
+# Returns 6 when ORCH_ENFORCE_ISOLATION or ORCH_ISOLATION_REQUIRED_ENV is
+# written with more than one spelling (case) in the file, bare lines included,
+# whatever the order, because which one the worker reads is not defined; it
+# prints the spellings, never the values. Values are trimmed with
+# [ \t\r\f\v] (str.strip() also strips other characters, which the gate
+# then sees as a value: it fails closed). With any other code it prints
+# nothing.
 # Any other code is a failure of awk itself (missing binary, runtime error,
 # unreadable stdin) and the caller treats it as a failure, never as "clean": a
 # broken awk must not let the deploy through. Values are compared inside awk
@@ -753,6 +757,12 @@ worker_ro_mounts=""
 # are in the step 2.5 gate, which is what uses it.
 isolation_vars_status() {
     LC_ALL=C awk '
+        function spell(up, name) {
+            if ((up, name) in spelled) return
+            spelled[up, name] = 1
+            spellings[up] = (up in spellings) ? spellings[up] " " name : name
+            nspell[up]++
+        }
         {
             line = $0
             sub(/^[ \t]+/, "", line)
@@ -760,23 +770,34 @@ isolation_vars_status() {
             eq = index(line, "=")
             if (eq == 0) {
                 # Bare NAME line: podman --env-file passes NAME through from
-                # the caller environment, so its value is unknown here.
+                # the caller environment, so its value is unknown here. A
+                # bare PREFIX* line passes through every caller variable
+                # whose name starts with PREFIX (a lone * passes them all).
                 sub(/[ \t\r\f\v]+$/, "", line)
-                if (line != "") { bare[line] = 1; delete vals[line] }
+                if (line == "") next
+                if (line ~ /[*]$/) {
+                    prefix = substr(line, 1, length(line) - 1)
+                    globs[prefix] = NR
+                    # The flag may come from the caller too: unknown, so
+                    # never truthy.
+                    if (substr("ORCH_ENFORCE_ISOLATION", 1, length(prefix)) == toupper(prefix)) flag = ""
+                    next
+                }
+                bare[line] = 1
+                up = toupper(line)
+                if (up == "ORCH_ISOLATION_REQUIRED_ENV" || up == "ORCH_ENFORCE_ISOLATION") {
+                    spell(up, line)
+                    if (up == "ORCH_ENFORCE_ISOLATION") flag = ""
+                }
                 next
             }
             name = substr(line, 1, eq - 1)
             val = substr(line, eq + 1)
             vals[name] = val
+            assigned[name] = NR
             delete bare[name]
             up = toupper(name)
-            if (up == "ORCH_ISOLATION_REQUIRED_ENV" || up == "ORCH_ENFORCE_ISOLATION") {
-                if (!((up, name) in spelled)) {
-                    spelled[up, name] = 1
-                    spellings[up] = (up in spellings) ? spellings[up] " " name : name
-                    nspell[up]++
-                }
-            }
+            if (up == "ORCH_ISOLATION_REQUIRED_ENV" || up == "ORCH_ENFORCE_ISOLATION") spell(up, name)
             if (up == "ORCH_ISOLATION_REQUIRED_ENV") list = val
             else if (up == "ORCH_ENFORCE_ISOLATION") flag = val
         }
@@ -794,7 +815,10 @@ isolation_vars_status() {
             found = ""
             passed = ""
             for (i = 1; i <= n; i++) {
-                if (names[i] in bare) {
+                globbed = 0
+                for (p in globs)
+                    if (substr(names[i], 1, length(p)) == p && globs[p] > assigned[names[i]] + 0) globbed = 1
+                if (globbed || (names[i] in bare)) {
                     if (index("," passed ",", "," names[i] ",") == 0)
                         passed = (passed == "" ? names[i] : passed "," names[i])
                     continue
@@ -828,7 +852,7 @@ isolation_vars_gate() {
             ;;
         5)
             rm -rf "$staging"
-            echo "ERROR: $2 has a bare line without '=' for a variable from the list of variables that require isolation ($4) and does not declare ORCH_ENFORCE_ISOLATION with a true value. podman --env-file passes a bare name through from the caller's environment, so its value is unknown and the gate cannot rule out that the new release's worker refuses to start: $3 Remedy: remove the bare $4 line (move the variable to the workspace's central secret, or write it as NAME=value and follow the remedy for a protected variable), or set ORCH_ENFORCE_ISOLATION=true in $setup_env and run run-fleet.sh. Then retry the deploy. The installed code was not touched." >&2
+            echo "ERROR: $2 has a bare line without '=' for a variable from the list of variables that require isolation ($4), as NAME or as a PREFIX* that matches it, and does not declare ORCH_ENFORCE_ISOLATION with a true value (a bare ORCH_ENFORCE_ISOLATION line, or a PREFIX* that matches it, leaves the flag unknown). podman --env-file passes a bare name through from the caller's environment, so its value is unknown and the gate cannot rule out that the new release's worker refuses to start: $3 Remedy: remove the bare line (move the variable to the workspace's central secret, or write it as NAME=value and follow the remedy for a protected variable), or set ORCH_ENFORCE_ISOLATION=true in $setup_env and run run-fleet.sh. Then retry the deploy. The installed code was not touched." >&2
             exit 1
             ;;
         6)

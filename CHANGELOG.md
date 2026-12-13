@@ -53,11 +53,13 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 - The pre-swap isolation gate of `ops/release/install-release.sh` now aborts
   the deploy, with the installed code untouched, when an `env.N` or the
-  `EXTRA_ENV` of `setup.env` has a bare line (no `=`) naming a protected
-  variable without a true `ORCH_ENFORCE_ISOLATION` (podman passes it through
-  with an unknown value), or writes `ORCH_ENFORCE_ISOLATION` or
+  `EXTRA_ENV` of `setup.env` has a bare line (no `=`, as `NAME` or as a
+  matching `PREFIX*`) naming a protected variable without a true
+  `ORCH_ENFORCE_ISOLATION` (podman passes it through with an unknown value; a
+  bare `ORCH_ENFORCE_ISOLATION` leaves the flag unknown), or writes
+  `ORCH_ENFORCE_ISOLATION` or
   `ORCH_ISOLATION_REQUIRED_ENV` with more than one spelling (case). Values are
-  also trimmed of `\f` and `\v`, like the worker. The messages name the file
+  also trimmed of `\f` and `\v`. The messages name the file
   and the variables, never a value. Before upgrading, check `setup.env` and
   each `env.N` for those lines. (#75)
 
