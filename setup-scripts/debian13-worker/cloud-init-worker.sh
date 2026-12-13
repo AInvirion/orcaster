@@ -322,6 +322,7 @@ bash "$SUITE_DIR/run-all-worker.sh" --from 02
 
 bash "$SUITE_DIR/run-fleet.sh"
 
-# We only get here if run-fleet.sh confirmed step 2/2 (all workers have
-# credentials from the server); an expired/exhausted token aborts earlier.
-echo "=== cloud-init-worker COMPLETE (2/2): $WORKER_COUNT worker(s) deployed and enrolled ==="
+# We only get here if run-fleet.sh confirmed step 2/2 (every worker has a
+# state.json with worker_id and api_key); an expired/exhausted token aborts
+# earlier. That is a LOCAL check, not verified against the server.
+echo "=== cloud-init-worker COMPLETE (2/2): $WORKER_COUNT worker(s) deployed, state.json present (local check, confirm in the dashboard) ==="

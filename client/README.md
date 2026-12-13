@@ -183,8 +183,8 @@ podman exec orcaster-worker python -c \
    >
    > This worker **sends** `enrollment_token` in the `register` body, taking it
    > from `ORCH_ENROLLMENT_TOKEN` (see `src/orcaster_worker/api.py::register` and
-   > `config.py`). If it has to self-register (no `state.json` and no
-   > `ORCH_API_KEY`) and the token is empty, the worker **aborts at boot** with
+   > `config.py`). If it has to self-register (no `state.json`; the worker does
+   > not read `ORCH_API_KEY`) and the token is empty, the worker **aborts at boot** with
    > an actionable message instead of sending a register request that the server
    > would reject with `422`. The token is only used on the first start: once the
    > credentials are persisted in `state.json`, the worker reuses the identity

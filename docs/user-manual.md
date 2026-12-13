@@ -1006,8 +1006,9 @@ any credentials you put there). A snapshot that takes them along replicates
 those credentials on **every** machine that boots from it, starts with the token
 already consumed and, since `cloud-init-worker.sh` rewrites `setup.env` but
 does not delete pre-existing `env.N` files (and `run-fleet.sh` preserves each
-one's `ORCH_API_KEY` and `ORCH_WORKER_NAME`), it also clones the identity and
-the name of the reference host, which is exactly what the volumes warning tries
+one's `ORCH_ENROLLMENT_TOKEN` and `ORCH_WORKER_NAME`), it also clones the token
+and the name of the reference host (the identity itself lives in `state.json`
+in each data volume), which is exactly what the volumes warning tries
 to avoid:
 
 ```bash
@@ -3373,8 +3374,8 @@ SSH):** declare them in the deploy suite's `setup.env`
 (`setup-scripts/debian13-worker/setup.env.example`), and do not edit them by
 hand in the worker's `.env`. That file is regenerated on every run of the
 suite (`03-worker-env.sh` in the manual flow, `run-fleet.sh` in fleet/cloud-init),
-which only preserves the credentials (`ORCH_API_KEY` and
-`ORCH_ENROLLMENT_TOKEN`): a value set by hand there **keeps disappearing** on
+which only preserves the `ORCH_API_KEY` and `ORCH_ENROLLMENT_TOKEN` lines (only
+the token is a credential; the worker does not read `ORCH_API_KEY`): a value set by hand there **keeps disappearing** on
 the next rerun, without a warning. That stays as it is, and that is why a
 change over SSH is only useful as an immediate patch for one worker. From
 `setup.env`, in contrast, the value survives any rerun because the suite reads

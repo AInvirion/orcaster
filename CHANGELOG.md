@@ -33,13 +33,16 @@ This project versions the system as a whole (server + client + CLI) under a sing
   with only `ORCH_API_KEY` and no `state.json` gets a warning naming the worker
   and its volume, and the run continues as before. `stamp_worker_env` still
   keeps the `ORCH_API_KEY` line. A later release will turn that warning into the
-  "no credentials" abort. (#73)
+  "no credentials" abort. The pre-flight counts a token declared in `EXTRA_ENV`
+  (it is stamped last and wins with podman) and treats a token made only of
+  blanks or a CR as empty, as the worker does. (#73)
 
 - Step 2/2 of `run-fleet.sh` now says what it checked: `state.json present
   (local check, not verified against the server)` instead of `visible on the
   server`, and the pre-flight notice for a reused identity says the same. A
   worker revoked or deleted on the server keeps its `state.json` and still
-  passes this step; the docs now say so. (#30)
+  passes this step; the docs, `setup.env.example` and the final
+  `cloud-init-worker.sh` banner now say so. (#30)
 
 ## [2.0.3] - 2026-12-12
 
