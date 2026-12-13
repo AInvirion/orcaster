@@ -380,12 +380,13 @@ class Settings(BaseSettings):
 
     @property
     def artifact_indicator_sync_workspace_slugs(self) -> frozenset[str]:
-        """Slugs from `ARTIFACT_INDICATOR_SYNC_WORKSPACES`, trimmed, empties dropped.
+        """Slugs from `ARTIFACT_INDICATOR_SYNC_WORKSPACES`, trimmed, lowercased
+        (workspace slugs are always lowercase), empties dropped.
 
         An empty set means no scoping: every workspace sees the sync status.
         """
         return frozenset(
-            slug.strip()
+            slug.strip().lower()
             for slug in self.artifact_indicator_sync_workspaces.split(",")
             if slug.strip()
         )

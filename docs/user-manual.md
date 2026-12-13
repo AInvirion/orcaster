@@ -1474,7 +1474,8 @@ refresh on their own:
   `ARTIFACT_INDICATOR_SYNC_WORKSPACES` (a comma-separated list of workspace
   slugs, for example `default,research`), only the listed workspaces see
   **Uploaded** and the sync detail; the other workspaces see only
-  **Produced**. Unknown slugs and extra spaces are ignored.
+  **Produced**. Slugs are case-insensitive; unknown slugs and extra spaces
+  are ignored.
 
 ### Reading the Workers panel
 

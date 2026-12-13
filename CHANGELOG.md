@@ -7,14 +7,14 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
 - The dashboard artifact indicator no longer has to show the server-wide
   uploaded count, sync commit and push time in every workspace. The new
   optional `ARTIFACT_INDICATOR_SYNC_WORKSPACES` setting (comma-separated
-  workspace slugs) limits them to the listed workspaces; the others see only
-  their produced count and the sync status file is not read for them. Empty
-  (the default) keeps the current behavior. (#66)
+  workspace slugs, case-insensitive) limits them to the listed workspaces;
+  the others see only their produced count and the sync status file is not
+  read for them. Empty (the default) keeps the current behavior. (#66)
 
 ## [2.0.4] - 2026-12-13
 
