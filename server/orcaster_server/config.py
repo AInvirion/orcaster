@@ -57,7 +57,9 @@ def canonical_rp_id(value: str) -> str:
         if sep in rp_id:
             raise _bad_rp_id(raw, f"an RP ID has no {what}")
     try:
-        return _ascii_host(rp_id)
+        # UTS 46 maps an ideographic full stop (U+3002) to `.`, so the trailing dot
+        # can appear only after the conversion.
+        return _ascii_host(rp_id).rstrip(".")
     except (idna.IDNAError, UnicodeError) as exc:
         raise _bad_rp_id(raw, f"domain cannot be converted to ASCII: {exc}") from exc
 

@@ -212,6 +212,9 @@ def test_webauthn_rp_id_default() -> None:
         ("Bücher.Example", "xn--bcher-kva.example"),
         ("xn--bcher-kva.example", "xn--bcher-kva.example"),
         ("faß.de", "xn--fa-hia.de"),
+        # U+3002 maps to "." only during the conversion: no trailing dot may remain.
+        ("example.com\u3002", "example.com"),
+        ("bücher.example\u3002", "xn--bcher-kva.example"),
     ],
 )
 def test_webauthn_rp_id_canonical_at_load(monkeypatch, value: str, expected: str) -> None:
