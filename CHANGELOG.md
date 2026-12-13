@@ -7,6 +7,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+## [2.0.7] - 2026-12-13
+
 ### Fixed
 
 - User manual: the per-token 5-minute bound on the disabled-user PAT warning
