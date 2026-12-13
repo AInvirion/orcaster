@@ -33,6 +33,11 @@ from orcaster_server.stream_access import StreamAccessCheck
 
 _DOWNLOAD_BATCH_SIZE = 1000
 
+# Use the same recency order for task output and the execution lists that link to it.
+LATEST_EXECUTION_ORDER_SQL = (
+    "COALESCE(e.started_at, e.assigned_at) DESC, e.assigned_at DESC, e.id DESC"
+)
+
 _SQL_EXECUTION_IN_WORKSPACE = text(
     """
     SELECT 1

@@ -57,7 +57,11 @@ from orcaster_server.dispatch_eligibility import block_reason_text, classify_dis
 from orcaster_server.env_names import validate_secret_name
 from orcaster_server.failures import aggregate_outcomes, start_of_utc_day, terminal_variant_counts
 from orcaster_server.models import TERMINAL_EXECUTION_STATUSES
-from orcaster_server.output_log import resolve_execution_in_workspace, stream_output_gzip
+from orcaster_server.output_log import (
+    LATEST_EXECUTION_ORDER_SQL,
+    resolve_execution_in_workspace,
+    stream_output_gzip,
+)
 from orcaster_server.pats.service import (
     delete_pat_by_id,
     list_pats,
@@ -524,10 +528,10 @@ _SQL_TASKS_WHERE = (
 # values already validated by whitelist (see `_SORT_COLUMNS`/`_SORT_DIRS`); we do not
 # parametrize because asyncpg does not support placeholders in ORDER BY clauses.
 _SQL_LIST_TASKS_TEMPLATE = (
-    """
+    f"""
     SELECT t.id, t.command, t.payload, t.status, t.outcome, t.target_mode, t.target_count,
            t.created_at, t.parent_task_id,
-           -- Most recent execution (highest assigned_at): feeds BOTH the
+           -- Most recent execution: feeds BOTH the
            -- RUNTIME column (started_at/finished_at) AND the inline failure
            -- signal (exit_code/stderr_tail). A single LATERAL guarantees that
            -- both columns come from the same attempt, avoiding discrepancies
@@ -550,7 +554,7 @@ _SQL_LIST_TASKS_TEMPLATE = (
            -- task. We prefer `w.name` if present, falling back to `w.hostname` (which
            -- is NOT NULL). `array_agg(DISTINCT …)` yields an alphabetically
            -- sorted array — stable order across polls without needing an
-           -- explicit ORDER BY. Tasks without executions return `{}`.
+           -- explicit ORDER BY. Tasks without executions return an empty array.
            COALESCE(
              array_remove(
                array_agg(DISTINCT COALESCE(NULLIF(w.name, ''), w.hostname)),
@@ -578,12 +582,8 @@ _SQL_LIST_TASKS_TEMPLATE = (
       LEFT JOIN task_executions e ON e.task_id = t.id
       LEFT JOIN workers w ON w.id = e.worker_id
       LEFT JOIN LATERAL (
-           -- Most recent execution of the task (highest assigned_at). assigned_at
-           -- is NOT NULL (default now()); the tiebreak by attempt_index DESC
-           -- covers the case of two executions with the same assigned_at. The leading
-           -- index of task_executions_attempt_uk filters by task_id; assigned_at
-           -- is not in the index, so ORDER BY is resolved in memory
-           -- (cheap: a task typically has few attempts).
+           -- Match the default task output execution. The leading column of
+           -- task_executions_attempt_uk filters by task_id before sorting.
            -- stderr_tail: last 200 chars of stderr (rtrim) — where the relevant
            -- trace usually lives. The UI truncates again to ~70 visual.
            -- The stderr lives in output_events (the stdout/stderr
@@ -596,9 +596,9 @@ _SQL_LIST_TASKS_TEMPLATE = (
            -- The CASE avoids paying for the subquery on non-failed rows — the
            -- only condition under which the template shows it — because
            -- this listing is polled every 5s with ~50 rows, mostly non-failed.
-           SELECT ex.started_at,
-                  ex.finished_at,
-                  ex.exit_code,
+           SELECT e.started_at,
+                  e.finished_at,
+                  e.exit_code,
                   CASE WHEN t.status = 'failed' THEN (
                     SELECT NULLIF(
                              RIGHT(
@@ -613,15 +613,15 @@ _SQL_LIST_TASKS_TEMPLATE = (
                       FROM (
                           SELECT oe.seq, RIGHT(oe.text, 400) AS text
                             FROM output_events oe
-                           WHERE oe.execution_id = ex.id
+                           WHERE oe.execution_id = e.id
                              AND oe.stream = 'stderr'
                            ORDER BY oe.seq DESC
                            LIMIT 5
                       ) s
                   ) END AS stderr_tail
-             FROM task_executions ex
-            WHERE ex.task_id = t.id
-            ORDER BY ex.assigned_at DESC, ex.attempt_index DESC
+             FROM task_executions e
+            WHERE e.task_id = t.id
+            ORDER BY {LATEST_EXECUTION_ORDER_SQL}
             LIMIT 1
       ) lx ON TRUE
     """
@@ -880,7 +880,7 @@ _SQL_GET_TASK = text(
 # task belongs to the active workspace (EXISTS over tasks). If the task belongs to
 # another tenant, it returns 0 rows (and the handler already answered 404 earlier).
 _SQL_TASK_EXECUTIONS = text(
-    """
+    f"""
     SELECT e.id::text AS id,
            e.attempt_index,
            e.snapshot_epoch,
@@ -896,7 +896,7 @@ _SQL_TASK_EXECUTIONS = text(
              SELECT 1 FROM tasks t
               WHERE t.id = e.task_id AND t.workspace_id = :workspace_id
        )
-     ORDER BY e.attempt_index DESC, e.started_at DESC NULLS LAST
+     ORDER BY {LATEST_EXECUTION_ORDER_SQL}
     """
 )
 
@@ -3793,37 +3793,26 @@ async def admin_task_detail(
         snapshot_epoch=task["snapshot_epoch"],
     )
     fork_body = _build_fork_body(task, executions)
-    latest_attempt = max(
-        (e["attempt_index"] for e in executions if e.get("attempt_index") is not None),
-        default=None,
-    )
-    # Artifacts of the last attempt: those of the attempt with the highest
-    # attempt_index are shown by default. `executions` comes ORDER BY attempt_index
-    # DESC, so the first with that attempt_index is the last attempt.
-    latest_execution_id: str | None = None
+    latest_execution_id = executions[0]["id"] if executions else None
+    latest_attempt = executions[0]["attempt_index"] if executions else None
     latest_artifacts: list[dict[str, Any]] = []
-    if latest_attempt is not None:
-        latest_execution_id = next(
-            (e["id"] for e in executions if e["attempt_index"] == latest_attempt),
-            None,
+    if latest_execution_id is not None:
+        art_rows = (
+            (await session.execute(_SQL_LIST_ARTIFACTS, {"execution_id": latest_execution_id}))
+            .mappings()
+            .all()
         )
-        if latest_execution_id is not None:
-            art_rows = (
-                (await session.execute(_SQL_LIST_ARTIFACTS, {"execution_id": latest_execution_id}))
-                .mappings()
-                .all()
-            )
-            latest_artifacts = [
-                {
-                    "id": r["id"],
-                    "rel_path": r["rel_path"],
-                    "size_bytes": r["size_bytes"],
-                    "content_type": r["content_type"],
-                    # Non-null → no download link, "Collected" badge.
-                    "collected_at": r["collected_at"],
-                }
-                for r in art_rows
-            ]
+        latest_artifacts = [
+            {
+                "id": r["id"],
+                "rel_path": r["rel_path"],
+                "size_bytes": r["size_bytes"],
+                "content_type": r["content_type"],
+                # Non-null → no download link, "Collected" badge.
+                "collected_at": r["collected_at"],
+            }
+            for r in art_rows
+        ]
     # Fork classification (re-derived at render). If this task is a fork
     # (parent_task_id not NULL), we compare its params against the parent with the
     # same helper as the endpoint. If the parent was deleted (ON DELETE SET
@@ -4002,11 +3991,15 @@ def _last_attempt_worker_id(executions: list[dict[str, Any]]) -> str | None:
     if not candidates:
         return None
 
-    def _key(e: dict[str, Any]) -> datetime:
+    def _key(e: dict[str, Any]) -> tuple[datetime, int, bool, datetime | None]:
         ts = e.get("finished_at") or e.get("started_at")
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=UTC)
-        return ts
+        started_at = e.get("started_at")
+        if started_at is not None and started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=UTC)
+        # Preserve fork targeting on ties independently of the detail table order.
+        return ts, e["attempt_index"], started_at is not None, started_at
 
     candidates.sort(key=_key, reverse=True)
     wid = candidates[0].get("worker_id")

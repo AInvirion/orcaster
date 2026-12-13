@@ -27,6 +27,13 @@ This project versions the system as a whole (server + client + CLI) under a sing
   refused reserved server secrets per execution. Each warning lists at most 50
   names and counts omitted entries without logging their text or values. (#160)
 
+- The dashboard uses the same execution as `orcaster task output` for task
+  runtime, failure details, artifacts and the latest badge. Task details in
+  the dashboard, API and `orcaster task get` now list that execution first.
+  The order is newest start (assignment if unstarted), then newest assignment,
+  then highest execution ID. Scripts using `executions[0]` may see a different
+  execution. (#128, #129)
+
 ## [2.0.6] - 2026-12-13
 
 ### Fixed
