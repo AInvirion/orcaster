@@ -7,6 +7,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+## [2.0.6] - 2026-12-13
+
 ### Fixed
 
 - The invitation page always says what an invitation is for: an older
