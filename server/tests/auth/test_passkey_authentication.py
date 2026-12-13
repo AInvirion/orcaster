@@ -1,9 +1,11 @@
 import json
 import logging
 
+import cbor2
 import pytest
 import webauthn
 from sqlalchemy import text
+from webauthn.helpers.exceptions import InvalidBackupFlags
 
 from orcaster_server.auth.config import AuthConfig
 from orcaster_server.auth.service.passkey import (
@@ -253,6 +255,112 @@ async def test_rejected_assertion_log_is_bounded_and_single_line(db_session, cap
     assert "\n" not in msg
     assert "forged line" not in msg
     assert len(msg) < 600
+
+
+# Stored public keys that py_webauthn cannot use. The marker is in every
+# variant so that a leak of the stored key into the log can be detected.
+_STORED_KEY_MARKER = b"STORED-KEY-MARKER"
+_UNUSABLE_STORED_KEYS = {
+    # CBOR map with no key type (kty null): InvalidPublicKeyStructure.
+    "no_key_type": cbor2.dumps({1: None, 3: -7, -2: _STORED_KEY_MARKER}),
+    # Unknown key type; the library quotes it in its message: UnsupportedPublicKeyType.
+    "unsupported_key_type": cbor2.dumps({1: _STORED_KEY_MARKER, 3: -7}),
+}
+
+
+async def _corrupt_stored_key(db_session, key: bytes) -> None:
+    await db_session.execute(
+        text("UPDATE passkey_credentials SET public_key_cose = :k"), {"k": key}
+    )
+    await db_session.commit()
+
+
+def _assert_single_stored_key_error(records, exc_name: str) -> None:
+    assert len(records) == 1
+    rec = records[0]
+    assert rec.levelno == logging.ERROR
+    assert rec.exc_info is None
+    msg = rec.getMessage()
+    assert exc_name in msg
+    assert _STORED_KEY_MARKER.decode() not in msg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("variant", "exc_name"),
+    [
+        ("no_key_type", "InvalidPublicKeyStructure"),
+        ("unsupported_key_type", "UnsupportedPublicKeyType"),
+    ],
+)
+async def test_unusable_stored_key_logs_error_with_db_ids(db_session, caplog, variant, exc_name):
+    # A stored key the library cannot use is a server data problem, not a
+    # client failure: one ERROR with the DB ids and the class name only (the
+    # library text may quote the stored key). The login still fails closed.
+    device = SoftWebauthnDevice()
+    uid = await _register(db_session, device)
+    cid, _, response = await _assertion_for(db_session, device, CFG.origin)
+    await _corrupt_stored_key(db_session, _UNUSABLE_STORED_KEYS[variant])
+    cred_id = (await db_session.execute(text("SELECT id FROM passkey_credentials"))).scalar_one()
+
+    with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
+        result = await complete_authentication(db_session, CFG, challenge_id=cid, response=response)
+
+    assert result is None
+    records = _passkey_records(caplog)
+    _assert_single_stored_key_error(records, exc_name)
+    msg = records[0].getMessage()
+    assert str(cred_id) in msg
+    assert uid in msg
+    assert _STORED_KEY_MARKER.decode() not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_login_complete_unusable_stored_key_is_401(app_client, db_session, caplog):
+    device = SoftWebauthnDevice()
+    await _register(db_session, device)
+    await _corrupt_stored_key(db_session, _UNUSABLE_STORED_KEYS["no_key_type"])
+
+    begin = await app_client.post("/auth/login/begin")
+    assert begin.status_code == 200
+    cid = begin.cookies["webauthn_challenge"]
+    from orcaster_server.config import settings
+    from orcaster_server.main import app
+
+    # Signed with the origin of the app config, so that only the stored key fails.
+    assertion = device.get(
+        {"publicKey": _to_soft_get_options(begin.json())}, settings.webauthn_origin
+    )
+
+    with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
+        res = await _post_complete(app, cid, _assertion_to_json(assertion).encode())
+
+    assert res.status_code == 401
+    assert "session=" not in res.headers.get("set-cookie", "")
+    _assert_single_stored_key_error(_passkey_records(caplog), "InvalidPublicKeyStructure")
+
+
+@pytest.mark.asyncio
+async def test_invalid_backup_flags_is_a_client_warning(db_session, caplog, monkeypatch):
+    # The backup flags come from the signed authenticator data the client
+    # sent: a client failure, WARNING as any other rejected assertion.
+    device = SoftWebauthnDevice()
+    await _register(db_session, device)
+    cid, _, response = await _assertion_for(db_session, device, CFG.origin)
+
+    def bad_flags(**_kwargs):
+        raise InvalidBackupFlags("backup state set without backup eligibility")
+
+    monkeypatch.setattr(webauthn, "verify_authentication_response", bad_flags)
+    with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
+        result = await complete_authentication(db_session, CFG, challenge_id=cid, response=response)
+
+    assert result is None
+    records = _passkey_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert "assertion rejected" in records[0].getMessage()
+    assert "InvalidBackupFlags" in records[0].getMessage()
 
 
 async def _count_challenges(db_session) -> int:
@@ -569,6 +677,37 @@ async def _credential_row(db_session):
     return res.one()
 
 
+async def _wait_for_transaction_lock_waiter(db_session, task, timeout: float = 10.0) -> None:
+    """Wait until another backend of this database waits on a transaction lock.
+
+    Polls `pg_stat_activity` instead of sleeping a fixed time: the check is
+    ready as soon as the blocked UPDATE reaches the row lock, however slow
+    the machine. Fails with a clear message on timeout or if `task` ends first.
+    """
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        # A new transaction per poll: pg_stat_activity is a per-transaction snapshot.
+        await db_session.rollback()
+        waiting = await db_session.execute(
+            text(
+                "SELECT count(*) FROM pg_stat_activity"
+                " WHERE pid <> pg_backend_pid() AND datname = current_database()"
+                " AND wait_event_type = 'Lock' AND wait_event = 'transactionid'"
+            )
+        )
+        if waiting.scalar_one() > 0:
+            await db_session.rollback()
+            return
+        if task.done():
+            pytest.fail(f"the second login finished without waiting on the row lock: {task!r}")
+        if loop.time() >= deadline:
+            pytest.fail(f"no backend waited on a transaction lock within {timeout}s")
+        await asyncio.sleep(0.01)
+
+
 @pytest.mark.asyncio
 async def test_concurrent_logins_never_move_sign_count_backwards(db_session):
     # A plain `SET sign_count = <new>` let the login that commits last write its
@@ -609,7 +748,7 @@ async def test_concurrent_logins_never_move_sign_count_backwards(db_session):
         low = asyncio.create_task(
             complete_authentication(s_low, CFG, challenge_id=cid_low, response=resp_low)
         )
-        await asyncio.sleep(0.3)
+        await _wait_for_transaction_lock_waiter(db_session, low)
         assert not low.done()  # the mechanism: it is blocked on the lock, not finished
         await s_high.commit()  # the 7 is stored
         assert await low == uid  # the 6 login is still valid

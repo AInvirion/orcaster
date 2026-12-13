@@ -26,6 +26,15 @@ This project versions the system as a whole (server + client + CLI) under a sing
   per task execution with `task_id`, omitting values and counting malformed
   entries without logging their text (#20).
 
+- Passkey login logs a stored credential whose public key the WebAuthn
+  library cannot use (corrupt or unsupported key, key type or algorithm) as
+  one ERROR with the credential and user ids and the exception class only,
+  instead of a client WARNING that could quote the stored key. Rejected
+  assertions (`InvalidAuthenticationResponse`, `InvalidBackupFlags`) stay a
+  WARNING, and the login still answers `401` in every case. The sign-count
+  race test now waits on `pg_stat_activity` for the blocked login instead of a
+  fixed sleep. (#35, #59)
+
 ## [2.0.4] - 2026-12-13
 
 ### Fixed
