@@ -488,6 +488,8 @@ async def _count_expired_leases(engine: AsyncEngine) -> int:
 
 
 async def _count_held_assigned(engine: AsyncEngine) -> int:
+    # Log only: a separate read before `_expire_assigned`, so a concurrent poll
+    # can make the count differ from what the expire then holds.
     async with engine.connect() as conn:
         result = await conn.execute(_COUNT_HELD_ASSIGNED_SQL, {"in_grace": True})
         return int(result.scalar_one())
@@ -621,7 +623,8 @@ async def _run_once(
             if held:
                 logger.warning(
                     "housekeeping: startup grace holding %d overdue preassigned execution(s) "
-                    "of workers refused task secrets (expiry resumes after grace)",
+                    "of workers refused task secrets (they expire after the grace "
+                    "unless the worker is refused again)",
                     held,
                 )
         except Exception:

@@ -75,8 +75,9 @@ This project versions the system as a whole (server + client + CLI) under a sing
 - During startup grace, housekeeping keeps overdue pre-assigned executions for
   tasks declaring `task_env` only when the worker has a refusal mark within
   120 seconds of its last heartbeat and has not been soft-deleted. Some
-  executions previously held may expire earlier after a restart. Housekeeping
-  logs a warning with the count whenever it holds any such executions. (#81)
+  executions previously held may expire earlier after a restart. During startup
+  grace, housekeeping logs a warning with the count whenever it holds any such
+  executions. (#81)
 
 ## [2.0.3] - 2026-12-12
 

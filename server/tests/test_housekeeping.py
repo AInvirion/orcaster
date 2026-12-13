@@ -353,7 +353,13 @@ async def test_expire_assigned_no_claim_timeout(app_client, migrated_db_url: str
             False, 600, 540, False, {"task_env": ["API_KEY"]}, "expired", id="after-grace"
         ),
         pytest.param(
-            False, 0, 0, True, {"task_env": ["API_KEY"]}, "assigned", id="recent-no-grace"
+            True, 700, 540, False, {"task_env": ["API_KEY"]}, "expired", id="just-past-window"
+        ),
+        pytest.param(
+            False, 0, 0, False, {"task_env": ["API_KEY"]}, "assigned", id="recent-no-grace"
+        ),
+        pytest.param(
+            False, 0, 0, True, {"task_env": ["API_KEY"]}, "assigned", id="deleted-no-grace-held"
         ),
     ],
 )
