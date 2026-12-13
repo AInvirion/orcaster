@@ -42,7 +42,8 @@ async def describe_invitation(db: AsyncSession, inv: Invitation) -> str | None:
     `invitations.label`: older invitations store `workspace:<uuid>` there and must
     look just as good.
 
-    Returns None, and the page falls back to the stored label, when the payload
+    Returns None, and the page falls back to the stored label (or, for a
+    `workspace:<uuid>` placeholder label, to the neutral line "a workspace"), when the payload
     does not describe a valid membership (same criterion as
     `on_invitation_accepted`): it is not a JSON object, `workspace_id` or `role` is
     missing, the role is unknown, the id is not a canonical UUID or the workspace
@@ -76,7 +77,7 @@ async def describe_invitation(db: AsyncSession, inv: Invitation) -> str | None:
     )
     if state is not None and state.disabled:
         # A disabled workspace is not named on a public page, not even through the
-        # label that the page falls back to with an invalid payload.
+        # label (or neutral line) that the page falls back to with an invalid payload.
         return INVITATION_WITHHELD
     if not isinstance(workspace_id, str) or not workspace_id or role not in _VALID_ROLES:
         _log.warning(

@@ -112,7 +112,7 @@ already signed in, joins you with your current account. To create your
 account:
 
 1. Open the link. The system shows the title **Join**.
-2. If the invitation is valid, the page states the workspace and the role it grants (for example, **Invitation for: Workspace “Acme” as member**). In **Your name**, enter your name; the field starts empty and, if you leave it empty, the system shows **Enter your name.**
+2. If the invitation is valid, the page states the workspace and the role it grants (for example, **Invitation for: Workspace “Acme” as member**). An older invitation whose workspace or role cannot be resolved shows **Invitation for: a workspace**. In **Your name**, enter your name; the field starts empty and, if you leave it empty, the system shows **Enter your name.**
 3. Click **Create account with passkey** and confirm with your
    device.
 4. The system creates the account and takes you to the dashboard.

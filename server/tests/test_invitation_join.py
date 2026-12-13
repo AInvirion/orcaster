@@ -1220,3 +1220,28 @@ async def test_accept_page_legacy_label_with_unresolved_payload_shows_neutral_ta
 
     assert resp.status_code == 200
     _assert_neutral_target(resp.text, ws)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["expired", "disabled"])
+async def test_accept_page_legacy_label_withheld_shows_no_target_line(
+    app_client: AsyncClient, state: str
+) -> None:
+    """A withheld invitation (expired, or disabled workspace) with a legacy
+    `workspace:<uuid>` label keeps the withheld line: no neutral target line."""
+    ws = await _create_workspace(_REAL_WS_NAME)
+    token = await _invite_with_label(ws, f"workspace:{ws}")
+    if state == "expired":
+        await _expire(token)
+    else:
+        async with _sm()() as s:
+            await s.execute(
+                text("UPDATE workspaces SET disabled_at = now() WHERE id = :i"), {"i": ws}
+            )
+            await s.commit()
+
+    resp = await app_client.get(f"/auth/accept/{token}")
+
+    assert resp.status_code == 200
+    _assert_nothing_disclosed(resp.text, ws_name=_REAL_WS_NAME, label=ws, role="member")
+    assert _NEUTRAL_TARGET not in resp.text

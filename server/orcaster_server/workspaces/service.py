@@ -138,11 +138,12 @@ def parse_workspace_id(workspace_id: str, *, canonical: bool = False) -> str | N
     hyphens, and all of them point to the same workspace. With `canonical=True`
     only the `8-4-4-4-12` form (upper or lower case) is accepted. Queries always
     use the returned value, never the original string: asyncpg rejects some of
-    the alias forms with an exception.
+    the alias forms with an exception. A value that is not a str is a caller
+    bug and raises (as before): a privacy check must not fail open on it.
     """
     try:
         parsed = str(uuid.UUID(workspace_id))
-    except (ValueError, TypeError, AttributeError):
+    except ValueError:
         return None
     if canonical and parsed != workspace_id.lower():
         return None

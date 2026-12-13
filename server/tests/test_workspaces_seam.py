@@ -8,6 +8,7 @@ also exercising the call-site that passes the active `db`.
 
 import base64
 import json
+import uuid
 
 import pytest
 from sqlalchemy import text
@@ -426,10 +427,13 @@ async def test_describe_invitation_never_names_workspace_disabled_mid_read(
             return
         fired = True
         async with other.begin() as conn:
-            await conn.execute(
+            res = await conn.execute(
                 text("UPDATE workspaces SET disabled_at = now(), name = 'Renamed' WHERE id = :i"),
                 {"i": ws_id},
             )
+        # The concurrent commit must really change the row, or the test would
+        # also pass on the old two-query code.
+        assert res.rowcount == 1
 
     def after_first_read(real):
         async def wrapper(*args, **kwargs):
@@ -490,7 +494,15 @@ async def test_get_workspace_state_none_without_workspace(db_session, value):
             "11111111-2222-3333-4444-555555555555",
         ),
         ("not-a-uuid", False, None),
+        ("", False, None),
     ],
 )
 def test_parse_workspace_id(value, canonical, expected):
     assert service.parse_workspace_id(value, canonical=canonical) == expected
+
+
+def test_parse_workspace_id_rejects_non_str_loudly():
+    """A non-str id is a caller bug: it raises instead of reading as "no
+    workspace", so the disabled check cannot fail open on it."""
+    with pytest.raises((TypeError, AttributeError)):
+        service.parse_workspace_id(uuid.uuid4())  # type: ignore[arg-type]
