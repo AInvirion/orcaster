@@ -20,7 +20,6 @@ simply does not join any workspace.
 from __future__ import annotations
 
 import logging
-import uuid
 from typing import TYPE_CHECKING
 
 from orcaster_server.auth.config import INVITATION_WITHHELD
@@ -43,7 +42,8 @@ async def describe_invitation(db: AsyncSession, inv: Invitation) -> str | None:
     `invitations.label`: older invitations store `workspace:<uuid>` there and must
     look just as good.
 
-    Returns None, and the page falls back to the stored label, when the payload
+    Returns None, and the page falls back to the stored label (or, for a
+    `workspace:<uuid>` placeholder label, to the neutral line "a workspace"), when the payload
     does not describe a valid membership (same criterion as
     `on_invitation_accepted`): it is not a JSON object, `workspace_id` or `role` is
     missing, the role is unknown, the id is not a canonical UUID or the workspace
@@ -68,9 +68,16 @@ async def describe_invitation(db: AsyncSession, inv: Invitation) -> str | None:
         return None
     workspace_id = payload.get("workspace_id")
     role = payload.get("role")
-    if isinstance(workspace_id, str) and await service.is_workspace_disabled(db, workspace_id):
+    # Name and disabled state come from one read (issue #49): a workspace that is
+    # disabled and renamed in one commit is never named with its new name.
+    state = (
+        await service.get_workspace_state(db, workspace_id)
+        if isinstance(workspace_id, str)
+        else None
+    )
+    if state is not None and state.disabled:
         # A disabled workspace is not named on a public page, not even through the
-        # label that the page falls back to with an invalid payload.
+        # label (or neutral line) that the page falls back to with an invalid payload.
         return INVITATION_WITHHELD
     if not isinstance(workspace_id, str) or not workspace_id or role not in _VALID_ROLES:
         _log.warning(
@@ -81,8 +88,7 @@ async def describe_invitation(db: AsyncSession, inv: Invitation) -> str | None:
             role,
         )
         return None
-    name = await service.get_workspace_name(db, workspace_id)
-    if name is None:
+    if state is None or service.parse_workspace_id(workspace_id, canonical=True) is None:
         _log.warning(
             "invitation %s points to workspace %r, which does not exist or has a "
             "non-canonical id; not describing it",
@@ -90,6 +96,7 @@ async def describe_invitation(db: AsyncSession, inv: Invitation) -> str | None:
             workspace_id,
         )
         return None
+    name = state.name
     return f"Workspace \u201c{name}\u201d as {role}"
 
 
@@ -116,7 +123,7 @@ async def is_invitation_issuer_invalid(db: AsyncSession, inv: Invitation) -> boo
     if not isinstance(payload, dict):
         return False
     workspace_id = payload.get("workspace_id")
-    if not isinstance(workspace_id, str) or not _is_uuid(workspace_id):
+    if not isinstance(workspace_id, str) or service.parse_workspace_id(workspace_id) is None:
         return False
     return not await service.is_enabled_owner(
         db, workspace_id=workspace_id, user_id=inv.created_by_user_id
@@ -127,7 +134,7 @@ async def is_invitation_refused(db: AsyncSession, inv: Invitation) -> bool:
     """True if the invitation points to a disabled workspace, or if its issuer is
     no longer valid (`is_invitation_issuer_invalid`).
 
-    Same rule as `describe_invitation`: `is_workspace_disabled` accepts aliases of
+    Same rule as `describe_invitation`: `get_workspace_state` accepts aliases of
     the UUID and never raises because of the payload content. A payload that does
     not describe a workspace (e.g. the `{}` of the dev flow) is not refused here:
     `on_invitation_accepted` handles that.
@@ -149,14 +156,6 @@ async def is_invitation_refused(db: AsyncSession, inv: Invitation) -> bool:
     if await service.is_workspace_disabled(db, workspace_id, lock=True):
         return True
     return await is_invitation_issuer_invalid(db, inv)
-
-
-def _is_uuid(value: str) -> bool:
-    try:
-        uuid.UUID(value)
-    except ValueError:
-        return False
-    return True
 
 
 async def on_invitation_accepted(

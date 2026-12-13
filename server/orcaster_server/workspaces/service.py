@@ -129,21 +129,71 @@ async def list_membership_workspaces(db: AsyncSession, user_id: str) -> list[tup
     return [(str(r[0]), str(r[1]), str(r[2])) for r in res.all()]
 
 
+def parse_workspace_id(workspace_id: str, *, canonical: bool = False) -> str | None:
+    """Canonical (lowercase `8-4-4-4-12`) form of a workspace id, or None if unusable.
+
+    This is the single parsing rule for workspace ids that come from outside
+    (invitation payloads, admin context). By default it is permissive:
+    `uuid.UUID` also parses `urn:uuid:...`, `{...}` and the form without
+    hyphens, and all of them point to the same workspace. With `canonical=True`
+    only the `8-4-4-4-12` form (upper or lower case) is accepted. Queries always
+    use the returned value, never the original string: asyncpg rejects some of
+    the alias forms with an exception. A value that is not a str is a caller
+    bug and raises (as before): a privacy check must not fail open on it.
+    """
+    try:
+        parsed = str(uuid.UUID(workspace_id))
+    except ValueError:
+        return None
+    if canonical and parsed != workspace_id.lower():
+        return None
+    return parsed
+
+
+@dataclass(frozen=True)
+class WorkspaceState:
+    """Name and disabled state of a workspace, read in one statement."""
+
+    name: str
+    disabled: bool
+
+
+async def get_workspace_state(
+    db: AsyncSession, workspace_id: str, *, lock: bool = False
+) -> WorkspaceState | None:
+    """Name and disabled state of the workspace from the same row read (issue #49).
+
+    None if the workspace does not exist or the id is not a UUID. It accepts the
+    alias forms of the id (see `parse_workspace_id`): a privacy check must treat
+    an alias of a disabled workspace as that workspace. Callers that show the
+    name decide themselves whether they require the canonical form.
+
+    `lock=True` reads the row `FOR SHARE`, held until the caller commits or rolls
+    back: an UPDATE of the row (e.g. setting `disabled_at`) waits for that
+    transaction.
+    """
+    parsed = parse_workspace_id(workspace_id)
+    if parsed is None:
+        return None
+    stmt = select(Workspace.name, Workspace.disabled_at).where(Workspace.id == parsed)
+    if lock:
+        stmt = stmt.with_for_update(read=True)
+    row = (await db.execute(stmt)).one_or_none()
+    if row is None:
+        return None
+    return WorkspaceState(name=row.name, disabled=row.disabled_at is not None)
+
+
 async def get_workspace_name(db: AsyncSession, workspace_id: str) -> str | None:
     """Name of the workspace, or None if it does not exist or the id is not a canonical UUID.
 
-    Only the `8-4-4-4-12` form is accepted (upper or lower case). `uuid.UUID` also
-    parses `urn:uuid:...`, `{...}` and the form without hyphens, but asyncpg
-    rejects some of them with an exception when executing the query; it is parsed
-    once and the query uses the canonical form, never the original string.
+    Only the `8-4-4-4-12` form is accepted (upper or lower case), see
+    `parse_workspace_id`.
     """
-    try:
-        parsed = uuid.UUID(workspace_id)
-    except ValueError:
+    parsed = parse_workspace_id(workspace_id, canonical=True)
+    if parsed is None:
         return None
-    if str(parsed) != workspace_id.lower():
-        return None
-    res = await db.execute(select(Workspace.name).where(Workspace.id == str(parsed)))
+    res = await db.execute(select(Workspace.name).where(Workspace.id == parsed))
     return res.scalar_one_or_none()
 
 
@@ -151,27 +201,16 @@ async def is_workspace_disabled(db: AsyncSession, workspace_id: str, *, lock: bo
     """True if the workspace exists and is disabled; False if it does not exist or
     the id is not a UUID.
 
-    `lock=True` reads the row `FOR SHARE`, held until the caller commits or rolls
-    back: an UPDATE of the row (e.g. setting `disabled_at`) waits for that
-    transaction, so an invitation acceptance either sees the disable or commits
-    before it. The read-only accept page does not lock.
+    `lock=True` reads the row `FOR SHARE` (see `get_workspace_state`), so an
+    invitation acceptance either sees a concurrent disable or commits before it.
+    The read-only accept page does not lock.
 
     Unlike `get_workspace_name`, it does NOT require the canonical form: `{...}`,
     `urn:uuid:...` and the form without hyphens point to the same workspace and
-    count as it. It is a privacy check, so being permissive is the safe direction:
-    an alias of a disabled workspace must not let the page fall back to the stored
-    label. The query uses the canonical form (`str(parsed)`), never the original
-    string.
+    count as it. It is a privacy check, so being permissive is the safe direction.
     """
-    try:
-        parsed = uuid.UUID(workspace_id)
-    except ValueError:
-        return False
-    stmt = select(Workspace.disabled_at).where(Workspace.id == str(parsed))
-    if lock:
-        stmt = stmt.with_for_update(read=True)
-    res = await db.execute(stmt)
-    return res.scalar_one_or_none() is not None
+    state = await get_workspace_state(db, workspace_id, lock=lock)
+    return state is not None and state.disabled
 
 
 async def is_enabled_owner(db: AsyncSession, *, workspace_id: str, user_id: str) -> bool:
@@ -182,15 +221,14 @@ async def is_enabled_owner(db: AsyncSession, *, workspace_id: str, user_id: str)
     `is_workspace_disabled`, it accepts UUID aliases of the workspace id; an id
     that is not a UUID is False.
     """
-    try:
-        parsed = uuid.UUID(workspace_id)
-    except ValueError:
+    parsed = parse_workspace_id(workspace_id)
+    if parsed is None:
         return False
     res = await db.execute(
         select(WorkspaceMember.user_id)
         .join(User, User.id == WorkspaceMember.user_id)
         .where(
-            WorkspaceMember.workspace_id == str(parsed),
+            WorkspaceMember.workspace_id == parsed,
             WorkspaceMember.user_id == user_id,
             WorkspaceMember.role == "owner",
             WorkspaceMember.disabled_at.is_(None),

@@ -8,6 +8,7 @@ also exercising the call-site that passes the active `db`.
 
 import base64
 import json
+import uuid
 
 import pytest
 from sqlalchemy import text
@@ -359,3 +360,149 @@ async def test_describe_invitation_returns_none_for_non_membership_payload(db_se
     inv = Invitation(payload=payload)
 
     assert await describe_invitation(db_session, inv) is None
+
+
+# ---------------------------------------------------------------------------
+# Issue #49 — `describe_invitation` reads name and disabled state from one
+# statement, so the check and the name it protects come from the same snapshot.
+# ---------------------------------------------------------------------------
+
+
+def _spy_workspace_reads(monkeypatch) -> list[str]:
+    """Records each workspace read that `describe_invitation` makes."""
+    calls: list[str] = []
+    real_state = service.get_workspace_state
+    real_disabled = service.is_workspace_disabled
+    real_name = service.get_workspace_name
+
+    async def state(db, workspace_id, **kw):
+        calls.append("get_workspace_state")
+        return await real_state(db, workspace_id, **kw)
+
+    async def disabled(db, workspace_id, **kw):
+        calls.append("is_workspace_disabled")
+        return await real_disabled(db, workspace_id, **kw)
+
+    async def name(db, workspace_id):
+        calls.append("get_workspace_name")
+        return await real_name(db, workspace_id)
+
+    monkeypatch.setattr(service, "get_workspace_state", state)
+    monkeypatch.setattr(service, "is_workspace_disabled", disabled)
+    monkeypatch.setattr(service, "get_workspace_name", name)
+    return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disabled", [False, True], ids=["enabled", "disabled"])
+async def test_describe_invitation_runs_one_workspace_read(db_session, monkeypatch, disabled):
+    ws_id = await _make_workspace(db_session)
+    if disabled:
+        await _disable_workspace(db_session, ws_id)
+    calls = _spy_workspace_reads(monkeypatch)
+
+    await describe_invitation(
+        db_session, Invitation(payload={"workspace_id": ws_id, "role": "member"})
+    )
+
+    assert calls == ["get_workspace_state"]
+
+
+@pytest.mark.asyncio
+async def test_describe_invitation_never_names_workspace_disabled_mid_read(
+    db_session, migrated_db_url, monkeypatch
+):
+    """Right after the first workspace read returns, another session disables
+    and renames the workspace in one commit. Whatever happens next, the page
+    must not print the new name of a workspace that is disabled at that point."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    ws_id = await _make_workspace(db_session)
+    other = create_async_engine(migrated_db_url)
+    fired = False
+
+    async def disable_and_rename() -> None:
+        nonlocal fired
+        if fired:
+            return
+        fired = True
+        async with other.begin() as conn:
+            res = await conn.execute(
+                text("UPDATE workspaces SET disabled_at = now(), name = 'Renamed' WHERE id = :i"),
+                {"i": ws_id},
+            )
+        # The concurrent commit must really change the row, or the test would
+        # also pass on the old two-query code.
+        assert res.rowcount == 1
+
+    def after_first_read(real):
+        async def wrapper(*args, **kwargs):
+            result = await real(*args, **kwargs)
+            await disable_and_rename()
+            return result
+
+        return wrapper
+
+    # Whichever function makes the first workspace read, the concurrent commit
+    # lands right after it.
+    for fn in ("get_workspace_state", "is_workspace_disabled"):
+        if hasattr(service, fn):
+            monkeypatch.setattr(service, fn, after_first_read(getattr(service, fn)))
+    try:
+        result = await describe_invitation(
+            db_session, Invitation(payload={"workspace_id": ws_id, "role": "member"})
+        )
+    finally:
+        await other.dispose()
+
+    assert fired
+    assert "Renamed" not in (result or "")
+    # The single read saw the enabled workspace with its old name.
+    assert result == "Workspace “Acme” as member"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_id", _ID_FORMS)
+async def test_get_workspace_state_accepts_id_aliases(db_session, make_id):
+    ws_id = await _make_workspace(db_session)
+
+    state = await service.get_workspace_state(db_session, make_id(ws_id))
+    assert state == service.WorkspaceState(name="Acme", disabled=False)
+    await _disable_workspace(db_session, ws_id)
+    state = await service.get_workspace_state(db_session, make_id(ws_id))
+    assert state == service.WorkspaceState(name="Acme", disabled=True)
+    assert await service.is_workspace_disabled(db_session, make_id(ws_id))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["not-a-uuid", "", "11111111-2222-3333-4444-555555555555"])
+async def test_get_workspace_state_none_without_workspace(db_session, value):
+    assert await service.get_workspace_state(db_session, value) is None
+    assert not await service.is_workspace_disabled(db_session, value)
+
+
+@pytest.mark.parametrize(
+    ("value", "canonical", "expected"),
+    [
+        ("11111111-2222-3333-4444-555555555555", True, "11111111-2222-3333-4444-555555555555"),
+        ("11111111-2222-3333-4444-55555555555A", True, "11111111-2222-3333-4444-55555555555a"),
+        ("{11111111-2222-3333-4444-555555555555}", True, None),
+        ("{11111111-2222-3333-4444-555555555555}", False, "11111111-2222-3333-4444-555555555555"),
+        (
+            "urn:uuid:11111111-2222-3333-4444-555555555555",
+            False,
+            "11111111-2222-3333-4444-555555555555",
+        ),
+        ("not-a-uuid", False, None),
+        ("", False, None),
+    ],
+)
+def test_parse_workspace_id(value, canonical, expected):
+    assert service.parse_workspace_id(value, canonical=canonical) == expected
+
+
+def test_parse_workspace_id_rejects_non_str_loudly():
+    """A non-str id is a caller bug: it raises instead of reading as "no
+    workspace", so the disabled check cannot fail open on it."""
+    with pytest.raises((TypeError, AttributeError)):
+        service.parse_workspace_id(uuid.uuid4())  # type: ignore[arg-type]
