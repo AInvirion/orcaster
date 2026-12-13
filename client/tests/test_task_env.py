@@ -15,6 +15,7 @@ from orcaster_worker.task_env import (
     render_names,
     warn_lowercase_proxy_mismatch,
     warn_missing_declared,
+    warn_reserved_env,
     warn_undeclared_proxy,
 )
 
@@ -185,7 +186,6 @@ def test_warn_missing_declared_silent_for_empty_list(caplog):
 
 
 def test_warn_missing_declared_denylisted_only_does_not_emit_new_message(caplog):
-    # build_scrubbed_base_env already warns about ORCH_*; the new warning is not duplicated.
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         result = warn_missing_declared(
             ["ORCH_API_KEY", "ORCH_NOT_IN_SOURCE"], task_id="12345", source=SRC
@@ -197,10 +197,12 @@ def test_warn_missing_declared_denylisted_only_does_not_emit_new_message(caplog)
 
 def test_denylisted_keeps_its_own_message_and_no_missing_warning(caplog):
     with caplog.at_level(logging.WARNING, logger=LOGGER):
-        build_scrubbed_base_env(["ORCH_API_KEY"], source=SRC)
+        warn_reserved_env(["ORCH_API_KEY"], task_id="12345")
         warn_missing_declared(["ORCH_API_KEY"], task_id="12345", source=SRC)
     messages = [r.getMessage() for r in caplog.records]
-    assert messages == ["task declared denylisted env var 'ORCH_API_KEY'; refusing to inject"]
+    assert messages == [
+        "task_id=12345 task declared denylisted env var 'ORCH_API_KEY'; refusing to inject"
+    ]
 
 
 def test_build_scrubbed_base_env_does_not_log_for_missing_names(caplog):
@@ -352,39 +354,37 @@ def test_warn_missing_declared_labels_the_id_as_task_id_in_every_message(caplog)
 def test_denylisted_entry_with_a_value_never_logs_the_value(caplog):
     # `--env ORCH_X=secret` (like `podman -e`): only the name reaches the log.
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
-        env = build_scrubbed_base_env(["ORCH_X=secret"], source=SRC)
+        warn_reserved_env(["ORCH_X=secret"], task_id="12345")
     assert [r.getMessage() for r in caplog.records] == [
-        "task declared denylisted env var 'ORCH_X'; refusing to inject"
+        "task_id=12345 task declared denylisted env var 'ORCH_X'; refusing to inject"
     ]
     assert "secret" not in caplog.text
     assert "ORCH_X=secret" not in caplog.text
-    assert "ORCH_X" not in env
-    assert "ORCH_X=secret" not in env
-    assert "secret" not in env.values()
 
 
-def test_denylisted_entry_with_a_value_is_not_injected_even_if_the_worker_has_the_name(caplog):
+def test_build_scrubbed_base_env_filters_denied_and_reserved_names_silently(caplog):
     src = {**SRC, "ORCH_X": "worker-side-value"}
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
-        env = build_scrubbed_base_env(["ORCH_X=secret"], source=src)
+        env = build_scrubbed_base_env(
+            ["ORCH_X=secret", "ORCH_bad\nname=secret", "HOME"],
+            source=src,
+            secrets={"HOME": "server-side-value"},
+        )
     assert "ORCH_X" not in env
     assert "ORCH_X=secret" not in env
+    assert "ORCH_bad\nname=secret" not in env
     assert "secret" not in env.values()
     assert "worker-side-value" not in env.values()
-    assert "secret" not in caplog.text
-    assert "worker-side-value" not in caplog.text
-    assert [r.getMessage() for r in caplog.records] == [
-        "task declared denylisted env var 'ORCH_X'; refusing to inject"
-    ]
+    assert env["HOME"] == SRC["HOME"]
+    assert caplog.records == []
 
 
 def test_denylisted_entry_without_a_value_keeps_logging_its_name(caplog):
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
-        env = build_scrubbed_base_env(["ORCH_FOO"], source=SRC)
+        warn_reserved_env(["ORCH_FOO"], task_id="12345")
     assert [r.getMessage() for r in caplog.records] == [
-        "task declared denylisted env var 'ORCH_FOO'; refusing to inject"
+        "task_id=12345 task declared denylisted env var 'ORCH_FOO'; refusing to inject"
     ]
-    assert "ORCH_FOO" not in env
 
 
 def test_denylisted_entry_whose_name_part_is_invalid_is_only_counted(caplog):
@@ -392,28 +392,25 @@ def test_denylisted_entry_whose_name_part_is_invalid_is_only_counted(caplog):
     # nothing of the entry is logged, only an aggregated warning with the count.
     declared = ["ORCH_X\nFORGED=secret", "ORCH_ X=secret"]
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
-        env = build_scrubbed_base_env(declared, source=SRC)
+        warn_reserved_env(declared, task_id="12345")
     assert [r.getMessage() for r in caplog.records] == [
-        "task declared 2 denylisted env entry(ies) that are not valid variable names "
+        "task_id=12345 task declared 2 denylisted env entry(ies) that are not valid variable names "
         "(text omitted); refusing to inject"
     ]
     assert "secret" not in caplog.text
     assert "FORGED" not in caplog.text
     assert "ORCH_X" not in caplog.text
-    for entry in declared:
-        assert entry not in env
-    assert "secret" not in env.values()
 
 
 def test_denylisted_valid_and_invalid_entries_log_the_name_and_one_aggregated_count(caplog):
     declared = ["ORCH_X=secret", "ORCH_A\nFORGED=secret", "ORCH_FOO", "ORCH_ B=secret"]
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
-        build_scrubbed_base_env(declared, source=SRC)
+        warn_reserved_env(declared, task_id="12345")
     messages = [r.getMessage() for r in caplog.records]
     assert messages == [
-        "task declared denylisted env var 'ORCH_X'; refusing to inject",
-        "task declared denylisted env var 'ORCH_FOO'; refusing to inject",
-        "task declared 2 denylisted env entry(ies) that are not valid variable names "
+        "task_id=12345 task declared denylisted env var 'ORCH_X'; refusing to inject",
+        "task_id=12345 task declared denylisted env var 'ORCH_FOO'; refusing to inject",
+        "task_id=12345 task declared 2 denylisted env entry(ies) that are not valid variable names "
         "(text omitted); refusing to inject",
     ]
     assert "secret" not in caplog.text
@@ -442,6 +439,34 @@ class _NamesOnly(dict):
 
     def items(self):
         raise AssertionError("the warning read the values of the secrets")
+
+
+def test_warn_reserved_env_uses_only_names_and_counts_invalid_secret_keys(caplog):
+    secrets = _NamesOnly({"HOME": SERVER_SECRET, "LD_BAD=inline-value": SERVER_SECRET})
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        warn_reserved_env([], task_id="12345", secrets=secrets)
+    assert [r.getMessage() for r in caplog.records] == [
+        "task_id=12345 server secret for reserved env var 'HOME' refused; worker value applies",
+        "task_id=12345 refused 1 server secret(s) with reserved env names that are not "
+        "listable (invalid or token-like; text omitted)",
+    ]
+
+
+def test_warn_reserved_env_lists_refused_secrets_in_sorted_order(caplog):
+    secrets = _NamesOnly({"LD_PRELOAD": SERVER_SECRET, "HOME": SERVER_SECRET})
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        warn_reserved_env([], task_id="12345", secrets=secrets)
+    assert [r.getMessage() for r in caplog.records] == [
+        "task_id=12345 server secret for reserved env var 'HOME' refused; worker value applies",
+        "task_id=12345 server secret for reserved env var 'LD_PRELOAD' refused; "
+        "worker value applies",
+    ]
+
+
+def test_warn_reserved_env_is_silent_in_legacy_mode(caplog):
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        warn_reserved_env(None, task_id="12345", secrets={"HOME": SERVER_SECRET})
+    assert caplog.records == []
 
 
 def test_missing_declared_names_counts_a_server_secret_as_present():

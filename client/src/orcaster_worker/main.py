@@ -1435,12 +1435,6 @@ async def _run_external(
             task.task_id,
             render_names(env_sources.ignored),
         )
-    if env_sources.refused_server:
-        log.warning(
-            "task_id=%s server secrets refused for reserved env names (worker value applies): %s",
-            task.task_id,
-            render_names(env_sources.refused_server),
-        )
 
     try:
         # Open the per-task egress window BEFORE ephemeral_venv:
