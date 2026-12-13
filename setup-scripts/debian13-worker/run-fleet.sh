@@ -35,16 +35,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # Same "-" convention as RUN_AS_WORKER: an empty value/test mock is respected.
 ENROLL_CHECK="${ENROLL_CHECK-worker_enrolled}"
 
-# Does worker N already have credentials issued by the server? Enrollment
-# persists state.json (worker_id/api_key) in the data volume: its presence
-# proves that registration really happened (the server issued the api_key),
-# that is, that the worker is already visible in the dashboard.
+# Does worker N hold a local identity? Enrollment persists state.json
+# (worker_id/api_key) in the data volume: its presence shows that registration
+# happened at some point. It is a LOCAL check only: it does not ask the server,
+# so a worker deleted or revoked there keeps its state.json and still passes
+# (it then gets 401 and restarts). Step 2/2 and the pre-flight report it as
+# "state.json present", never as "visible on the server".
 #
 # It requires BOTH keys with a non-empty value, the same rule the worker applies
 # on startup (client/src/orcaster_worker/state.py, `load`): with only one, or
 # with an empty value, the worker discards the file and asks for the token
 # again. That way "enrolled" means here the same as for the worker, and both
-# step 2/2 and the early credentials check in the loop use it.
+# step 2/2 and the credentials pre-flight use it.
 #
 # Only `grep -q`: the content of state.json (the api_key) is never printed.
 worker_enrolled() {
@@ -143,6 +145,53 @@ if [ -n "$WORKER_RO_MOUNTS" ]; then
     fi
 fi
 
+# Credentials pre-flight, BEFORE the loop and for the whole fleet. A worker with
+# no credential source can only crash-loop until the step 2/2 timeout. The
+# check used to run inside the loop, so in a mixed fleet every worker before
+# the first one without credentials had already been stopped and recreated
+# when the script aborted. Now it is all or nothing: every worker is checked
+# first, and the abort lists all of them without touching any.
+#
+# The worker accepts two sources only (client/src/orcaster_worker/main.py,
+# `ensure_credentials`): a state.json with worker_id and api_key in its volume,
+# or ORCH_ENROLLMENT_TOKEN. It never reads ORCH_API_KEY, so that line in env.N
+# is not a credential. The token is the one stamp_worker_env is about to write
+# (setup.env, or the previous one in env.N), so this reaches the same verdict
+# as reading the stamped file. state.json is probed ONLY when there is no
+# token, so podman is not touched when not needed; it goes through
+# $ENROLL_CHECK, the same probe (and the same test seam) as step 2/2.
+#
+# Compatibility guard: an env.N with ORCH_API_KEY but no token and no
+# state.json passed the old check. It cannot start either, but in this release
+# it only gets a warning and the run goes on, as before. A later release turns
+# it into the abort below (CHANGELOG).
+no_creds=""
+for i in $(seq 1 "$WORKER_COUNT"); do
+    env_file="$(worker_envfile "$i" "$CONFIG_DIR")"
+    if [ -n "$(effective_enrollment_token "$ORCH_ENROLLMENT_TOKEN" "$env_file")" ]; then
+        continue
+    fi
+    # shellcheck disable=SC2086 # intentional word-split of ENROLL_CHECK
+    if $ENROLL_CHECK "$i"; then
+        echo ">> Worker $i: no token, but state.json in $(worker_volume "$i") holds worker_id and api_key: reusing that identity (local check, not verified against the server)."
+    elif [ -f "$env_file" ] && grep -q '^ORCH_API_KEY=.\+$' "$env_file"; then
+        warn "Worker $i has only ORCH_API_KEY in $env_file, no token and no state.json
+    with worker_id and api_key in the volume $(worker_volume "$i"). The worker does not
+    read ORCH_API_KEY, so it will not start. Continuing as in earlier releases;
+    a later release aborts here. Mint a multi-use token and put it in setup.env."
+    else
+        no_creds="$no_creds
+    worker $i (volume $(worker_volume "$i"))"
+    fi
+done
+if [ -n "$no_creds" ]; then
+    die "These worker(s) have no credentials, no worker was touched:$no_creds
+    ORCH_ENROLLMENT_TOKEN is empty in setup.env, their env.N has no previous
+    token and their volume has no state.json with worker_id and api_key (or it
+    could not be read as $WORKER_USER). ORCH_API_KEY is not a credential: the
+    worker does not read it. Mint a multi-use token and put it in setup.env."
+fi
+
 printf "\n=== run-fleet · %s worker(s) · prefix '%s' ===\n" "$WORKER_COUNT" "$PREFIX"
 
 for i in $(seq 1 "$WORKER_COUNT"); do
@@ -182,34 +231,6 @@ for i in $(seq 1 "$WORKER_COUNT"); do
     if ! chown "root:$WORKER_USER" "$env_file" || ! chmod 0640 "$env_file"; then
         die "Could not set $env_file to 0640 root:$WORKER_USER.
     The worker runs as $WORKER_USER and reads it through the group: without this it does not start."
-    fi
-
-    # Without credentials (no token in setup.env, no previous ORCH_API_KEY/token
-    # in the .env, no state.json with worker_id/api_key in its volume) the
-    # container can only crash-loop until the step 2/2 timeout: abort here,
-    # early and with the cause, before starting anything.
-    #
-    # state.json is in the list: an already enrolled worker does not need a
-    # token, because `ensure_credentials` (client/src/orcaster_worker/
-    # main.py) loads its credentials from there and returns before looking at
-    # it. An empty token in setup.env was already covered: stamp_worker_env
-    # keeps the previous token of env.N. This branch covers an env.N with
-    # neither token nor api key (deleted, regenerated or with the token cleared
-    # by hand) and the volume still enrolled, which used to abort even though
-    # the worker would start fine. It is queried ONLY when the other two are
-    # missing, so podman is not touched when not needed. It goes through
-    # $ENROLL_CHECK, the same probe (and the same test seam) as step 2/2.
-    if ! grep -q '^ORCH_API_KEY=.\+$' "$env_file" && \
-       ! grep -q '^ORCH_ENROLLMENT_TOKEN=.\+$' "$env_file"; then
-        # shellcheck disable=SC2086 # intentional word-split of ENROLL_CHECK
-        if $ENROLL_CHECK "$i"; then
-            echo ">> Worker $i: no token or ORCH_API_KEY, but state.json in $(worker_volume "$i") already holds worker_id and api_key: reusing that identity."
-        else
-            die "Worker $i has no credentials: ORCH_ENROLLMENT_TOKEN is empty in setup.env,
-    $env_file has no previous ORCH_API_KEY/token and the volume $(worker_volume "$i")
-    has no state.json with worker_id and api_key (or it could not be read as $WORKER_USER).
-    Mint a multi-use token and put it in setup.env."
-        fi
     fi
 
     echo ">> Worker $i/$WORKER_COUNT ($name): up + autostart"
@@ -615,9 +636,10 @@ printf "\n=== 1/2 · Client deployment: %s container(s) started ===\n" "$WORKER_
 # --- Step 2/2: enrollment verification ----------------------------------------
 # "Started" is not "enrolled": with an expired or exhausted token the container
 # ends up in a crash loop and the deployment would look successful anyway. The
-# deployment is only complete when every worker has credentials from the server
-# (that is, it already appears in the dashboard). ENROLL_WAIT/ENROLL_POLL are
-# adjustable via setup.env.
+# deployment is only complete when every worker has a state.json with
+# worker_id and api_key. That is a LOCAL check: it does not ask the server, so a
+# worker revoked or deleted there still passes it, and the banner says so.
+# ENROLL_WAIT/ENROLL_POLL are adjustable via setup.env.
 : "${ENROLL_WAIT:=120}"
 : "${ENROLL_POLL:=5}"
 elapsed=0
@@ -637,4 +659,6 @@ while true; do
     elapsed=$((elapsed + ENROLL_POLL))
 done
 
-printf "\n=== 2/2 · Fleet enrolled: %s worker(s) visible on the server ===\n" "$WORKER_COUNT"
+printf "\n=== 2/2 · Fleet enrolled: %s worker(s) with state.json present (local check, not verified against the server) ===\n" "$WORKER_COUNT"
+echo ">> A worker revoked or deleted on the server keeps its state.json and passes this check."
+echo "   Confirm the fleet in the dashboard, or check: podman logs orcaster-worker-<N> (as the worker user)."

@@ -612,6 +612,19 @@ should_bootstrap() {
     fi
 }
 
+# The ORCH_ENROLLMENT_TOKEN that stamp_worker_env leaves in env_path: the
+# token passed in when it is non-empty, otherwise the previous one in the file
+# (first occurrence, same read as stamp_worker_env). Lets run-fleet.sh decide
+# whether a worker has a token BEFORE stamping or restarting anything. Prints
+# the token; callers only test it for emptiness and never echo it.
+effective_enrollment_token() {
+    local token="$1" env_path="$2"
+    if [ -z "$token" ] && [ -f "$env_path" ]; then
+        token="$(sed -n 's/^ORCH_ENROLLMENT_TOKEN=//p' "$env_path" | head -n1)"
+    fi
+    printf '%s' "$token"
+}
+
 # Writes a worker's env file. A previous ORCH_API_KEY is always preserved
 # (idempotent rerun on an already enrolled worker). ORCH_ENROLLMENT_TOKEN: the
 # token passed in wins if it is non-empty; the previous one from the .env only

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 03 — Worker configuration (base env in CONFIG_DIR, outside the checkout).
 # It is regenerated from setup.env, but PRESERVES ORCH_API_KEY and
-# ORCH_ENROLLMENT_TOKEN if they already had a value: that way a rerun does not
-# break an already enrolled worker. The operator places the token out-of-band.
+# ORCH_ENROLLMENT_TOKEN if they already had a value. Only the token is a
+# credential: an enrolled worker keeps its identity in state.json. The operator places the token out-of-band.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 need_root "$@"
@@ -29,7 +29,10 @@ stamp_worker_env "$CLIENT_ENV" "$ORCH_BASE_URL" "" "$ORCH_WORKER_NAME" "$EXTRA_E
 chown "root:$WORKER_USER" "$CLIENT_ENV"
 chmod 0640 "$CLIENT_ENV"
 
-if grep -q '^ORCH_ENROLLMENT_TOKEN=.\+$' "$CLIENT_ENV" || grep -q '^ORCH_API_KEY=.\+$' "$CLIENT_ENV"; then
+# Only the token counts: the worker never reads ORCH_API_KEY (its identity is
+# state.json in the data volume, or the token to enroll). stamp_worker_env still
+# preserves that line, but it is not a credential.
+if grep -q '^ORCH_ENROLLMENT_TOKEN=.\+$' "$CLIENT_ENV"; then
     ok "$CLIENT_ENV regenerated (credentials preserved)."
 else
     ok "$CLIENT_ENV written. ORCH_ENROLLMENT_TOKEN still has to be placed before 'make up client'."
