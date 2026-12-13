@@ -219,11 +219,13 @@ async def verify_registration(
             expected_rp_id=config.rp_id,
             expected_origin=config.origin,
         )
-    except (WebAuthnException, ValueError, RecursionError) as exc:
+    except (WebAuthnException, ValueError, LookupError, RecursionError) as exc:
         # Invalid attestation or a body that is not a credential (broken JSON,
         # `{}`, missing fields, invalid base64) = registration rejected with the
-        # generic `400`, not a `500`. Same as in login: type and
-        # truncated message, with %r; never the challenge or the body.
+        # generic `400`, not a `500`. `LookupError`: py_webauthn decodes the
+        # credential key without wrapping errors, so a key without `kty` or
+        # `crv` raises a bare `KeyError`. Same as in login: type and truncated
+        # message, with %r; never the challenge or the body.
         logger.warning(
             "passkey registration: attestation rejected: %s: %r",
             type(exc).__name__,

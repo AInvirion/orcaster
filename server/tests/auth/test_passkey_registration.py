@@ -120,6 +120,49 @@ async def test_registration_rejects_unusable_public_key(db_session, caplog, vari
     assert count.scalar_one() == 0
 
 
+# Keys that py_webauthn's own registration step fails to decode with a bare
+# `KeyError`, before `_check_public_key_usable` runs.
+_UNDECODABLE_KEYS = {
+    "missing_kty": cbor2.dumps({3: -7, -1: 1, -2: _KEY_MARKER.ljust(32), -3: _P256_GY}),
+    "ec2_missing_crv": cbor2.dumps({1: 2, 3: -7, -2: _KEY_MARKER.ljust(32), -3: _P256_GY}),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", sorted(_UNDECODABLE_KEYS))
+async def test_registration_rejects_undecodable_public_key(db_session, caplog, variant):
+    # Before the fix these escaped `verify_registration` as `KeyError` (500).
+    uid = await _make_user(db_session)
+    options_json, challenge_id = await begin_registration(
+        db_session, CFG, user_id=uid, user_name="Ada"
+    )
+    await db_session.commit()
+    device = _UnusableKeyDevice(_UNDECODABLE_KEYS[variant])
+    attestation = device.create(
+        {"publicKey": _to_soft_create_options(json.loads(options_json))}, CFG.origin
+    )
+
+    with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
+        cred = await complete_registration(
+            db_session,
+            CFG,
+            challenge_id=challenge_id,
+            user_id=uid,
+            response=_attestation_to_json(attestation),
+            label=None,
+        )
+    await db_session.commit()
+
+    assert cred is None
+    records = [r for r in caplog.records if r.name == "orcaster_server.auth.service.passkey"]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert "attestation rejected: KeyError" in records[0].getMessage()
+    assert _KEY_MARKER.decode() not in caplog.text
+    count = await db_session.execute(text("SELECT count(*) FROM passkey_credentials"))
+    assert count.scalar_one() == 0
+
+
 @pytest.mark.asyncio
 async def test_registration_options_require_discoverable_credential(db_session):
     """Login is usernameless, so the credential must be discoverable."""
