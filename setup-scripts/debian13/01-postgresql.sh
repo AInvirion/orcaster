@@ -77,7 +77,7 @@ fi
 
 # Smoke: local TCP connection with the real password (what asyncpg will use).
 if PGPASSWORD="$DB_PASSWORD" psql -h 127.0.0.1 -U "$DB_USER" -d "$DB_NAME" \
-        -tAc "SELECT 'pong'" 2>/dev/null | grep -q pong; then
+        -tAc "SELECT 'pong'" 2>/dev/null | grep pong >/dev/null; then
     ok "TCP connection 127.0.0.1:5432 verified for '$DB_USER'."
 else
     die "Could not connect to the DB over TCP. Check pg_hba.conf (scram/md5 on local host)."

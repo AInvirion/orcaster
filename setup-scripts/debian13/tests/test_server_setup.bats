@@ -1686,6 +1686,7 @@ CLIENT_IP_HEADER="X Bad{"'
 # The stubbed tests above never parse the Caddyfile. These run the real binary:
 # REAL_CADDY names it (default: caddy on PATH). Without one they skip, unless
 # ORCASTER_REQUIRE_REAL_CADDY=1 (CI), which turns the absence into a failure.
+# CI can use CADDY_VALIDATION_IMAGE to run validate in the official container.
 # The integration tests also need the server virtualenv for the probe app:
 # ORCASTER_SERVER_PYTHON, default server/.venv/bin/python of this checkout.
 
@@ -1780,26 +1781,46 @@ via_edge() {  # $@=extra curl arguments
     curl -fsS "$@" "http://127.0.0.1:${CADDY_PORT}/auth/login/begin"
 }
 
+validate_rendered_caddyfile() {
+    if [ -n "${CADDY_VALIDATION_IMAGE:-}" ]; then
+        run docker run --rm --network none \
+            --mount "type=bind,src=$CADDYFILE_OVERRIDE,dst=/etc/caddy/Caddyfile,readonly" \
+            "$CADDY_VALIDATION_IMAGE" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+    else
+        run "$REAL_CADDY" validate --config "$CADDYFILE_OVERRIDE" --adapter caddyfile
+    fi
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "06-caddy: real caddy validate accepts the default and the trust chain Caddyfiles" {
     real_caddy_or_skip
     run_06 ''
     [ "$rc" -eq 0 ] || { cat "$STUB_DIR/err"; return 1; }
-    run "$REAL_CADDY" validate --config "$CADDYFILE_OVERRIDE" --adapter caddyfile
-    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(caddy_max_sizes)" = "218103808 33554432 4194304" ]
+    validate_rendered_caddyfile
 
     rm -rf "$BATS_TEST_TMPDIR/stubs" "$BATS_TEST_TMPDIR/etc" "$BATS_TEST_TMPDIR/home"
     run_06 'TRUSTED_PROXY_RANGES="203.0.113.0/24 2001:db8::/32 198.51.100.7"'
     [ "$rc" -eq 0 ] || { cat "$STUB_DIR/err"; return 1; }
     grep -Fq 'trusted_proxies_strict' "$CADDYFILE_OVERRIDE"
-    run "$REAL_CADDY" validate --config "$CADDYFILE_OVERRIDE" --adapter caddyfile
-    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    validate_rendered_caddyfile
 
     rm -rf "$BATS_TEST_TMPDIR/stubs" "$BATS_TEST_TMPDIR/etc" "$BATS_TEST_TMPDIR/home"
     run_06 'TRUSTED_PROXY_RANGES="203.0.113.0/24"
 CLIENT_IP_HEADER="CF-Connecting-IP"'
     [ "$rc" -eq 0 ] || { cat "$STUB_DIR/err"; return 1; }
-    run "$REAL_CADDY" validate --config "$CADDYFILE_OVERRIDE" --adapter caddyfile
-    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    validate_rendered_caddyfile
+}
+
+@test "06-caddy: real caddy validate accepts custom body limits" {
+    real_caddy_or_skip
+    run_06 'MAX_REQUEST_BODY_BYTES="8388608"
+MAX_OUTPUT_BODY_BYTES="1048576"
+ARTIFACT_UPLOAD_OVERHEAD_BYTES="1048576"
+ARTIFACT_MAX_FILE_BYTES="524288000"'
+    [ "$rc" -eq 0 ] || { cat "$STUB_DIR/err"; return 1; }
+    [ "$(caddy_max_sizes)" = "525336576 1048576 8388608" ]
+    validate_rendered_caddyfile
 }
 
 @test "06-caddy: through real caddy and a trusted edge the app keys the real client, not the leftmost value" {

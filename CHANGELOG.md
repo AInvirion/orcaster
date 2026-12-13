@@ -16,6 +16,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   the others see only their produced count and the sync status file is not
   read for them. Empty (the default) keeps the current behavior. (#66)
 
+- CI runs ShellCheck on the Debian 13 server and worker setup scripts and
+  validates Caddyfiles rendered with default and custom body limits using a
+  digest-pinned official Caddy image. (#45)
+
 ### Fixed
 
 - Removed Python and Starlette warnings from migration 0046 and task upload

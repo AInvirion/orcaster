@@ -37,6 +37,7 @@ ENV_FILE="$CONFIG_DIR/setup.env"
 # ETC_SETUP_ENV_FILE together with it.
 # shellcheck disable=SC2034 # read by 05-smoke-test.sh and run-all-worker.sh
 MAKE_CFG=""
+# shellcheck disable=SC2034 # read by 05-smoke-test.sh and run-all-worker.sh
 [ "${CONFIG_DIR%/}" = /etc/orcaster ] || MAKE_CFG=" CONFIG_DIR=$CONFIG_DIR ETC_SETUP_ENV_FILE=$ENV_FILE"
 
 # Worker image tag. It MUST match the WORKER_IMAGE default of the root Makefile:

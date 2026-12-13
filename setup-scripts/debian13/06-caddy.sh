@@ -30,9 +30,11 @@ fi
 # Early warning if the DNS does not point here yet (does not abort: it may still propagate).
 if command -v dig >/dev/null 2>&1; then
     resolved="$(dig +short "$DOMAIN" | tail -n1 || true)"
-    [ -n "$resolved" ] \
-        && log "DNS of $DOMAIN → $resolved" \
-        || warn "dig does not resolve $DOMAIN yet. Caddy will retry ACME until it propagates."
+    if [ -n "$resolved" ]; then
+        log "DNS of $DOMAIN → $resolved"
+    else
+        warn "dig does not resolve $DOMAIN yet. Caddy will retry ACME until it propagates."
+    fi
 fi
 
 # Body limits: the same numbers as the app (server/orcaster_server/config.py); the

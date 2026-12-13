@@ -584,7 +584,9 @@ load_env() {
 
     # Derived paths, stable across reruns.
     SECRETS_DIR="$INSTALL_DIR/secrets"
+    # shellcheck disable=SC2034 # read by 03-app-install.sh
     ED25519_PRIV="$SECRETS_DIR/ed25519.pem"
+    # shellcheck disable=SC2034 # read by 03-app-install.sh
     ED25519_PUB="$SECRETS_DIR/ed25519.pub"
     SERVER_DIR="$INSTALL_DIR/server"
     SERVER_ENV="$SERVER_DIR/.env"
