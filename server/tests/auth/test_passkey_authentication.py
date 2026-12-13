@@ -270,6 +270,29 @@ _UNUSABLE_STORED_KEYS = {
     "unsupported_curve": cbor2.dumps(
         {1: 2, 3: -7, -1: 99, -2: _STORED_KEY_MARKER.ljust(32, b"x"), -3: b"\x02" * 32}
     ),
+    # CBOR map without the kty entry at all: KeyError inside the library.
+    "missing_key_type": cbor2.dumps({3: -7, -2: _STORED_KEY_MARKER}),
+    # Empty column: IndexError inside the library.
+    "empty": b"",
+    # Bytes that are not CBOR: InvalidCBORData.
+    "not_cbor": b"\xff" + _STORED_KEY_MARKER,
+    # P-256 point that is not on the curve: ValueError from cryptography.
+    "off_curve_point": cbor2.dumps(
+        {1: 2, 3: -7, -1: 1, -2: _STORED_KEY_MARKER.ljust(32, b"x"), -3: b"\x02" * 32}
+    ),
+    # Valid P-256 point with the EdDSA alg: UnsupportedAlgorithm at signature time.
+    "ec2_with_eddsa_alg": cbor2.dumps(
+        {
+            1: 2,
+            3: -8,
+            -1: 1,
+            -2: bytes.fromhex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+            -3: bytes.fromhex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+            -4: _STORED_KEY_MARKER,
+        }
+    ),
+    # OKP key with an ECDSA alg: UnsupportedPublicKey.
+    "okp_with_ecdsa_alg": cbor2.dumps({1: 1, 3: -7, -1: 6, -2: _STORED_KEY_MARKER.ljust(32)}),
 }
 
 
@@ -297,6 +320,12 @@ def _assert_single_stored_key_error(records, exc_name: str) -> None:
         ("no_key_type", "InvalidPublicKeyStructure"),
         ("unsupported_key_type", "UnsupportedPublicKeyType"),
         ("unsupported_curve", "UnsupportedEC2Curve"),
+        ("missing_key_type", "KeyError"),
+        ("empty", "IndexError"),
+        ("not_cbor", "InvalidCBORData"),
+        ("off_curve_point", "ValueError"),
+        ("ec2_with_eddsa_alg", "UnsupportedAlgorithm"),
+        ("okp_with_ecdsa_alg", "UnsupportedPublicKey"),
     ],
 )
 async def test_unusable_stored_key_logs_error_with_db_ids(db_session, caplog, variant, exc_name):
@@ -322,10 +351,22 @@ async def test_unusable_stored_key_logs_error_with_db_ids(db_session, caplog, va
 
 
 @pytest.mark.asyncio
-async def test_login_complete_unusable_stored_key_is_401(app_client, db_session, caplog):
+@pytest.mark.parametrize(
+    ("variant", "exc_name"),
+    [
+        ("no_key_type", "InvalidPublicKeyStructure"),
+        # These raised outside WebAuthnException and ended in a 500.
+        ("missing_key_type", "KeyError"),
+        ("empty", "IndexError"),
+        ("off_curve_point", "ValueError"),
+    ],
+)
+async def test_login_complete_unusable_stored_key_is_401(
+    app_client, db_session, caplog, variant, exc_name
+):
     device = SoftWebauthnDevice()
     await _register(db_session, device)
-    await _corrupt_stored_key(db_session, _UNUSABLE_STORED_KEYS["no_key_type"])
+    await _corrupt_stored_key(db_session, _UNUSABLE_STORED_KEYS[variant])
 
     begin = await app_client.post("/auth/login/begin")
     assert begin.status_code == 200
@@ -342,8 +383,9 @@ async def test_login_complete_unusable_stored_key_is_401(app_client, db_session,
         res = await _post_complete(app, cid, _assertion_to_json(assertion).encode())
 
     assert res.status_code == 401
+    assert res.json() == {"ok": False}
     assert "session=" not in res.headers.get("set-cookie", "")
-    _assert_single_stored_key_error(_passkey_records(caplog), "InvalidPublicKeyStructure")
+    _assert_single_stored_key_error(_passkey_records(caplog), exc_name)
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,14 @@ This project versions the system as a whole (server + client + CLI) under a sing
   that the PAT owner stays readable after `require_pat_workspace` commits
   through the production session factory. (#54, #175)
 
+- Passkey registration rejects a credential whose public key cannot verify a
+  login (unknown curve, point off the curve, or an `alg` that does not fit the
+  key type) with `400`, before anything is written. At login, a stored key that
+  cannot be used now always gives the generic `401` and one ERROR line with the
+  credential and user ids and the error class, instead of a `500` for keys that
+  failed outside py_webauthn's own errors (missing key type, empty column, bad
+  point). (#165, #166)
+
 ## [2.0.6] - 2026-12-13
 
 ### Fixed
