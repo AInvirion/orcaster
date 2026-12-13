@@ -7,6 +7,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+## [2.0.5] - 2026-12-13
+
 ### Added
 
 - The dashboard artifact indicator no longer has to show the server-wide
