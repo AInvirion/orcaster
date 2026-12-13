@@ -1151,3 +1151,72 @@ async def test_join_with_positive_and_negative_infinity_expiry(app_client: Async
     assert live_resp.headers["location"] == "/admin/"
     assert await _role(ws_live, user_id) == "member"
     assert await _accepted_by(live_token) == user_id
+
+
+# ---------------------------------------------------------------------------
+# Issue #38 — a legacy `workspace:<uuid>` label without a resolved description
+# still gets a neutral target line, never the raw label.
+# ---------------------------------------------------------------------------
+
+_NEUTRAL_TARGET = "Invitation for: a workspace"
+
+
+def _assert_neutral_target(body: str, ws: str) -> None:
+    assert _invite_target_text(body) == _NEUTRAL_TARGET
+    assert not re.search(r"workspace:\s*[0-9a-f]{8}-[0-9a-f]{4}-", body, re.IGNORECASE)
+    assert ws not in body
+    assert _NEUTRAL_LINE not in body
+
+
+async def _describe_none(db, inv) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("describe", [None, _describe_none], ids=["no-hook", "hook-returns-none"])
+async def test_accept_page_legacy_label_without_description_shows_neutral_target(
+    app_client: AsyncClient, describe
+) -> None:
+    from fastapi import FastAPI
+
+    from orcaster_server.auth.factory import make_auth
+    from orcaster_server.auth.models import AuthBase
+
+    cfg = AuthConfig(
+        rp_id="test", rp_name="Test", origin="http://test", describe_invitation=describe
+    )
+    host = FastAPI()
+    host.include_router(make_auth(AuthBase, cfg).router)
+    ws = await _create_workspace(_REAL_WS_NAME)
+    token = await _invite_with_label(ws, f"workspace:{ws}")
+
+    async with AsyncClient(transport=ASGITransport(app=host), base_url="http://test") as client:
+        resp = await client.get(f"/auth/accept/{token}")
+
+    assert resp.status_code == 200
+    _assert_neutral_target(resp.text, ws)
+    assert _REAL_WS_NAME not in resp.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_payload",
+    [
+        pytest.param(lambda ws: {"role": "member"}, id="missing-workspace-id"),
+        pytest.param(lambda ws: {"workspace_id": ws, "role": "admin"}, id="unknown-role"),
+        pytest.param(
+            lambda ws: {"workspace_id": str(uuid.uuid4()), "role": "member"},
+            id="unknown-workspace",
+        ),
+    ],
+)
+async def test_accept_page_legacy_label_with_unresolved_payload_shows_neutral_target(
+    app_client: AsyncClient, make_payload
+) -> None:
+    ws = await _create_workspace(_REAL_WS_NAME)
+    token = await _invite_with_raw_payload(make_payload(ws), f"workspace:{ws}")
+
+    resp = await app_client.get(f"/auth/accept/{token}")
+
+    assert resp.status_code == 200
+    _assert_neutral_target(resp.text, ws)

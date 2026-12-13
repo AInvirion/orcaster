@@ -243,9 +243,13 @@ def build_router(
             description = None
         label = None if withheld else inv.label
         # Old invitations store `workspace:<uuid>` as label: it is not text
-        # for people, so it is not shown (nor used as a name).
+        # for people, so it is not shown (nor used as a name). Without a
+        # resolved description the page still needs a target line, so it shows
+        # a neutral one instead of none (issue #38).
+        neutral_target = False
         if label is not None and _is_placeholder_name(label):
             label = None
+            neutral_target = description is None
         return _TEMPLATES.TemplateResponse(
             request,
             "accept_invite.html",
@@ -255,6 +259,7 @@ def build_router(
                 "token": token,
                 "label": label,
                 "description": description,
+                "neutral_target": neutral_target,
                 "logged_in": user is not None,
                 # With a session, the page offers to join as the current user.
                 # Users created before the fix may be named `workspace:<uuid>`:

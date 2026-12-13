@@ -14,7 +14,8 @@
     <h1>Join</h1>
     {% if withheld %}<p id="invite-withheld">This invitation is no longer valid. Ask for a new link.</p>
     {% elif description %}<p id="invite-target">Invitation for: {{ description }}</p>
-    {% elif label %}<p id="invite-target">Invitation for: {{ label }}</p>{% endif %}
+    {% elif label %}<p id="invite-target">Invitation for: {{ label }}</p>
+    {% elif neutral_target %}<p id="invite-target">Invitation for: a workspace</p>{% endif %}
     {% if logged_in %}
     <form method="post" action="/auth/accept/{{ token }}/join">
       <button type="submit">{% if display_name %}Join as {{ display_name }}{% else %}Join with your current account{% endif %}</button>
