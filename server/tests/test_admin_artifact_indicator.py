@@ -284,3 +284,145 @@ async def test_topbar_not_rendered_with_default_suffix(
     r = await authed_admin_client.get("/admin/")
     assert r.status_code == 200
     assert 'id="artifact-indicator"' not in r.text
+
+
+# --- Scoping of the sync status by workspace (ARTIFACT_INDICATOR_SYNC_WORKSPACES) ---
+
+
+def _write_status(tmp_path) -> str:
+    import json
+
+    status = tmp_path / "sync_status.json"
+    status.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "uploaded_total": 5923,
+                "by_source": {"primary": 5923},
+                "commit_sha": "6a72bcd",
+                "pushed_at": "2026-06-26T15:30:00Z",
+            }
+        )
+    )
+    return str(status)
+
+
+def _assert_sync_shown(body: str) -> None:
+    assert "5,923" in body
+    assert "6a72bcd" in body
+    assert "2026-06-26T15:30:00" in body
+
+
+def _assert_sync_hidden(body: str) -> None:
+    assert "uploaded" not in body.lower()
+    assert "5,923" not in body and "5923" not in body
+    assert "6a72bcd" not in body
+    assert "2026-06-26" not in body
+
+
+async def _workspace_with_client(prefix: str) -> tuple[str, AsyncClient]:
+    from tests.test_admin_enforcement import _make_authed_client_for_workspace
+
+    slug = f"{prefix}-{uuid.uuid4().hex[:8]}"
+    ws_id = await _create_workspace(prefix.upper(), slug)
+    return slug, await _make_authed_client_for_workspace(ws_id)
+
+
+@pytest.mark.asyncio
+async def test_sync_scope_empty_shows_status_in_every_workspace(
+    authed_admin_client: AsyncClient, migrated_db_url: str, monkeypatch, tmp_path
+) -> None:
+    """Empty setting (default) => today's behavior: every workspace sees the status."""
+    from orcaster_server.config import settings as app_settings
+
+    monkeypatch.setattr(
+        app_settings, "artifact_indicator_sync_status_path", _write_status(tmp_path)
+    )
+    monkeypatch.setattr(app_settings, "artifact_indicator_sync_workspaces", "")
+
+    r = await authed_admin_client.get("/admin/artifact-indicator", headers={"HX-Request": "true"})
+    assert r.status_code == 200, r.text
+    _assert_sync_shown(r.text)
+
+    _, client_b = await _workspace_with_client("ws-scope-empty")
+    try:
+        rb = await client_b.get("/admin/artifact-indicator")
+    finally:
+        await client_b.aclose()
+    assert rb.status_code == 200, rb.text
+    _assert_sync_shown(rb.text)
+
+
+@pytest.mark.asyncio
+async def test_sync_scope_listed_workspace_sees_status(
+    authed_admin_client: AsyncClient, migrated_db_url: str, monkeypatch, tmp_path
+) -> None:
+    """A member of a listed workspace sees uploaded and the sync detail."""
+    from orcaster_server.config import settings as app_settings
+
+    slug_a, client_a = await _workspace_with_client("ws-scope-a")
+    monkeypatch.setattr(
+        app_settings, "artifact_indicator_sync_status_path", _write_status(tmp_path)
+    )
+    monkeypatch.setattr(app_settings, "artifact_indicator_sync_workspaces", slug_a)
+    try:
+        r = await client_a.get("/admin/artifact-indicator")
+    finally:
+        await client_a.aclose()
+    assert r.status_code == 200, r.text
+    _assert_sync_shown(r.text)
+
+
+@pytest.mark.asyncio
+async def test_sync_scope_unlisted_workspace_sees_only_produced(
+    authed_admin_client: AsyncClient, migrated_db_url: str, monkeypatch, tmp_path
+) -> None:
+    """A member of an unlisted workspace sees only produced, and the status file
+    is not read at all."""
+    from orcaster_server.api import admin_ui
+    from orcaster_server.config import settings as app_settings
+
+    slug_a, client_a = await _workspace_with_client("ws-scope-only")
+    await client_a.aclose()
+    eid = await _seed_completed_execution(authed_admin_client, migrated_db_url, "fp-scope-b")
+    await _insert_artifact(migrated_db_url, eid, "mb.report.json", "s1", "application/json", 10)
+    monkeypatch.setattr(
+        app_settings, "artifact_indicator_sync_status_path", _write_status(tmp_path)
+    )
+    monkeypatch.setattr(app_settings, "artifact_indicator_sync_workspaces", slug_a)
+
+    def _must_not_read(path: str):
+        raise AssertionError(f"sync status read for an unlisted workspace: {path}")
+
+    monkeypatch.setattr(admin_ui, "read_sync_status", _must_not_read)
+
+    r = await authed_admin_client.get("/admin/artifact-indicator", headers={"HX-Request": "true"})
+    assert r.status_code == 200, r.text
+    assert 'tele-num">1<' in r.text
+    _assert_sync_hidden(r.text)
+
+
+@pytest.mark.asyncio
+async def test_sync_scope_tolerates_unknown_slugs_and_spaces(
+    authed_admin_client: AsyncClient, migrated_db_url: str, monkeypatch, tmp_path
+) -> None:
+    """Unknown slugs, extra spaces and empty entries do not cause an error."""
+    from orcaster_server.config import settings as app_settings
+
+    slug_a, client_a = await _workspace_with_client("ws-scope-sp")
+    monkeypatch.setattr(
+        app_settings, "artifact_indicator_sync_status_path", _write_status(tmp_path)
+    )
+    monkeypatch.setattr(
+        app_settings, "artifact_indicator_sync_workspaces", f"  no-such-ws , ,{slug_a}  ,"
+    )
+    try:
+        ra = await client_a.get("/admin/artifact-indicator")
+    finally:
+        await client_a.aclose()
+    assert ra.status_code == 200, ra.text
+    _assert_sync_shown(ra.text)
+
+    rb = await authed_admin_client.get("/admin/artifact-indicator", headers={"HX-Request": "true"})
+    assert rb.status_code == 200, rb.text
+    _assert_sync_hidden(rb.text)
