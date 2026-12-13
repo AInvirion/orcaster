@@ -74,11 +74,12 @@ async def test_control_op_unknown_worker_returns_404(authed_admin_client: AsyncC
 async def test_control_op_worker_receives_task_via_poll(
     authed_admin_client: AsyncClient, migrated_db_url: str
 ) -> None:
-    """The push task created by control-op is delivered to the worker via /poll."""
+    """A control-op at both task_env limits is delivered to the worker via /poll."""
     wid, key = await _register(authed_admin_client)
+    payload = {"task_env": ["A" * 128, *(f"VAR_{i}" for i in range(255))]}
     resp = await authed_admin_client.post(
         f"/admin/workers/{wid}/control-op",
-        json={"control_op": "__reload_config__", "payload": {}},
+        json={"control_op": "__reload_config__", "payload": payload},
     )
     assert resp.status_code == 200
 
@@ -91,3 +92,4 @@ async def test_control_op_worker_receives_task_via_poll(
     assert body["task"] is not None
     assert body["task"]["command"] == "__reload_config__"
     assert body["task"]["delivery_mode"] == "push"
+    assert body["task"]["payload"] == payload

@@ -16,8 +16,11 @@ returned unchanged; forking it does validate again.
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 import uuid
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -25,17 +28,28 @@ from httpx import AsyncClient, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from orcaster_server.env_names import (
+    TASK_ENV_MAX_ENTRIES,
+    TASK_ENV_NAME_MAX_LEN,
+    validate_task_env_entries,
+)
 from tests.conftest import mint_pat_via_app, mint_token_via_app
 
 # Distinctive marker: it must not appear in ANY byte of the 422 response.
 MARK = "SECRETMARK123"
 
 ROUTES = ["admin_create", "api_create", "admin_fork", "api_fork"]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 CREDENTIAL_MSG = (
     "payload.task_env[{i}] looks like a credential (known token prefix), not a variable "
     "name; declare the variable name only"
 )
+OVER_LIMIT_ENV = [
+    ([f"{MARK}_{i}" for i in range(257)], "payload.task_env may have at most 256 entries"),
+    (["OK", MARK.ljust(129, "A")], "payload.task_env[1] exceeds the 128-character name limit"),
+]
+OVER_LIMIT_IDS = ["count", "name-length"]
 
 REGISTER = {
     "hostname": "w",
@@ -129,6 +143,91 @@ def _assert_no_echo(resp: Response, *fragments: str) -> None:
         assert "ctx" not in err, err
     for fragment in fragments:
         assert fragment not in resp.text
+
+
+def test_task_env_bounds_match_cli() -> None:
+    go_source = (REPO_ROOT / "orcaster" / "cmd" / "task.go").read_text(encoding="utf-8")
+    for name, limit in (
+        ("taskEnvMaxEntries", TASK_ENV_MAX_ENTRIES),
+        ("taskEnvNameMaxLen", TASK_ENV_NAME_MAX_LEN),
+    ):
+        declaration = re.search(rf"(?m)^[ \t]*{name}[ \t]*=[ \t]*([0-9]+)[ \t]*$", go_source)
+        assert declaration is not None, f"missing Go constant {name}"
+        assert int(declaration[1]) == limit, name
+
+
+def test_task_env_checks_token_prefix_before_name_length() -> None:
+    entry = f"ghp_{MARK}".ljust(129, "A")
+    with pytest.raises(ValueError) as exc:
+        validate_task_env_entries(["OK", entry], field="payload.task_env")
+    assert str(exc.value) == CREDENTIAL_MSG.format(i=1)
+
+
+def test_task_env_checks_count_before_entries() -> None:
+    entries = ["NAME=value", *(f"VAR_{i}" for i in range(256))]
+    with pytest.raises(ValueError) as exc:
+        validate_task_env_entries(entries, field="payload.task_env")
+    assert str(exc.value) == "payload.task_env may have at most 256 entries"
+
+
+def _is_orm_task_insert(node: ast.AST) -> bool:
+    """`Task(...)` or `insert(Task)` / `insert(tasks)` bypass the SQL-string audit."""
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+    if name == "Task":
+        return True
+    if name == "insert" and node.args:
+        target = node.args[0]
+        target_name = target.id if isinstance(target, ast.Name) else getattr(target, "attr", None)
+        return target_name in {"Task", "tasks"}
+    return False
+
+
+def test_no_orm_task_inserts_bypass_the_audit() -> None:
+    """New rows go through audited SQL; an ORM insert would skip the audit below."""
+    package = REPO_ROOT / "server" / "orcaster_server"
+    found = [
+        f"{path.relative_to(package).as_posix()}:{node.lineno}"
+        for path in package.rglob("*.py")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if _is_orm_task_insert(node)
+    ]
+    assert found == []
+
+
+def test_task_insert_sites_have_audited_task_env_validation() -> None:
+    """Review the validation path whenever a task insert is added or moved."""
+    package = REPO_ROOT / "server" / "orcaster_server"
+    insert = re.compile(r'\bINSERT\s+INTO\s+(?:"?\w+"?\s*\.\s*)?"?tasks\b', re.IGNORECASE)
+    sites = []
+    for path in package.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for statement in tree.body:
+            for node in ast.walk(statement):
+                if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                    continue
+                for _ in insert.finditer(node.value):
+                    match statement:
+                        case ast.Assign(targets=[ast.Name(id=name)]) | ast.FunctionDef(name=name):
+                            site = name
+                        case _:
+                            site = f"line {node.lineno}"
+                    sites.append((path.relative_to(package).as_posix(), site))
+
+    assert sorted(sites) == sorted(
+        [
+            # _create_task receives an AdminCreateTaskRequest from create and both forks.
+            ("api/admin_tasks.py", "_SQL_INSERT_TASK_COUNT"),
+            ("api/admin_tasks.py", "_SQL_INSERT_TASK_ALL_AVAILABLE"),
+            # Each worker push route validates through its own request model.
+            ("api/admin_tasks.py", "_SQL_INSERT_CONTROL_OP_TASK"),
+            ("api/admin_workers.py", "_SQL_INSERT_PUSH_TASK_UNSIGNED"),
+            # This historical migration copies already stored worker command payloads.
+            ("migrations/versions/0008_data_migrate_worker_commands.py", "upgrade"),
+        ]
+    )
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -246,6 +345,18 @@ async def test_only_command_exit_code_is_classified_as_outcome(
 
 
 # --- the four creation routes -----------------------------------------------
+
+
+@pytest.mark.parametrize("route", ["admin_create", "admin_fork"])
+@pytest.mark.parametrize(("task_env", "message"), OVER_LIMIT_ENV, ids=OVER_LIMIT_IDS)
+async def test_admin_task_env_over_bounds_is_422_without_inserting(
+    authed_admin_client: AsyncClient, route: str, task_env: list[str], message: str
+) -> None:
+    before = await _task_count()
+    resp = await _submit(authed_admin_client, route, task_env)
+    _assert_no_echo(resp, MARK)
+    assert message in resp.json()["detail"][0]["msg"]
+    assert await _task_count() == before + (1 if route == "admin_fork" else 0)
 
 
 @pytest.mark.asyncio
@@ -551,6 +662,21 @@ async def test_legacy_row_is_still_read_unchanged(
     assert await _stored_payload(task_id) == legacy
 
 
+async def _poll_task(client: AsyncClient) -> dict:
+    reg = await client.post(
+        "/v1/workers/register", json={**REGISTER, "enrollment_token": await mint_token_via_app()}
+    )
+    assert reg.status_code == 200, reg.text
+    worker_id, api_key = reg.json()["worker_id"], reg.json()["api_key"]
+    poll = await client.post(
+        f"/v1/workers/{worker_id}/poll", headers={"X-API-Key": api_key}, json={"status": "idle"}
+    )
+    assert poll.status_code == 200, poll.text
+    task = poll.json()["task"]
+    assert task is not None
+    return task
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy", LEGACY_PAYLOADS, ids=LEGACY_IDS)
 async def test_legacy_row_is_still_served_by_poll_unchanged(
@@ -559,48 +685,53 @@ async def test_legacy_row_is_still_served_by_poll_unchanged(
     task_id = await _create_valid(authed_admin_client, payload={"commands": ["echo hi"]})
     await _overwrite_payload(task_id, legacy)
 
-    reg = await authed_admin_client.post(
-        "/v1/workers/register", json={**REGISTER, "enrollment_token": await mint_token_via_app()}
-    )
-    assert reg.status_code == 200, reg.text
-    worker_id, api_key = reg.json()["worker_id"], reg.json()["api_key"]
-    poll = await authed_admin_client.post(
-        f"/v1/workers/{worker_id}/poll", headers={"X-API-Key": api_key}, json={"status": "idle"}
-    )
-    assert poll.status_code == 200, poll.text
-    task = poll.json()["task"]
-    assert task is not None and task["task_id"] == task_id
+    task = await _poll_task(authed_admin_client)
+    assert task["task_id"] == task_id
     assert task["payload"] == legacy
     assert task["secrets"] == {}
 
 
 @pytest.mark.asyncio
-async def test_fork_of_a_legacy_row_with_an_invalid_entry_is_now_422(
-    authed_admin_client: AsyncClient,
+@pytest.mark.parametrize(
+    ("task_env", "message"),
+    [
+        (
+            ["OK", f"API_TOKEN={MARK}"],
+            "payload.task_env[1] is not a valid environment variable name",
+        ),
+        *OVER_LIMIT_ENV,
+    ],
+    ids=["invalid-name", *OVER_LIMIT_IDS],
+)
+async def test_invalid_legacy_task_env_is_delivered_and_requires_a_fork_override(
+    authed_admin_client: AsyncClient, task_env: list[str], message: str
 ) -> None:
-    """Accepted behavior change: forking is creating, so it validates again.
-
-    The fork inherits the parent's stored `task_env`; if it carries an invalid entry
-    the fork answers 422 with the index (and without the entry). Editing the entry in
-    the fork's override unblocks it.
-    """
-    legacy = {"commands": ["echo hi"], "task_env": ["OK", f"API_TOKEN={MARK}"]}
+    legacy = {"commands": ["echo hi"], "task_env": task_env}
     parent_id = await _create_valid(authed_admin_client, payload={"commands": ["echo hi"]})
     await _overwrite_payload(parent_id, legacy)
 
+    task = await _poll_task(authed_admin_client)
+    assert task["task_id"] == parent_id
+    assert task["payload"] == legacy
+
     token, _ = await mint_pat_via_app()
+    before = await _task_count()
     resp = await authed_admin_client.post(
         f"/api/v1/tasks/{parent_id}/fork", headers=_bearer(token), json={}
     )
     _assert_no_echo(resp, MARK)
-    assert "payload.task_env[1] is not a valid environment variable name" in resp.text
+    assert message in resp.json()["detail"][0]["msg"]
+    assert await _task_count() == before
 
+    replacement = ["OK", "API_TOKEN"]
     fixed = await authed_admin_client.post(
         f"/api/v1/tasks/{parent_id}/fork",
         headers=_bearer(token),
-        json={"payload": {"task_env": ["OK", "API_TOKEN"]}},
+        json={"payload": {"task_env": replacement}},
     )
     assert fixed.status_code == 201, fixed.text
+    assert (await _stored_payload(fixed.json()["task_id"]))["task_env"] == replacement
+    assert await _stored_payload(parent_id) == legacy
 
 
 @pytest.mark.asyncio

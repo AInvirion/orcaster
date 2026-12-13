@@ -29,6 +29,7 @@ from tests.conftest import mint_token_via_app
 
 # Distinctive marker: it must not appear in ANY byte of the 422 response.
 MARK = "hf_abc123"
+OVERSIZE_MARK = "OVERSIZEMARK"
 
 ROUTES = ["command", "control-op"]
 
@@ -122,8 +123,26 @@ def _assert_no_echo(resp: Response, *fragments: str) -> None:
         (["A B"], "payload.task_env[0] is not a valid environment variable name"),
         ("x", "payload.task_env must be a list of strings"),
         ([1], "payload.task_env[0] must be a string"),
+        (
+            [f"{OVERSIZE_MARK}_{i}" for i in range(257)],
+            "payload.task_env may have at most 256 entries",
+        ),
+        (
+            [OVERSIZE_MARK.ljust(129, "A")],
+            "payload.task_env[0] exceeds the 128-character name limit",
+        ),
     ],
-    ids=["name-eq-value", "hf-prefix", "ghp-prefix", "orch", "space", "not-a-list", "not-str"],
+    ids=[
+        "name-eq-value",
+        "hf-prefix",
+        "ghp-prefix",
+        "orch",
+        "space",
+        "not-a-list",
+        "not-str",
+        "over-count",
+        "over-name-length",
+    ],
 )
 async def test_invalid_task_env_is_422_and_inserts_nothing(
     authed_admin_client: AsyncClient, route: str, task_env: Any, message: str
@@ -131,7 +150,7 @@ async def test_invalid_task_env_is_422_and_inserts_nothing(
     wid, _ = await _register(authed_admin_client)
     before = await _task_count()
     resp = await _push(authed_admin_client, route, wid, {"task_env": task_env})
-    _assert_no_echo(resp, MARK, "abc123")
+    _assert_no_echo(resp, MARK, "abc123", OVERSIZE_MARK)
     assert message in resp.text
     assert await _task_count() == before
 

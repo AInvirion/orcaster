@@ -1761,7 +1761,10 @@ the task:
    of up to 128 characters each.
    Empty = clean environment.
 3. In **Egress allowlist**, list one allowed domain per line (for example,
-   `files.example.com`). Empty = all network egress denied.
+   `files.example.com`). Empty = all network egress denied. The server allows
+   up to 256 entries of up to 255 characters each when creating or forking a
+   task, sending a worker command, or submitting a control operation. Workers
+   still receive stored allowlists that exceed these limits.
 
 > Under strict isolation, if your commands need network access they must
 > include the domain in **Egress allowlist**; otherwise the connection fails
@@ -1807,13 +1810,14 @@ client: **do not put the value of a credential in any field of the body.** Value
 go as secrets (see [Task secrets
 (Secrets)](#task-secrets)).
 
-**Maximum size of the list.** The server also rejects a list of more than
-256 lines (`payload.task_env may have at most 256 entries`) and a line of
-more than 128 characters (`payload.task_env[N] is longer than 128 characters;
-declare the variable name only`, with `N` counted from 0 as above). Both
-errors indicate only the position or the maximum, never what you typed. A line
-of more than 128 characters gets this error even if it also starts with the
-prefix of a token. Declare only the names the task needs.
+**Maximum size of the list.** The server checks the list size first and rejects
+more than 256 entries (`payload.task_env may have at most 256 entries`). For
+each line it checks known token prefixes before checking the length. A name
+over 128 characters produces `payload.task_env[N] exceeds the 128-character
+name limit`, with `N` counted from 0. The diagnostics omit the entry.
+Workers still receive stored tasks whose `task_env` exceeds either limit.
+A fork that inherits an oversized `task_env` returns `422`. Provide a valid
+`task_env` override to fork the task.
 
 > **This check is not a secret detector.** It rejects what does not have the
 > shape of a name and what starts with the prefix of a known token. A
@@ -1826,15 +1830,13 @@ Via the CLI, this is declared with `orcaster task create --env GITHUB_TOKEN
 --egress-allow files.example.com …`, so that the task sees only the
 secrets and domains it needs. Each `--env` carries only the **name** of a
 worker variable, never `NAME=value`: the value is supplied by the worker or by
-a stored secret. `orcaster` checks each `--env` before sending anything to the
-server, with the same shape rules as **Environment variables** (not the
-maximum size of the list: only the server checks that, and it answers `422`),
-and if one does not comply it does not create the task and exits with an
-error, for example
+a stored secret. `orcaster task create` and `orcaster task fork` apply the
+same rules and size limits to `--env` before sending a request. Invalid
+flags cause the command to exit with an error, for example
 `invalid --env #2: not a valid environment variable name (...); use --env NAME
 to forward a variable from the worker, not NAME=value`. That final hint
-accompanies the shape and token-prefix errors; the one for an `ORCH_` name
-does not carry it. The number
+accompanies the shape and token-prefix errors; the errors for an `ORCH_`
+name, a name over 128 characters and more than 256 entries do not carry it. The number
 after `#` is the position of the `--env` in the command, counting from 1
 (`#1` is the first `--env`). Note that the server's `422` error
 counts differently: `payload.task_env[0]` is the first entry, because it counts

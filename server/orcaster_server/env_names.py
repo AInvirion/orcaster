@@ -191,31 +191,27 @@ def is_valid_env_name(name: str) -> bool:
 def validate_task_env_entries(entries: list, *, field: str) -> None:
     """Validate each `task_env` entry and raise `ValueError` with the index.
 
-    Per entry and in order: it is a string, it does not start with a known token
-    prefix (`_TOKEN_PREFIX_RE`; checked before the shape so that `glpat-...`
-    gets the useful message), it is a valid variable name (covers `NAME=value`,
-    spaces, a trailing newline and the empty string) and it does not use the
-    reserved `ORCH_` prefix. Before iterating, the list cannot exceed
-    `TASK_ENV_MAX_ENTRIES` entries and, per entry, a string cannot exceed
-    `TASK_ENV_NAME_MAX_LEN` characters (checked before the regex). It stops at
-    the first invalid entry. The messages carry only the index and the bound:
-    neither the entry nor part of it, because a mistyped entry may be a
-    `NAME=value` with the value of a secret or the token itself.
+    The list may have up to `TASK_ENV_MAX_ENTRIES` entries. Each entry must be a
+    string. Check the known token prefix first so a pasted credential gets the
+    credential message even when it exceeds `TASK_ENV_NAME_MAX_LEN` characters
+    or fails the name pattern. Then check length, name shape and the reserved
+    `ORCH_` prefix, stopping at the first failure. Diagnostics identify the
+    rule and, for an invalid entry, its index. They omit the entry because it
+    may contain a secret value.
     """
     if len(entries) > TASK_ENV_MAX_ENTRIES:
         raise ValueError(f"{field} may have at most {TASK_ENV_MAX_ENTRIES} entries")
     for i, entry in enumerate(entries):
         if not isinstance(entry, str):
             raise ValueError(f"{field}[{i}] must be a string")
-        if len(entry) > TASK_ENV_NAME_MAX_LEN:
-            raise ValueError(
-                f"{field}[{i}] is longer than {TASK_ENV_NAME_MAX_LEN} characters; "
-                "declare the variable name only"
-            )
         if _TOKEN_PREFIX_RE.match(entry) is not None:
             raise ValueError(
                 f"{field}[{i}] looks like a credential (known token prefix), not a "
                 "variable name; declare the variable name only"
+            )
+        if len(entry) > TASK_ENV_NAME_MAX_LEN:
+            raise ValueError(
+                f"{field}[{i}] exceeds the {TASK_ENV_NAME_MAX_LEN}-character name limit"
             )
         if not is_valid_env_name(entry):
             raise ValueError(

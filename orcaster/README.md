@@ -325,11 +325,13 @@ and neither is pasting a token in place of the name. A value is delivered by
 saving it as a secret (`orcaster secret set NAME`). `orcaster` checks each `--env`
 with those same rules before any request and, if one does not comply, exits with
 the error `invalid --env #N: ...`, where `N` is the flag's position counted from 1
-(`#1` is the first `--env`), without repeating the value. It does not apply the
-`task_env` bounds (256 entries, 128 characters per name): the server applies them
-on every write path and answers `422`; bringing them into the CLI is pending.
-The shape and token-prefix errors end with the hint `use --env NAME to forward a
-variable from the worker, not NAME=value`; the `ORCH_` one does not carry it. A
+(`#1` is the first `--env`), without repeating the value. It also applies the
+`task_env` bounds of the server: more than 256 `--env` flags gives
+`--env may have at most 256 entries`, and a name of more than 128 characters gives
+`invalid --env #N: exceeds the 128-character name limit`. A known token prefix is
+reported before the length. The shape and token-prefix errors end with the hint
+`use --env NAME to forward a variable from the worker, not NAME=value`; the
+`ORCH_`, length and count errors do not carry it. A
 `task_env` written inside `--payload` does not go through that check: the server
 validates it on create and on fork, and answers `422` with
 `payload.task_env[N] ...`, where `N` is the entry's index counted from 0 (`[0]` is

@@ -641,6 +641,63 @@ func TestRunTaskCreateAndForkRejectInvalidEnvWithoutRequest(t *testing.T) {
 	}
 }
 
+func TestRunTaskCreateAndForkRejectTaskEnvOverBounds(t *testing.T) {
+	const marker = "SECRETVALUE123"
+	tooMany := make([]string, 257)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("%s_%d", marker, i)
+	}
+	longName := marker + strings.Repeat("A", 129-len(marker))
+	longToken := "ghp_" + longName[:125]
+	for _, tc := range []struct {
+		name    string
+		entries []string
+		message string
+	}{
+		{"count", tooMany, "--env may have at most 256 entries"},
+		{"name length", []string{"OK", longName}, "--env #2: exceeds the 128-character name limit"},
+		{"token prefix before length", []string{"OK", longToken}, "--env #2: looks like a credential"},
+	} {
+		t.Run(tc.name+"/validator", func(t *testing.T) {
+			if err := validateTaskEnvEntries(tc.entries); err == nil || !strings.Contains(err.Error(), tc.message) {
+				t.Errorf("error = %v, want %q", err, tc.message)
+			}
+		})
+		for _, fork := range []bool{false, true} {
+			t.Run(fmt.Sprintf("fork=%v/%s", fork, tc.name), func(t *testing.T) {
+				args := []string{"--payload", "{}"}
+				if fork {
+					args = append([]string{"7"}, args...)
+				}
+				for _, entry := range tc.entries {
+					args = append(args, "--env", entry)
+				}
+				out, hits, err := runEnvCommand(t, fork, args)
+				if hits != 0 {
+					t.Errorf("%d requests reached the server; want 0", hits)
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.message) {
+					t.Fatalf("error = %v, want %q", err, tc.message)
+				}
+				if all := err.Error() + out; strings.Contains(all, marker) || strings.Contains(all, "ghp_") {
+					t.Errorf("the output repeats part of the entry: %q", all)
+				}
+			})
+		}
+	}
+}
+
+func TestValidateTaskEnvEntriesAcceptsBounds(t *testing.T) {
+	entries := make([]string, 256)
+	entries[0] = strings.Repeat("A", 128)
+	for i := 1; i < len(entries); i++ {
+		entries[i] = fmt.Sprintf("VAR_%d", i)
+	}
+	if err := validateTaskEnvEntries(entries); err != nil {
+		t.Fatalf("entries at both limits rejected: %v", err)
+	}
+}
+
 func TestRunTaskCreateAndForkSendValidEnv(t *testing.T) {
 	// Positive control: with valid names the request goes out and carries task_env.
 	for _, fork := range []bool{false, true} {
@@ -763,5 +820,32 @@ func TestTaskRetryForceSameWorkerIsOptIn(t *testing.T) {
 	}
 	if sent["force_same_worker"] != true {
 		t.Errorf("force_same_worker = %v, want true", sent["force_same_worker"])
+	}
+}
+
+func TestValidateTaskEnvEntriesChecksCountBeforeEntries(t *testing.T) {
+	// The server checks the count before any entry; an invalid entry in an
+	// oversize list must still get the count error.
+	entries := make([]string, 257)
+	for i := range entries {
+		entries[i] = fmt.Sprintf("VAR_%d", i)
+	}
+	entries[0] = "NAME=value"
+	err := validateTaskEnvEntries(entries)
+	if err == nil || !strings.Contains(err.Error(), "--env may have at most 256 entries") {
+		t.Fatalf("error = %v, want the count error", err)
+	}
+}
+
+func TestValidateTaskEnvEntriesCountsCharactersNotBytes(t *testing.T) {
+	// The server counts code points (Python len). 128 two-byte characters are
+	// at the limit, so the entry must fail the name shape, not the length.
+	err := validateTaskEnvEntries([]string{strings.Repeat("é", 128)})
+	if err == nil || !strings.Contains(err.Error(), "not a valid environment variable name") {
+		t.Fatalf("error = %v, want the shape error", err)
+	}
+	err = validateTaskEnvEntries([]string{strings.Repeat("é", 129)})
+	if err == nil || !strings.Contains(err.Error(), "exceeds the 128-character name limit") {
+		t.Fatalf("error = %v, want the length error", err)
 	}
 }
