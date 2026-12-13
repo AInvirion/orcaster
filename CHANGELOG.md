@@ -37,6 +37,17 @@ This project versions the system as a whole (server + client + CLI) under a sing
   first login's row lock (`pg_blocking_pids`) instead of a fixed sleep.
   (#35, #59)
 
+- The bounded auth warnings (passkey `429` count, challenge evictions,
+  legacy-prefix and disabled-user PAT lines) no longer leave their trailing
+  count pending when the flush timer belongs to an event loop that closed or
+  is no longer running: the next event cancels that timer and schedules a new
+  one on the running loop. A count still pending when the process stops is
+  not logged.
+  `BeginRateLimiter` now rejects the same invalid settings as `AuthConfig`
+  (rate `< 0`, burst `< 1`) with `ValueError`, and `KeyedBoundedWarning`
+  rejects `max_keys < 1`. Default and `AuthConfig`-accepted values are
+  unchanged. (#52, #55)
+
 ## [2.0.4] - 2026-12-13
 
 ### Fixed
