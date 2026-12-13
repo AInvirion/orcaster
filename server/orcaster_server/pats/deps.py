@@ -13,8 +13,9 @@ PAT?, used by `orcaster_server/api_docs.py`). The scheme name is compared
 case-insensitively, as RFC 7235 section 2.1 requires.
 
 Mapping of `resolve_pat` states to HTTP:
-  - `INVALID`    -> generic 401 (token missing, unknown, revoked, expired or owned by
-                   a disabled user; which check failed is not disclosed).
+  - `INVALID`    -> generic 401 (token missing, unknown, revoked, expired, owner row
+                   missing or owned by a disabled user; which check failed is not
+                   disclosed).
   - `LEGACY_PREFIX` -> 401 whose message says the token prefix is an unsupported
                    legacy name and a new token must be minted (never accepted).
   - `NOT_MEMBER` -> 403 (valid token but the owner is no longer a member).
@@ -33,7 +34,6 @@ from datetime import datetime
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orcaster_server.auth.models import User
 from orcaster_server.db import get_session
 from orcaster_server.pats.service import LEGACY_PAT_REJECTION_MESSAGE, PatState, resolve_pat
 from orcaster_server.workspaces.deps import WorkspaceContext
@@ -111,13 +111,17 @@ async def require_pat_workspace(
         )
     if resolution.state is PatState.NOT_MEMBER:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="not a workspace member")
-    # OK: persist the `last_used_at` that resolve_pat left pending.
-    await db.commit()
-    user = await db.get(User, resolution.user_id)
-    if user is None:  # pragma: no cover - FK CASCADE makes this almost impossible
+    # The owner was loaded by resolve_pat's JOIN (no second query, so no
+    # fresher read than resolve_pat's own check). Defensive guard on the object
+    # we hand out: a missing or disabled owner gets the same generic 401.
+    user = resolution.user
+    if user is None or user.disabled_at is not None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="authentication required"
         )
+    # OK: persist the `last_used_at` that resolve_pat left pending. The session
+    # factory uses `expire_on_commit=False`, so `user` stays loaded after it.
+    await db.commit()
     return PatContext(
         user=user,
         workspace_id=resolution.workspace_id,

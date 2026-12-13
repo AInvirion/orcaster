@@ -462,3 +462,191 @@ async def test_delete_only_revoked_pat(db_session):
         )
         is True
     )
+
+
+# --- owner resolved with the token (issue #50) ----------------------------
+
+
+class _StatementCounter:
+    """Counts the SQL statements a session sends to the DB."""
+
+    def __init__(self) -> None:
+        self.statements: list[str] = []
+
+    def __call__(self, conn, cursor, statement, *args):  # noqa: ARG002
+        self.statements.append(statement)
+
+
+@pytest.fixture
+def statements(db_session):
+    from sqlalchemy import event
+
+    counter = _StatementCounter()
+    engine = db_session.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", counter)
+    yield counter
+    event.remove(engine, "before_cursor_execute", counter)
+
+
+async def test_resolve_disabled_owner_is_rejected_by_a_single_statement(db_session, statements):
+    # The token and its owner's disabled state come from one JOIN: rejecting
+    # the PAT of a disabled user takes exactly one statement.
+    user_id = await _make_member(db_session, role="member")
+    token = await mint_pat(db_session, user_id=user_id, workspace_id=DEFAULT_WORKSPACE_ID)
+    await db_session.commit()
+    await _set_disabled(db_session, user_id, True)
+
+    await db_session.execute(text("SELECT 1"))  # connection already open: no setup queries
+    statements.statements.clear()
+    res = await resolve_pat(db_session, token)
+    assert res.state is PatState.INVALID
+    assert res.user is None
+    assert len(statements.statements) == 1
+    assert "FROM personal_access_tokens JOIN users" in statements.statements[0]
+
+
+async def test_resolve_ok_returns_the_loaded_owner(db_session, statements):
+    # Token+owner (1), membership (2), `last_used_at` (3): no separate user read.
+    user_id = await _make_member(db_session, role="member")
+    token = await mint_pat(db_session, user_id=user_id, workspace_id=DEFAULT_WORKSPACE_ID)
+    await db_session.commit()
+
+    await db_session.execute(text("SELECT 1"))  # connection already open: no setup queries
+    statements.statements.clear()
+    res = await resolve_pat(db_session, token)
+    assert res.state is PatState.OK
+    assert res.user is not None
+    assert str(res.user.id) == user_id
+    assert res.user.disabled_at is None
+    assert len(statements.statements) == 3
+
+
+async def test_resolve_sees_disable_of_an_owner_already_in_the_session(db_session):
+    # The owner loaded by a previous resolution sits in the identity map; a later
+    # disable must still be seen (the JOIN refreshes it), and re-enabling restores it.
+    user_id = await _make_member(db_session, role="member")
+    token = await mint_pat(db_session, user_id=user_id, workspace_id=DEFAULT_WORKSPACE_ID)
+    await db_session.commit()
+    assert (await resolve_pat(db_session, token)).state is PatState.OK
+    await db_session.commit()
+
+    await _set_disabled(db_session, user_id, True)
+    assert (await resolve_pat(db_session, token)).state is PatState.INVALID
+    await _set_disabled(db_session, user_id, False)
+    assert (await resolve_pat(db_session, token)).state is PatState.OK
+
+
+async def test_resolve_pat_without_owner_row_is_invalid(db_session):
+    # A token whose owner row is gone (the FK normally cascades) gives the same
+    # generic INVALID as an unknown token: the inner JOIN finds no row.
+    user_id = await _make_member(db_session, role="member")
+    token = await mint_pat(db_session, user_id=user_id, workspace_id=DEFAULT_WORKSPACE_ID)
+    await db_session.commit()
+    # Dropping the PAT -> users FK (inside a transaction rolled back below)
+    # leaves the token behind without its owner, a state the FK otherwise
+    # forbids. Table ownership is enough: no superuser needed (unlike
+    # `DISABLE TRIGGER ALL`, which touches the system FK triggers).
+    fk = (
+        await db_session.execute(
+            text(
+                "SELECT conname FROM pg_constraint "
+                "WHERE conrelid = 'personal_access_tokens'::regclass "
+                "AND confrelid = 'users'::regclass AND contype = 'f'"
+            )
+        )
+    ).scalar_one()
+    await db_session.execute(text(f'ALTER TABLE personal_access_tokens DROP CONSTRAINT "{fk}"'))
+    try:
+        await db_session.execute(text("DELETE FROM users WHERE id = :u"), {"u": user_id})
+        left = await db_session.execute(text("SELECT count(*) FROM personal_access_tokens"))
+        assert left.scalar_one() == 1
+        res = await resolve_pat(db_session, token)
+    finally:
+        await db_session.rollback()
+    assert res.state is PatState.INVALID
+    assert res.user is None
+
+
+# --- require_pat_workspace with resolve_pat patched -----------------------
+
+
+class _NoQueryDb:
+    """Fake session: counts commits and fails on any user lookup."""
+
+    def __init__(self) -> None:
+        self.commits = 0
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+    async def get(self, *args, **kwargs):  # pragma: no cover - must not be reached
+        raise AssertionError("require_pat_workspace must not query the user again")
+
+    async def execute(self, *args, **kwargs):  # pragma: no cover - must not be reached
+        raise AssertionError("require_pat_workspace must not query the user again")
+
+
+def _bearer_request(token: str = "orcaster_pat_x"):
+    from starlette.requests import Request
+
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/v1/tasks",
+            "headers": [(b"authorization", f"Bearer {token}".encode())],
+        }
+    )
+
+
+def _ok_resolution(user):
+    from orcaster_server.pats.service import PatResolution
+
+    return PatResolution(
+        PatState.OK,
+        user_id="u-1",
+        workspace_id=DEFAULT_WORKSPACE_ID,
+        role="member",
+        user=user,
+    )
+
+
+@pytest.mark.parametrize("owner", ["disabled", "missing"])
+async def test_require_pat_workspace_rejects_disabled_or_missing_owner(monkeypatch, owner):
+    from fastapi import HTTPException
+
+    from orcaster_server.auth.models import User
+    from orcaster_server.pats import deps as pats_deps
+
+    user = User(id="u-1", display_name="x", disabled_at=datetime.now(UTC))
+    resolution = _ok_resolution(user if owner == "disabled" else None)
+
+    async def fake_resolve(db, token):  # noqa: ARG001
+        return resolution
+
+    monkeypatch.setattr(pats_deps, "resolve_pat", fake_resolve)
+    db = _NoQueryDb()
+    with pytest.raises(HTTPException) as exc:
+        await pats_deps.require_pat_workspace(_bearer_request(), db)
+    # Same generic 401 as a revoked or expired token; `last_used_at` not committed.
+    assert exc.value.status_code == 401
+    assert exc.value.detail == "authentication required"
+    assert exc.value.headers is None
+    assert db.commits == 0
+
+
+async def test_require_pat_workspace_reuses_the_loaded_user(monkeypatch):
+    from orcaster_server.auth.models import User
+    from orcaster_server.pats import deps as pats_deps
+
+    user = User(id="u-1", display_name="x", disabled_at=None)
+
+    async def fake_resolve(db, token):  # noqa: ARG001
+        return _ok_resolution(user)
+
+    monkeypatch.setattr(pats_deps, "resolve_pat", fake_resolve)
+    db = _NoQueryDb()
+    ctx = await pats_deps.require_pat_workspace(_bearer_request(), db)
+    assert ctx.user is user
+    assert ctx.role == "member"
+    assert db.commits == 1
