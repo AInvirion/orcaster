@@ -734,7 +734,19 @@ worker_ro_mounts=""
 # [A-Za-z_][A-Za-z0-9_]*, the worker's grammar); without that line, or with it
 # empty, there is nothing to protect. Returns 4 if the list is malformed (fails
 # closed, like the worker). With 3 it prints to stdout the names found,
-# separated by commas, and nothing else; with any other code it prints nothing.
+# separated by commas, and nothing else. Returns 5 when, under the same flag
+# condition, the LAST line that sets a protected name is a bare line without
+# '=' (NAME, or PREFIX* matching it; a lone * matches every name): podman
+# passes it through from the caller's environment, so its value is unknown; it
+# prints those names. A bare ORCH_ENFORCE_ISOLATION (or a PREFIX* matching it,
+# case-insensitively) makes the flag unknown, so it counts as not true.
+# Returns 6 when ORCH_ENFORCE_ISOLATION or ORCH_ISOLATION_REQUIRED_ENV is
+# written with more than one spelling (case) in the file, bare lines included,
+# whatever the order, because which one the worker reads is not defined; it
+# prints the spellings, never the values. Values are trimmed with
+# [ \t\r\f\v] (str.strip() also strips other characters, which the gate
+# then sees as a value: it fails closed). With any other code it prints
+# nothing.
 # Any other code is a failure of awk itself (missing binary, runtime error,
 # unreadable stdin) and the caller treats it as a failure, never as "clean": a
 # broken awk must not let the deploy through. Values are compared inside awk
@@ -745,36 +757,83 @@ worker_ro_mounts=""
 # are in the step 2.5 gate, which is what uses it.
 isolation_vars_status() {
     LC_ALL=C awk '
+        function spell(up, name) {
+            if ((up, name) in spelled) return
+            spelled[up, name] = 1
+            spellings[up] = (up in spellings) ? spellings[up] " " name : name
+            nspell[up]++
+        }
         {
             line = $0
             sub(/^[ \t]+/, "", line)
             if (line ~ /^#/) next
             eq = index(line, "=")
-            if (eq == 0) next
+            if (eq == 0) {
+                # Bare NAME line: podman --env-file passes NAME through from
+                # the caller environment, so its value is unknown here. A
+                # bare PREFIX* line passes through every caller variable
+                # whose name starts with PREFIX (a lone * passes them all).
+                sub(/[ \t\r\f\v]+$/, "", line)
+                if (line == "") next
+                if (line ~ /[*]$/) {
+                    prefix = substr(line, 1, length(line) - 1)
+                    globs[prefix] = NR
+                    # The flag may come from the caller too: unknown, so
+                    # never truthy.
+                    if (substr("ORCH_ENFORCE_ISOLATION", 1, length(prefix)) == toupper(prefix)) flag = ""
+                    next
+                }
+                bare[line] = 1
+                up = toupper(line)
+                if (up == "ORCH_ISOLATION_REQUIRED_ENV" || up == "ORCH_ENFORCE_ISOLATION") {
+                    spell(up, line)
+                    if (up == "ORCH_ENFORCE_ISOLATION") flag = ""
+                }
+                next
+            }
             name = substr(line, 1, eq - 1)
             val = substr(line, eq + 1)
             vals[name] = val
-            if (toupper(name) == "ORCH_ISOLATION_REQUIRED_ENV") list = val
-            else if (toupper(name) == "ORCH_ENFORCE_ISOLATION") flag = val
+            assigned[name] = NR
+            delete bare[name]
+            up = toupper(name)
+            if (up == "ORCH_ISOLATION_REQUIRED_ENV" || up == "ORCH_ENFORCE_ISOLATION") spell(up, name)
+            if (up == "ORCH_ISOLATION_REQUIRED_ENV") list = val
+            else if (up == "ORCH_ENFORCE_ISOLATION") flag = val
         }
         END {
+            amb = ""
+            if (nspell["ORCH_ENFORCE_ISOLATION"] > 1) amb = spellings["ORCH_ENFORCE_ISOLATION"]
+            if (nspell["ORCH_ISOLATION_REQUIRED_ENV"] > 1)
+                amb = (amb == "" ? "" : amb " ") spellings["ORCH_ISOLATION_REQUIRED_ENV"]
+            if (amb != "") { print amb; exit 6 }
             gsub(/[,[:space:]]+/, " ", list)
             gsub(/^ +| +$/, "", list)
             n = split(list, names, " ")
             for (i = 1; i <= n; i++)
                 if (names[i] !~ /^[A-Za-z_][A-Za-z0-9_]*$/) exit 4
             found = ""
+            passed = ""
             for (i = 1; i <= n; i++) {
+                globbed = 0
+                for (p in globs)
+                    if (substr(names[i], 1, length(p)) == p && globs[p] > assigned[names[i]] + 0) globbed = 1
+                if (globbed || (names[i] in bare)) {
+                    if (index("," passed ",", "," names[i] ",") == 0)
+                        passed = (passed == "" ? names[i] : passed "," names[i])
+                    continue
+                }
                 v = (names[i] in vals) ? vals[names[i]] : ""
-                gsub(/^[ \t\r]+|[ \t\r]+$/, "", v)
+                gsub(/^[ \t\r\f\v]+|[ \t\r\f\v]+$/, "", v)
                 if (v != "" && index("," found ",", "," names[i] ",") == 0)
                     found = (found == "" ? names[i] : found "," names[i])
             }
-            if (found == "") exit 0
+            if (found == "" && passed == "") exit 0
             sub(/\r$/, "", flag)
             if (tolower(flag) ~ /^(1|true|yes|on|t|y)$/) exit 0
-            print found
-            exit 3
+            if (found != "") { print found; exit 3 }
+            print passed
+            exit 5
         }
     ' 2>/dev/null
 }
@@ -782,13 +841,23 @@ isolation_vars_status() {
 # Aborts the deploy if isolation_vars_status did not exit clean. $1 is its
 # exit code, $2 the origin the messages name (never the value), $3 why that
 # origin would leave the workers in a crash loop and $4 the names found
-# (only with code 3).
+# (only with codes 3, 5 and 6).
 isolation_vars_gate() {
     case "$1" in
         0) return 0 ;;
         3)
             rm -rf "$staging"
             echo "ERROR: $2 declares with a value a variable from the list of variables that require isolation ($4) and does not declare ORCH_ENFORCE_ISOLATION with a true value (1, true, yes, on, t, y, without quotes or surrounding spaces). The new release's worker refuses to start that way: $3 Remedy (same as the worker's ERROR): either move $4 to the workspace's central secret and remove it from the worker's environment (tasks that need it must declare it in task_env; first drain or recreate the queued tasks without it, or they will run without it), or drain the queue of tasks without task_env and set ORCH_ENFORCE_ISOLATION=true in $setup_env, either in the ORCH_ENFORCE_ISOLATION variable or inside EXTRA_ENV (in only one of the two places), and run run-fleet.sh, which re-stamps the env.N files. Then retry the deploy. The installed code was not touched." >&2
+            exit 1
+            ;;
+        5)
+            rm -rf "$staging"
+            echo "ERROR: $2 has a bare line without '=' for a variable from the list of variables that require isolation ($4), as NAME or as a PREFIX* that matches it, and does not declare ORCH_ENFORCE_ISOLATION with a true value (a bare ORCH_ENFORCE_ISOLATION line, or a PREFIX* that matches it, leaves the flag unknown). podman --env-file passes a bare name through from the caller's environment, so its value is unknown and the gate cannot rule out that the new release's worker refuses to start: $3 Remedy: remove the bare line (move the variable to the workspace's central secret, or write it as NAME=value and follow the remedy for a protected variable), or set ORCH_ENFORCE_ISOLATION=true in $setup_env and run run-fleet.sh. Then retry the deploy. The installed code was not touched." >&2
+            exit 1
+            ;;
+        6)
+            rm -rf "$staging"
+            echo "ERROR: $2 is ambiguous: it writes ORCH_ENFORCE_ISOLATION or ORCH_ISOLATION_REQUIRED_ENV with more than one spelling ($4). The worker reads the name case-insensitively and which spelling wins is not defined, so the gate cannot know whether isolation is enforced or which variables to protect. Keep a single spelling (the uppercase one) in $setup_env and run run-fleet.sh. Then retry the deploy. The installed code was not touched." >&2
             exit 1
             ;;
         4)
@@ -1182,6 +1251,12 @@ if [ "$RESTART" -eq 1 ]; then
     # because pydantic does not strip them either: ` YES ` or `"on"` make
     # Settings() fail on startup and the gate treats them as not truthy. With
     # a repeated key the LAST occurrence wins, as in podman's --env-file.
+    # A bare line (a name without '=') naming a protected variable aborts too
+    # when the flag is not true: podman passes it through from the caller's
+    # environment, so its value is unknown. Two spellings (case) of
+    # ORCH_ENFORCE_ISOLATION or ORCH_ISOLATION_REQUIRED_ENV in one file abort
+    # as ambiguous, whatever the order: which one the worker reads is not
+    # defined.
     #
     # The list comes from the last ORCH_ISOLATION_REQUIRED_ENV line of each
     # env.N; for EXTRA_ENV, which cannot declare it, it comes from
