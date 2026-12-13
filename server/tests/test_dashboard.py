@@ -493,6 +493,28 @@ def test_fork_worker_ties_keep_attempt_order() -> None:
     assert _last_attempt_worker_id(executions) == "higher-attempt"
 
 
+def test_fork_worker_tolerates_missing_attempt_index() -> None:
+    """Executions without attempt_index (missing or NULL) must not raise."""
+    finished_at = datetime(2026, 6, 2, tzinfo=UTC)
+    executions = [
+        {"worker_id": "no-key", "started_at": finished_at, "finished_at": finished_at},
+        {
+            "worker_id": "null-index",
+            "attempt_index": None,
+            "started_at": finished_at,
+            "finished_at": finished_at,
+        },
+        {
+            "worker_id": "indexed",
+            "attempt_index": 0,
+            "started_at": finished_at,
+            "finished_at": finished_at,
+        },
+    ]
+
+    assert _last_attempt_worker_id(executions) == "indexed"
+
+
 @pytest.mark.asyncio
 async def test_task_detail_without_children_shows_zero_forks(
     authed_admin_client: AsyncClient,

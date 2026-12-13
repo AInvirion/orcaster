@@ -3999,7 +3999,13 @@ def _last_attempt_worker_id(executions: list[dict[str, Any]]) -> str | None:
         if started_at is not None and started_at.tzinfo is None:
             started_at = started_at.replace(tzinfo=UTC)
         # Preserve fork targeting on ties independently of the detail table order.
-        return ts, e["attempt_index"], started_at is not None, started_at
+        attempt_index = e.get("attempt_index")
+        return (
+            ts,
+            attempt_index if attempt_index is not None else -1,
+            started_at is not None,
+            started_at,
+        )
 
     candidates.sort(key=_key, reverse=True)
     wid = candidates[0].get("worker_id")
