@@ -52,6 +52,18 @@ async def get_session() -> AsyncIterator[AsyncSession]:
 
     The handler decides whether to `await session.commit()`. If it raises, the
     `async with` block rolls back automatically.
+
+    Exceptions: the auth dependencies (`require_session`,
+    `require_session_optional`, `require_pat_workspace`) commit the
+    `last_seen_at` / `last_used_at` update of the credential they resolve,
+    before the handler runs. Among services, passkey login is the
+    only one that commits: `auth.service.passkey.complete_authentication`
+    commits inside the service, right after it consumes the challenge and
+    before it verifies the assertion, so that the rollback of a later error
+    (a 500) does not put the challenge back. That commit also commits any
+    other pending change in the session, so it must not run with other
+    pending changes. Passkey registration keeps the single transaction owned
+    by the handler.
     """
     if _sessionmaker is None:
         raise RuntimeError("Database engine not initialized (DATABASE_URL missing)")

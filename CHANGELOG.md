@@ -14,6 +14,13 @@ This project versions the system as a whole (server + client + CLI) under a sing
   to run while a `deliver_task_secrets` row exists. The 0061 index test checks
   the index from the catalog and the yield query result instead of the
   planner's chosen plan, which made it flaky. (#22, #61)
+- Passkey login and registration tests: new HTTP-level tests cover a full
+  successful login, two simultaneous `login/complete` requests with the same
+  challenge cookie (exactly one wins), a `ValueError` during verification
+  (generic 500, then 401 on retry with the same cookie), and a failed
+  `register/complete` that leaves its challenge row in place. The
+  `get_session` docstring now names the in-service commit of passkey login.
+  (#39)
 
 ## [2.0.5] - 2026-12-13
 

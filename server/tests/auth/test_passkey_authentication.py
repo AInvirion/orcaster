@@ -905,3 +905,135 @@ async def test_login_complete_without_cookie_logs_info(app_client, caplog):
     records = [r for r in caplog.records if r.name == "orcaster_server.auth.router"]
     assert len(records) == 1
     assert records[0].levelno == logging.INFO
+
+
+# --- login over HTTP: challenge consumption and its own commit (#39) ----------
+
+
+async def _http_login_assertion(app_client, device: SoftWebauthnDevice) -> tuple[str, str]:
+    """`/auth/login/begin` over HTTP; returns the cookie and a signed assertion."""
+    from orcaster_server.config import settings
+
+    begin = await app_client.post("/auth/login/begin")
+    assert begin.status_code == 200
+    cid = begin.cookies["webauthn_challenge"]
+    assertion = device.get(
+        {"publicKey": _to_soft_get_options(begin.json())}, settings.webauthn_origin
+    )
+    return cid, _assertion_to_json(assertion)
+
+
+async def _count_sessions(db_session) -> int:
+    await db_session.rollback()
+    return (await db_session.execute(text("SELECT count(*) FROM sessions"))).scalar_one()
+
+
+@pytest.mark.asyncio
+async def test_login_full_http_flow_sets_session_cookie(app_client, db_session):
+    # begin -> complete with a valid assertion -> session cookie; the challenge
+    # is consumed and its cookie cleared.
+    from orcaster_server.main import app
+
+    device = SoftWebauthnDevice()
+    await _register(db_session, device)
+    cid, body = await _http_login_assertion(app_client, device)
+
+    res = await _post_complete(app, cid, body.encode())
+
+    assert res.status_code == 200
+    assert res.json() == {"ok": True, "redirect": "/"}
+    assert res.cookies.get("session")
+    set_cookie = res.headers.get_list("set-cookie")
+    assert any(c.startswith("webauthn_challenge=") and "Max-Age=0" in c for c in set_cookie)
+    assert await _count_challenges(db_session) == 0
+    assert await _count_sessions(db_session) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_http_login_complete_has_single_winner(
+    app_client, db_session, monkeypatch
+):
+    # Two simultaneous `POST /auth/login/complete` with the same cookie and the
+    # same valid assertion: exactly one passes the challenge check. The take is
+    # held open for a moment so that both requests really overlap: the second
+    # waits on the row lock of the first DELETE and then finds no row.
+    import asyncio
+
+    from orcaster_server.auth.service import passkey as passkey_service
+    from orcaster_server.main import app
+
+    device = SoftWebauthnDevice()
+    await _register(db_session, device)
+    cid, body = await _http_login_assertion(app_client, device)
+
+    real_take = passkey_service._take_challenge
+    taken: list[bool] = []
+    entered = 0
+    entered_while_winner_held: list[int] = []
+
+    async def slow_take(db, challenge_id, kind):
+        nonlocal entered
+        entered += 1
+        got = await real_take(db, challenge_id, kind)
+        taken.append(got is not None)
+        await asyncio.sleep(0.2)  # keeps the tx open until the service commit
+        if got is not None:
+            entered_while_winner_held.append(entered)
+        return got
+
+    monkeypatch.setattr(passkey_service, "_take_challenge", slow_take)
+    results = await asyncio.gather(
+        _post_complete(app, cid, body.encode()), _post_complete(app, cid, body.encode())
+    )
+
+    assert sorted(taken) == [False, True]
+    # The loser entered the take while the winner still held the row: the
+    # requests overlapped, they did not run one after the other.
+    assert entered_while_winner_held == [2]
+    assert sorted(r.status_code for r in results) == [200, 401]
+    assert sum(bool(r.cookies.get("session")) for r in results) == 1
+    assert await _count_sessions(db_session) == 1
+    assert await _count_challenges(db_session) == 0
+
+
+@pytest.mark.asyncio
+async def test_login_complete_value_error_is_500_and_retry_with_same_cookie_is_401(
+    app_client, db_session, monkeypatch, caplog
+):
+    # A ValueError raised by verification is not a client error: it takes the
+    # generic 500. The challenge was committed as consumed before verifying, so
+    # the request rollback does not bring it back: a second request with the
+    # same cookie gets the plain 401.
+    from orcaster_server.main import app
+
+    device = SoftWebauthnDevice()
+    await _register(db_session, device)
+    cid, body = await _http_login_assertion(app_client, device)
+
+    real_verify = webauthn.verify_authentication_response
+
+    def boom(**_kwargs):
+        raise ValueError("SECRET-INTERNAL-DETAIL")
+
+    monkeypatch.setattr(webauthn, "verify_authentication_response", boom)
+    first = await _post_complete(app, cid, body.encode())
+
+    assert first.status_code == 500
+    assert first.text == "Internal Server Error"
+    assert "SECRET-INTERNAL-DETAIL" not in first.text
+    assert "session=" not in first.headers.get("set-cookie", "")
+    assert await _count_challenges(db_session) == 0
+
+    # The retry verifies for real: only the missing challenge can reject it.
+    monkeypatch.setattr(webauthn, "verify_authentication_response", real_verify)
+    caplog.clear()
+    caplog.set_level(logging.INFO, logger="orcaster_server.auth.service.passkey")
+    second = await _post_complete(app, cid, body.encode())
+
+    assert second.status_code == 401
+    assert any(
+        "challenge missing, expired or of another kind" in r.getMessage() for r in caplog.records
+    )
+    assert second.json() == {"ok": False}
+    assert "session=" not in second.headers.get("set-cookie", "")
+    assert await _count_sessions(db_session) == 0

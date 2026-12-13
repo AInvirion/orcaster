@@ -1,4 +1,5 @@
 import json
+import logging
 
 import pytest
 from sqlalchemy import text
@@ -66,6 +67,63 @@ async def test_registration_options_require_discoverable_credential(db_session):
     assert selection["requireResidentKey"] is True
     # user_verification is unchanged: it is the py_webauthn default.
     assert selection["userVerification"] == "preferred"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attestation", ["invalid", "valid"])
+async def test_failed_register_complete_leaves_challenge_row(
+    app_client, db_session, attestation, caplog
+):
+    # Unlike login, registration consumes its challenge inside the handler's
+    # single transaction, without its own commit: a failed `register/complete`
+    # rolls the consumption back and the challenge row stays until its TTL.
+    # "invalid": the attestation is rejected (400). "valid": the attestation
+    # passes but the invitation does not exist (410), after the take.
+    import base64
+
+    from httpx import ASGITransport, AsyncClient
+
+    from orcaster_server.config import settings
+    from orcaster_server.main import app
+
+    options_json, cid = await begin_registration(
+        db_session, CFG, user_id="00000000-0000-0000-0000-000000000001", user_name="Ada"
+    )
+    await db_session.commit()
+    if attestation == "valid":
+        device = SoftWebauthnDevice()
+        att = device.create(
+            {"publicKey": _to_soft_create_options(json.loads(options_json))},
+            settings.webauthn_origin,
+        )
+        body = _attestation_to_json(att).encode()
+        expected_status = 410
+    else:
+        body = b"{}"
+        expected_status = 400
+    cookie = base64.urlsafe_b64encode(json.dumps({"cid": cid, "name": "Ada"}).encode()).decode()
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    caplog.set_level(logging.INFO, logger="orcaster_server.auth.service.passkey")
+    async with AsyncClient(
+        transport=transport, base_url="http://test", cookies={"webauthn_challenge": cookie}
+    ) as client:
+        res = await client.post("/auth/accept/no-such-token/register/complete", content=body)
+
+    assert res.status_code == expected_status
+    # The 400 must come from the attestation check, after the take; the cookie
+    # parse or a malformed cid would also give 400 without consuming anything.
+    rejected = [r for r in caplog.records if "attestation rejected" in r.getMessage()]
+    assert len(rejected) == (1 if attestation == "invalid" else 0)
+    assert "session=" not in res.headers.get("set-cookie", "")
+    await db_session.rollback()
+    left = await db_session.execute(
+        text("SELECT count(*) FROM webauthn_challenges WHERE id = :id"), {"id": cid}
+    )
+    assert left.scalar_one() == 1
+    for table in ("users", "passkey_credentials", "sessions"):
+        rows = await db_session.execute(text(f"SELECT count(*) FROM {table}"))
+        assert rows.scalar_one() == 0, table
 
 
 def _to_soft_create_options(options: dict) -> dict:
