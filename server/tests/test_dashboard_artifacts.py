@@ -8,7 +8,7 @@ from httpx import AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from tests.test_dashboard import _seed_completed_execution  # noqa: F401
+from tests.test_dashboard import _create_task, _exec_sql, _register, _seed_completed_execution
 
 
 async def _insert_artifact(
@@ -320,28 +320,48 @@ async def test_artifact_download_non_ascii_filename(
 
 
 @pytest.mark.asyncio
-async def test_task_detail_shows_latest_attempt_artifacts(
-    authed_admin_client: AsyncClient, migrated_db_url: str
+@pytest.mark.parametrize("older_attempt", [1, 2])
+async def test_task_detail_shows_latest_execution_artifacts_across_workers(
+    authed_admin_client: AsyncClient, migrated_db_url: str, older_attempt: int
 ) -> None:
-    eid = await _seed_completed_execution(
-        authed_admin_client, migrated_db_url, "artifact-view-worker"
+    task_id = await _create_task(authed_admin_client)
+    first_worker = await _register(authed_admin_client, hostname="artifact-first-worker")
+    retry_worker = await _register(authed_admin_client, hostname="artifact-retry-worker")
+    older_id = "ffffffff-ffff-4fff-bfff-ffffffffffff"
+    latest_id = "11111111-1111-4111-8111-111111111111"
+    await _exec_sql(
+        migrated_db_url,
+        """
+        INSERT INTO task_executions (id, task_id, worker_id, status, attempt_index, assigned_at)
+        VALUES (:older_id, :tid, :first_worker, 'completed', :older_attempt,
+                now() - interval '1 minute'),
+               (:latest_id, :tid, :retry_worker, 'completed', 1, now())
+        """,
+        {
+            "tid": task_id,
+            "older_id": older_id,
+            "latest_id": latest_id,
+            "first_worker": first_worker,
+            "retry_worker": retry_worker,
+            "older_attempt": older_attempt,
+        },
     )
-    engine = create_async_engine(migrated_db_url)
-    try:
-        async with engine.connect() as conn:
-            task_id = (
-                await conn.execute(
-                    text("SELECT task_id FROM task_executions WHERE id = CAST(:e AS uuid)"),
-                    {"e": eid},
-                )
-            ).scalar_one()
-    finally:
-        await engine.dispose()
-    await _insert_artifact(migrated_db_url, eid, "results.json", "sha", "application/json", 10)
+    await _insert_artifact(migrated_db_url, older_id, "older.json", "sha", "application/json", 10)
+    await _insert_artifact(migrated_db_url, latest_id, "latest.json", "sha", "application/json", 10)
+
     r = await authed_admin_client.get(f"/admin/tasks/{task_id}")
     assert r.status_code == 200
-    assert "results.json" in r.text
-    assert f"/admin/executions/{eid}/artifacts" in r.text
+    assert "latest.json" in r.text
+    assert "older.json" not in r.text
+    assert f"/admin/executions/{latest_id}/artifacts/" in r.text
+    assert "Produced by the latest execution (attempt #1, marked latest below)." in r.text
+    row_marker = 'class="execution-row execution-row-latest"'
+    assert r.text.count(row_marker) == 1
+    latest_row = r.text.split(row_marker, 1)[1].split("</tr>", 1)[0]
+    assert f"/admin/executions/{latest_id}/output" in latest_row
+    assert r.text.index(f"/admin/executions/{latest_id}/output") < r.text.index(
+        f"/admin/executions/{older_id}/output"
+    )
 
 
 @pytest.mark.asyncio

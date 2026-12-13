@@ -404,14 +404,17 @@ func TestGoldenTaskGet(t *testing.T) {
 	const executionID = "07c04892-0052-49fe-ac33-f3cf8232063d"
 	const body = `{
 		"id": 195, "status": "cancelled", "target_mode": "count", "target_count": 2,
-		"done": 0, "total": 1, "priority": 0, "retry_count": 1, "child_count": 2,
+		"done": 0, "total": 2, "priority": 0, "retry_count": 1, "child_count": 2,
 		"parent_task_id": null, "created_at": "2026-06-02T16:25:00Z", "completed_at": null,
 		"payload": {"cmd": "echo bye"}, "eligibility": {},
 		"claim_timeout_seconds": 60, "execution_timeout_seconds": 300,
 		"run_at": null, "auto_retry_policy": null,
 		"last_error": null, "cancelled_reason": "superseded by fork",
 		"executions": [
-			{"id": "` + executionID + `", "worker_id": "w-abc", "status": "failed", "attempt_index": 0,
+			{"id": "` + executionID + `", "worker_id": "w-abc", "status": "failed", "attempt_index": 1,
+			 "assigned_at": "2026-06-02T16:26:10Z", "started_at": "2026-06-02T16:26:11Z",
+			 "finished_at": "2026-06-02T16:26:40Z", "exit_code": 1},
+			{"id": "c20f75bb-6404-401b-b12f-6fd43845cba3", "worker_id": "w-def", "status": "failed", "attempt_index": 2,
 			 "assigned_at": "2026-06-02T16:25:10Z", "started_at": "2026-06-02T16:25:11Z",
 			 "finished_at": "2026-06-02T16:25:40Z", "exit_code": 1}
 		]

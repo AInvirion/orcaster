@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -12,7 +13,7 @@ from httpx import AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from orcaster_server.api.admin_ui import templates
+from orcaster_server.api.admin_ui import _last_attempt_worker_id, templates
 from tests.conftest import mint_token_via_app
 
 REGISTER = {
@@ -470,6 +471,48 @@ async def test_task_detail_all_available_hides_same_worker_checkbox(
 async def test_task_detail_404(authed_admin_client: AsyncClient) -> None:
     resp = await authed_admin_client.get("/admin/tasks/9999999")
     assert resp.status_code == 404
+
+
+def test_fork_worker_ties_keep_attempt_order() -> None:
+    finished_at = datetime(2026, 6, 2, tzinfo=UTC)
+    executions = [
+        {
+            "worker_id": "later-start",
+            "attempt_index": 1,
+            "started_at": finished_at - timedelta(minutes=1),
+            "finished_at": finished_at,
+        },
+        {
+            "worker_id": "higher-attempt",
+            "attempt_index": 2,
+            "started_at": finished_at - timedelta(minutes=2),
+            "finished_at": finished_at,
+        },
+    ]
+
+    assert _last_attempt_worker_id(executions) == "higher-attempt"
+
+
+def test_fork_worker_tolerates_missing_attempt_index() -> None:
+    """Executions without attempt_index (missing or NULL) must not raise."""
+    finished_at = datetime(2026, 6, 2, tzinfo=UTC)
+    executions = [
+        {"worker_id": "no-key", "started_at": finished_at, "finished_at": finished_at},
+        {
+            "worker_id": "null-index",
+            "attempt_index": None,
+            "started_at": finished_at,
+            "finished_at": finished_at,
+        },
+        {
+            "worker_id": "indexed",
+            "attempt_index": 0,
+            "started_at": finished_at,
+            "finished_at": finished_at,
+        },
+    ]
+
+    assert _last_attempt_worker_id(executions) == "indexed"
 
 
 @pytest.mark.asyncio
@@ -2964,8 +3007,7 @@ async def test_task_detail_payload_escapes_html_in_commands(
 # The RUNTIME column replaces the Created column in the tasks table.
 # It shows 3 states: not started (no execution or no started_at), running
 # (started_at present, finished_at absent), terminal (both present).
-# It is based on last_started_at / last_finished_at of the most recent execution
-# (by assigned_at DESC).
+# It is based on last_started_at / last_finished_at of the same execution as task output.
 
 
 async def _insert_exec(
@@ -3113,7 +3155,7 @@ async def test_runtime_column_finished_without_start_is_not_started(
 async def test_runtime_column_uses_most_recent_execution(
     authed_admin_client: AsyncClient, migrated_db_url: str
 ) -> None:
-    """With several executions, RUNTIME reflects the one with the greatest assigned_at.
+    """With several executions, RUNTIME reflects the latest one.
 
     The old one is finished; the new one is running. If the
     column took the oldest it would show 'terminal'; it must show 'running'.
@@ -3146,15 +3188,61 @@ async def test_runtime_column_uses_most_recent_execution(
 
 
 @pytest.mark.asyncio
-async def test_failure_signal_uses_most_recent_by_assigned_at(
+@pytest.mark.parametrize(
+    ("other_assignment", "other_start", "other_id"),
+    [(30, None, 3), (-30, 60, 3), (0, 60, 1)],
+    ids=["effective-start", "assignment-tiebreak", "id-tiebreak"],
+)
+async def test_failure_signal_matches_output_execution_order(
+    authed_admin_client: AsyncClient,
+    migrated_db_url: str,
+    other_assignment: int,
+    other_start: int | None,
+    other_id: int,
+) -> None:
+    task_id = await _create_task(authed_admin_client)
+    latest_worker = await _register(authed_admin_client, hostname="latest-worker")
+    other_worker = await _register(authed_admin_client, hostname="other-worker")
+    await _exec_sql(
+        migrated_db_url, "UPDATE tasks SET status = 'failed' WHERE id = :tid", {"tid": task_id}
+    )
+    await _exec_sql(
+        migrated_db_url,
+        """
+        INSERT INTO task_executions
+            (id, task_id, worker_id, status, attempt_index, assigned_at, started_at, exit_code)
+        VALUES (:latest_id, :tid, :latest_worker, 'failed', 1,
+                now(), now() + interval '60 seconds', 22),
+               (:other_id, :tid, :other_worker, 'failed', 2,
+                now() + make_interval(secs => :other_assignment),
+                now() + make_interval(secs => :other_start), 11)
+        """,
+        {
+            "latest_id": str(uuid.UUID(int=2)),
+            "tid": task_id,
+            "latest_worker": latest_worker,
+            "other_id": str(uuid.UUID(int=other_id)),
+            "other_worker": other_worker,
+            "other_assignment": other_assignment,
+            "other_start": other_start,
+        },
+    )
+    resp = await authed_admin_client.get("/admin/tasks", headers={"HX-Request": "true"})
+    assert resp.status_code == 200
+    row = _row_html(resp.text, task_id)
+    assert "exit 22" in row
+    assert "exit 11" not in row
+
+
+@pytest.mark.asyncio
+async def test_failure_signal_recency_ignores_finished_at(
     authed_admin_client: AsyncClient, migrated_db_url: str
 ) -> None:
-    """The exit_code signal reflects the execution with the greatest assigned_at,
-    NOT the one with the greatest finished_at.
+    """The exit_code signal reflects the execution with the latest start.
 
     Attempt 1: old assigned_at, RECENT finished_at, exit_code=11.
     Attempt 2: RECENT assigned_at, old finished_at, exit_code=22.
-    It must render "exit 22" (the most recent by assigned_at).
+    It must render "exit 22" (the most recent by start time).
     """
     worker_id = await _register(authed_admin_client, hostname="fail-signal-order")
     task_id = await _create_task(authed_admin_client, command="will-fail-order")
@@ -3180,9 +3268,8 @@ async def test_failure_signal_uses_most_recent_by_assigned_at(
         """,
         {"tid": task_id, "wid": worker_id},
     )
-    # Attempt 2: RECENT assigned_at (offset +60s) but old finished_at
-    # (offset -60s). exit_code=22. The query orders by assigned_at DESC, so
-    # this one must win.
+    # Attempt 2: RECENT start (offset +60s) but old finished_at
+    # (offset -60s). exit_code=22.
     await _exec_sql(
         migrated_db_url,
         """

@@ -1,7 +1,7 @@
 ID:         195
 Status:     cancelled
 Target:     count (count 2)
-Progress:   0/1
+Progress:   0/2
 Priority:   0
 Retries:    1
 Children:   2
@@ -17,4 +17,5 @@ Payload:
 
 Executions:
 ATTEMPT  WORKER  STATUS  EXIT  FINISHED             EXECUTION ID
-0        w-abc   failed  1     2026-06-02 16:25:40  07c04892-0052-49fe-ac33-f3cf8232063d
+1        w-abc   failed  1     2026-06-02 16:26:40  07c04892-0052-49fe-ac33-f3cf8232063d
+2        w-def   failed  1     2026-06-02 16:25:40  c20f75bb-6404-401b-b12f-6fd43845cba3

@@ -451,7 +451,9 @@ orcaster task output --execution 550e8400-e29b-41d4-a716-446655440000
 ```
 
 `orcaster task get 42` shows the execution ID of each execution (table and
-`--json`); pass it to `--execution` to read any execution.
+`--json`); pass it to `--execution` to read any execution. Executions are
+listed newest first: the first one is the execution that `task output` shows
+by default.
 
 ### Duration and exit code
 

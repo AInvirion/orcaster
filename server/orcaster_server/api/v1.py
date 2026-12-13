@@ -38,7 +38,11 @@ from orcaster_server.failures import (
     terminal_variant_counts,
 )
 from orcaster_server.models import TaskStatus
-from orcaster_server.output_log import resolve_execution_in_workspace, stream_output_gzip
+from orcaster_server.output_log import (
+    LATEST_EXECUTION_ORDER_SQL,
+    resolve_execution_in_workspace,
+    stream_output_gzip,
+)
 from orcaster_server.pats.deps import PatContext, require_pat_workspace
 from orcaster_server.schemas.api_v1 import (
     ApiCreateTaskRequest,
@@ -206,12 +210,12 @@ _SQL_LIST_CHILDREN = text(
 _LIST_CHILDREN_FIELDS: tuple[str, ...] = tuple(TaskChildRow.model_fields)
 
 _SQL_TASK_EXECUTIONS = text(
-    """
-    SELECT id::text AS id, worker_id::text AS worker_id, status::text AS status, attempt_index,
-           assigned_at, started_at, finished_at, exit_code, outcome
-      FROM task_executions
-     WHERE task_id = :id
-     ORDER BY attempt_index DESC, assigned_at DESC NULLS LAST
+    f"""
+    SELECT e.id::text AS id, e.worker_id::text AS worker_id, e.status::text AS status,
+           e.attempt_index, e.assigned_at, e.started_at, e.finished_at, e.exit_code, e.outcome
+      FROM task_executions e
+     WHERE e.task_id = :id
+     ORDER BY {LATEST_EXECUTION_ORDER_SQL}
     """
 )
 
@@ -219,9 +223,9 @@ _SQL_TASK_EXECUTIONS = text(
 _SQL_TASK_BELONGS = text("SELECT id FROM tasks WHERE id = :id AND workspace_id = :ws")
 
 _SQL_LATEST_EXECUTION = text(
-    "SELECT id::text AS id FROM task_executions "
-    "WHERE task_id = :id "
-    "ORDER BY COALESCE(started_at, assigned_at) DESC, assigned_at DESC, id DESC LIMIT 1"
+    "SELECT e.id::text AS id FROM task_executions e "
+    "WHERE e.task_id = :id "
+    f"ORDER BY {LATEST_EXECUTION_ORDER_SQL} LIMIT 1"
 )
 
 _SQL_EXECUTION_BY_ATTEMPT = text(

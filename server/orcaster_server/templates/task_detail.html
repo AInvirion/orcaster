@@ -328,7 +328,7 @@
       </thead>
       <tbody>
         {% for e in executions %}
-        {% set _is_latest = latest_attempt is not none and e.attempt_index == latest_attempt %}
+        {% set _is_latest = e.id == latest_execution_id %}
         <tr class="execution-row{% if _is_latest %} execution-row-latest{% endif %}">
           <td class="col-exec-attempt">
             <span class="exec-attempt-num">#{{ e.attempt_index if e.attempt_index is not none else '?' }}</span>

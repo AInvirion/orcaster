@@ -19,7 +19,7 @@
   </header>
   {% if latest_artifacts %}
     <p class="artifacts-summary muted">
-      Produced by the latest attempt (#{{ latest_attempt }}).
+      Produced by the latest execution (attempt #{{ latest_attempt }}, marked latest below).
     </p>
     <ul class="artifacts-list">
       {% for a in latest_artifacts %}

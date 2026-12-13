@@ -299,7 +299,9 @@ Click a task id. The page refreshes every 3 seconds and shows:
 - **Forked from #&lt;id&gt;** (**modified params** / **identical params**) and
   **Retried N times (in place)**, when they apply.
 
-**Executions** lists every run, newest attempt marked **latest**:
+**Executions** lists every run, newest first. The first row is marked
+**latest**; it is the execution that `orcaster task output` shows by default
+and the one whose artifacts the page shows:
 
 | Column | Content |
 |--------|---------|
