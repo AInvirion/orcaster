@@ -275,6 +275,7 @@ def test_settings_malformed_key_error_hides_value_from_env_file(
 def test_worker_removes_key_from_environ(monkeypatch, tmp_path: Path, caplog) -> None:
     """Without the pop, a legacy task (``dict(os.environ)``) would inherit the key."""
     monkeypatch.setenv(EGRESS_KEY_ENV, KEY_HEX)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:3128")
     s = Settings(**_settings_kwargs(tmp_path))
     with caplog.at_level(logging.INFO):
         _take_egress_key_from_environ(s)
@@ -291,6 +292,35 @@ def test_worker_warns_when_behind_proxy_without_key(monkeypatch, tmp_path: Path,
     with caplog.at_level(logging.WARNING):
         _take_egress_key_from_environ(s)
     assert f"{EGRESS_KEY_ENV} not set" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("isolation", "proxy", "level"),
+    [
+        ("1", None, "WARNING"),
+        ("1", "", "WARNING"),
+        ("0", None, "INFO"),
+        (None, "", "INFO"),
+    ],
+    ids=["isolation-on-no-proxy", "isolation-on-empty-proxy", "isolation-off", "empty-proxy"],
+)
+def test_worker_without_proxy_reports_topology(
+    monkeypatch, tmp_path: Path, caplog, isolation: str | None, proxy: str | None, level: str
+) -> None:
+    """Empty proxy values count as unset; an isolation marker without a proxy is a
+    broken topology and logs a WARNING instead of the calm INFO line."""
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ORCH_EGRESS_ISOLATION"):
+        monkeypatch.delenv(name, raising=False)
+    if isolation is not None:
+        monkeypatch.setenv("ORCH_EGRESS_ISOLATION", isolation)
+    if proxy is not None:
+        monkeypatch.setenv("HTTPS_PROXY", proxy)
+        monkeypatch.setenv("HTTP_PROXY", proxy)
+    s = Settings(**_settings_kwargs(tmp_path))
+    with caplog.at_level(logging.INFO):
+        assert _take_egress_key_from_environ(s) is False
+    startup = [r for r in caplog.records if r.getMessage().startswith("startup:")]
+    assert [r.levelname for r in startup] == [level]
 
 
 def test_proxy_load_key(monkeypatch, caplog) -> None:

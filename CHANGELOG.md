@@ -45,6 +45,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
   gets that 401 too (it got a 403). Tokens keep working without configuration
   changes and re-enabling a user restores them. (#50)
 
+- Workers skip per-task egress allowlist writes when neither `HTTPS_PROXY` nor
+  `HTTP_PROXY` is configured. The startup sweep of a hard-kill leftover still
+  runs, proxied workers still warn when a write fails, and a worker with
+  `ORCH_EGRESS_ISOLATION=1` but no proxy variable logs a WARNING. (#89)
+
 ## [2.0.5] - 2026-12-13
 
 ### Added
