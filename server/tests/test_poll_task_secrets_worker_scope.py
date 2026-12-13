@@ -254,23 +254,39 @@ async def test_keys_missing_fallback_skips_only_applicable_secrets(
     assert await _deliveries(migrated_db_url) == []
 
 
+@pytest.mark.parametrize("pick", ["open", "push", "preassigned"])
 @pytest.mark.asyncio
 async def test_gate_counts_other_workers_rows_conservatively(
     authed_admin_client: AsyncClient,
     keys_file: Path,  # noqa: F811
     migrated_db_url: str,
+    pick: str,
 ) -> None:
-    """The version gate counts rows of any scope. A worker below the floor does
-    not receive a task whose name only has another worker's row; it stays
-    `queued` for a capable worker."""
+    """The version gate counts rows of any scope in all three picks. A worker
+    below the floor does not receive a task whose name only has another
+    worker's row; it stays `queued` for a capable worker."""
     w1, _ = await _register(authed_admin_client, hostname="worker-a")
-    old, k_old = await _register(authed_admin_client, hostname="old", version="0.46.0")
     await _set_secret("GITHUB_TOKENS", W1, worker_id=w1)
+    options: dict[str, str] = {"target": "1"}
+    if pick == "preassigned":
+        # Assigned while capable, then the worker comes back below the floor.
+        old, k_old = await _register(authed_admin_client, hostname="old")
+        assert (await _poll(authed_admin_client, old, k_old))["task"] is None
+        options["target"] = f"all:{old}"
+    else:
+        old, k_old = await _register(authed_admin_client, hostname="old", version="0.46.0")
+    if pick == "push":
+        options.update(delivery_mode="push", target_worker_id=old)
     task_id = await _create_task(
-        authed_admin_client, target="1", payload={"task_env": ["GITHUB_TOKENS"]}
+        authed_admin_client, **options, payload={"task_env": ["GITHUB_TOKENS"]}
     )
     assert (await _poll(authed_admin_client, old, k_old, version="0.46.0"))["task"] is None
-    assert await _task_status(migrated_db_url, task_id) == "queued"
+    assert await _exec_statuses(migrated_db_url, task_id) == (
+        ["assigned"] if pick == "preassigned" else []
+    )
+    assert await _task_status(migrated_db_url, task_id) == (
+        "dispatching" if pick == "preassigned" else "queued"
+    )
 
 
 def test_worker_scoped_secrets_default_and_wire_shape() -> None:
