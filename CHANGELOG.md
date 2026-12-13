@@ -7,6 +7,14 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Fixed
+
+- User manual: the per-token 5-minute bound on the disabled-user PAT warning
+  now says it holds only while a server process tracks at most 1024 tokens,
+  and what happens above that. New tests pin that eviction behavior and check
+  that the PAT owner stays readable after `require_pat_workspace` commits
+  through the production session factory. (#54, #175)
+
 ## [2.0.6] - 2026-12-13
 
 ### Fixed

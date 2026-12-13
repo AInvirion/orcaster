@@ -3784,7 +3784,12 @@ membership.
 Whoever operates the server sees the rejection in the log as a warning
 (WARNING) per token at most every 5 minutes (per server process), with the
 count of rejected requests; the warning names the user and the token by its id
-and never includes the secret.
+and never includes the secret. That 5-minute bound holds while each server
+process tracks at most 1024 such tokens. Above that, the process forgets the
+least recently used token and logs its pending count at once; if that token is
+used again, it logs a new warning at once. No rejection goes uncounted and
+memory stays bounded, but with more than 1024 tokens in use at the same time
+the log can get up to one warning per request.
 
 #### Revoking a token
 

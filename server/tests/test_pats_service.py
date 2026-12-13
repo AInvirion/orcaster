@@ -318,6 +318,49 @@ async def test_resolve_disabled_owner_warning_state_is_bounded(
     small.reset()
 
 
+async def test_disabled_warning_above_the_pat_cap_evicts_and_relogs(disabled_warning, caplog):
+    # Accepted behavior (#54): memory stays at DISABLED_WARNING_MAX_PATS keys; above
+    # that the least recent PAT is evicted and its pending count is flushed, and a
+    # PAT that comes back after eviction opens a new window and logs at once. The
+    # per-token 5-minute bound therefore holds only with at most 1024 PATs tracked.
+    _, warn = disabled_warning
+    cap = pats_service.DISABLED_WARNING_MAX_PATS
+    assert cap == 1024
+
+    def hit(i: int) -> None:
+        # Same call shape as resolve_pat: key and args are server ids.
+        warn.hit(f"pat-{i}", f"user-{i}", f"pat-{i}")
+
+    def lines() -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.name == "orcaster_server.pats.service"]
+
+    with caplog.at_level(logging.WARNING, logger="orcaster_server.pats.service"):
+        hit(0)  # first line of pat-0
+        hit(0)  # same window: suppressed, pending 1
+        for i in range(1, cap):
+            hit(i)
+        assert len(warn._entries) == cap
+        assert len(lines()) == cap  # one line per PAT, pat-0's second hit pending
+
+        caplog.clear()
+        hit(cap)  # PAT number 1025: evicts pat-0 (least recent) and flushes it
+        assert len(warn._entries) == cap
+        assert "pat-0" not in warn._entries
+        assert lines() == [
+            "PAT rejected: user user-0 is disabled (pat pat-0); 1 request(s) since the last line",
+            f"PAT rejected: user user-{cap} is disabled (pat pat-{cap}); "
+            "1 request(s) since the last line",
+        ]
+
+        caplog.clear()
+        hit(0)  # returns within the old window: new window, logs at once
+        assert len(warn._entries) == cap
+        assert "pat-1" not in warn._entries  # evicted with nothing pending: no line
+        assert lines() == [
+            "PAT rejected: user user-0 is disabled (pat pat-0); 1 request(s) since the last line"
+        ]
+
+
 async def test_resolve_enabled_owner_and_unknown_pat_write_no_warning(
     db_session, disabled_warning, caplog
 ):
@@ -650,3 +693,32 @@ async def test_require_pat_workspace_reuses_the_loaded_user(monkeypatch):
     assert ctx.user is user
     assert ctx.role == "member"
     assert db.commits == 1
+
+
+# --- require_pat_workspace against the production session factory --------
+
+
+async def test_require_pat_workspace_user_is_readable_after_the_real_commit(app_client):
+    # `require_pat_workspace` commits `last_used_at` and then hands out the owner
+    # loaded by resolve_pat. That only works because the production session
+    # factory (`orcaster_server.db`) uses `expire_on_commit=False`: with `True`,
+    # reading these attributes would need lazy IO and fail in async code. (#175)
+    from orcaster_server import db as app_db
+    from orcaster_server.pats import deps as pats_deps
+    from tests.conftest import mint_pat_via_app
+
+    token, user_id = await mint_pat_via_app(role="member", display_name="Real Commit")
+    sm = app_db.get_sessionmaker()
+    assert sm is not None
+    async with sm() as s:
+        ctx = await pats_deps.require_pat_workspace(_bearer_request(token), s)
+        assert str(ctx.user.id) == user_id
+        assert ctx.user.display_name == "Real Commit"
+        assert ctx.user.disabled_at is None
+        assert ctx.role == "member"
+    async with sm() as s:
+        used = await s.execute(
+            text("SELECT last_used_at FROM personal_access_tokens WHERE user_id = :u"),
+            {"u": user_id},
+        )
+        assert used.scalar_one() is not None
