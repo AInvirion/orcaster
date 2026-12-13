@@ -371,6 +371,35 @@ def test_bounded_warning_reschedules_a_timer_whose_loop_closed(caplog):
     assert [r.getMessage() for r in caplog.records] == ["rejected 1", "rejected 2"]
 
 
+def test_bounded_warning_replaces_a_timer_of_an_open_loop_that_is_not_running(caplog):
+    # Loop A stays open but stops running with a pending timer. An event on
+    # loop B must schedule a timer there, and the stale timer of A must be
+    # cancelled so it cannot emit a second line when A runs again.
+    clock = FakeClock()
+    warn = BoundedWarning(
+        logging.getLogger("t.open_loop"), "rejected %d", interval=0.05, clock=clock
+    )
+
+    async def on_a():
+        warn.hit()
+        warn.hit()  # pending 1, timer on loop A
+
+    async def on_b():
+        warn.hit()  # pending 2: needs a timer on loop B
+        await asyncio.sleep(0.2)
+
+    loop_a = asyncio.new_event_loop()
+    try:
+        with caplog.at_level(logging.WARNING, logger="t.open_loop"):
+            loop_a.run_until_complete(on_a())
+            _run_on_new_loop(on_b)
+            assert [r.getMessage() for r in caplog.records] == ["rejected 1", "rejected 2"]
+            loop_a.run_until_complete(asyncio.sleep(0.2))
+        assert [r.getMessage() for r in caplog.records] == ["rejected 1", "rejected 2"]
+    finally:
+        loop_a.close()
+
+
 def test_keyed_bounded_warning_reschedules_timers_across_successive_loops(caplog):
     clock = FakeClock()
     warn = _keyed(clock, interval=0.05)

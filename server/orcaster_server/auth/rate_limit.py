@@ -272,10 +272,10 @@ class BoundedWarning:
     window accumulate and come out in one trailing line when the window closes
     (a `call_later` of the event loop), so a burst that ends before
     another event arrives is also reported in full. If the loop that owns the
-    pending timer closes before it fires, the next event schedules a new timer
-    on the running loop. Use it only from the event-loop thread: it holds no
-    lock. With no running event
-    loop (synchronous tests) the count comes out with the next event after the
+    pending timer closes (or is not the running loop) before it fires, the
+    next event cancels that timer and schedules a new one on the running loop.
+    Use it only from the event-loop thread: it holds no lock. With no running
+    event loop (synchronous tests) the count comes out with the next event after the
     window. The message is fixed: it quotes no client value.
 
     `args` are the fixed arguments that precede the count in the template
@@ -334,24 +334,29 @@ class BoundedWarning:
         if self._last is None or now - self._last >= self._interval:
             self._emit()
             return
-        if self._timer_alive():
-            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        if self._timer_alive(loop):
+            return
+        if self._flush_handle is not None:
+            # Stale timer of another loop (closed, or open but not running):
+            # cancel it so it cannot also fire if that loop runs again.
+            self._flush_handle.cancel()
         self._flush_loop = loop
         self._flush_handle = loop.call_later(
             max(0.0, self._interval - (now - self._last)), self._emit
         )
 
-    def _timer_alive(self) -> bool:
-        """True if a deferred flush is still due to run. A timer whose loop
-        closed (e.g. a restarted loop in the same process) never fires: it
-        does not count, so the next event schedules a fresh one."""
+    def _timer_alive(self, loop: asyncio.AbstractEventLoop) -> bool:
+        """True if a deferred flush is still due to run on `loop`, the running
+        loop. A timer of another loop (closed, e.g. a restarted loop in the
+        same process, or open but not running) does not count, so the next
+        event schedules a fresh one on the running loop."""
         if self._flush_handle is None or self._flush_handle.cancelled():
             return False
-        return self._flush_loop is not None and not self._flush_loop.is_closed()
+        return self._flush_loop is loop
 
 
 class KeyedBoundedWarning:
