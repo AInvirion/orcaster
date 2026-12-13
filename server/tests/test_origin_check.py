@@ -292,8 +292,18 @@ async def test_post_without_session_cookie_is_not_checked(app_client) -> None:
         # `/pre` is not a segment prefix of `/prefix/...`: nothing is stripped.
         ("/prefix/auth/logout", "/pre", False),
         ("/prefix/admin/x", "/prefix", False),
+        # Starlette routes this to `/auth/login/complete` (it does not strip a `root_path`
+        # with a trailing slash); the app-relative path alone would skip the check.
+        ("/auth/login/complete", "/auth/", True),
     ],
-    ids=["prefix-kept", "prefix-stripped", "trailing-slash", "not-a-segment-prefix", "not-auth"],
+    ids=[
+        "prefix-kept",
+        "prefix-stripped",
+        "trailing-slash",
+        "not-a-segment-prefix",
+        "not-auth",
+        "root-path-under-auth",
+    ],
 )
 def test_auth_middleware_strips_root_path_like_the_other_middlewares(
     scope_path, root_path, checked

@@ -301,6 +301,35 @@ async def test_admin_401_hx_redirect_keeps_the_deep_link_under_a_root_path(
 
 
 @pytest.mark.asyncio
+async def test_admin_401_redirects_drop_the_trailing_slash_of_the_root_path(
+    app_client: AsyncClient,
+) -> None:
+    """`root_path="/prefix/"` gives `/prefix/auth/login`, not `/prefix//auth/login`.
+
+    Prefix stripped by the proxy: Starlette does not route a kept prefix when the
+    `root_path` has a trailing slash (404), so only this shape reaches the handler.
+    """
+    from orcaster_server.main import app
+
+    transport = ASGITransport(app=app, root_path=PREFIX + "/")
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        html = await client.get("/admin/tasks", headers={"accept": "text/html"})
+        hx = await client.get(
+            "/admin/tasks",
+            headers={
+                "HX-Request": "true",
+                "HX-Current-URL": "http://test" + PREFIX + "/admin/workers",
+            },
+        )
+
+    expected = PREFIX + "/auth/login?next="
+    assert html.status_code == 303
+    assert html.headers["location"] == expected + quote("/admin/tasks", safe="")
+    assert hx.status_code == 401
+    assert hx.headers["hx-redirect"] == expected + quote("/admin/workers", safe="")
+
+
+@pytest.mark.asyncio
 async def test_admin_401_hx_redirect_ignores_a_current_url_outside_admin(
     app_client: AsyncClient,
 ) -> None:

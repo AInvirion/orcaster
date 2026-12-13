@@ -84,13 +84,23 @@ class AuthOriginCheckMiddleware:
         self.cookie_name = cookie_name
         self.path_prefix = path_prefix
 
+    def _in_scope(self, scope: Scope) -> bool:
+        """True if the request path is under `path_prefix`, with or without `root_path`.
+
+        Starlette does not strip a `root_path` with a trailing slash, the shared helper
+        does. Checking both paths keeps the check on whenever either reading puts the
+        request under `/auth/` (e.g. `root_path="/auth/"`): extra checks only refuse
+        cross-origin requests that carry the session cookie.
+        """
+        path: str = scope["path"]
+        app_path = strip_root_path(path, scope.get("root_path", ""))
+        return path.startswith(self.path_prefix) or app_path.startswith(self.path_prefix)
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if (
             scope["type"] != "http"
             or scope["method"] not in UNSAFE_METHODS
-            or not strip_root_path(scope["path"], scope.get("root_path", "")).startswith(
-                self.path_prefix
-            )
+            or not self._in_scope(scope)
         ):
             await self.app(scope, receive, send)
             return
