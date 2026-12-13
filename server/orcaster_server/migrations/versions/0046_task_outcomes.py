@@ -1,4 +1,4 @@
-"""Generic terminal outcomes: outcome column + removal of a terminal status
+r"""Generic terminal outcomes: outcome column + removal of a terminal status
 
 Revision ID: 0046_task_outcomes
 Revises: 0045_tasks_variant

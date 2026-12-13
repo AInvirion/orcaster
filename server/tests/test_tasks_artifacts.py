@@ -2,9 +2,12 @@
 
 import hashlib
 import io
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from httpx import AsyncClient
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -101,6 +104,50 @@ async def test_upload_bad_lease_409(app_client: AsyncClient, migrated_db_url: st
         files=[("files", ("r.json", io.BytesIO(b"x"), "application/json"))],
     )
     assert r.status_code == 409
+
+
+@pytest.mark.filterwarnings("error:.*HTTP_.*is deprecated")
+@pytest.mark.parametrize(
+    ("filename", "status_code", "detail"),
+    [
+        ("../escape.json", 422, "invalid artifact rel_path: '../escape.json'"),
+        ("big.bin", 413, "artifact 'big.bin' exceeds per-file limit"),
+    ],
+)
+async def test_upload_validation_uses_current_status_codes(
+    monkeypatch: pytest.MonkeyPatch, filename: str, status_code: int, detail: str
+) -> None:
+    from orcaster_server.api import tasks
+
+    monkeypatch.setattr(tasks.app_settings, "artifact_max_file_bytes", 1)
+    session = SimpleNamespace(
+        execute=AsyncMock(
+            side_effect=[
+                Mock(first=Mock(return_value=SimpleNamespace(id="execution", workspace_id="ws"))),
+                Mock(first=Mock(return_value=SimpleNamespace(total_bytes=0, n=0))),
+            ],
+        )
+    )
+
+    async def get_test_session():
+        return session
+
+    async def get_test_worker():
+        return SimpleNamespace(id="worker")
+
+    app = FastAPI()
+    app.include_router(tasks.router)
+    app.dependency_overrides[tasks.get_session] = get_test_session
+    app.dependency_overrides[tasks.require_worker_by_key] = get_test_worker
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/v1/tasks/1/artifacts",
+            data={"lease_token": "lease"},
+            files={"files": (filename, b"ab")},
+        )
+    assert response.status_code == status_code
+    assert response.json() == {"detail": detail}
 
 
 @pytest.mark.asyncio

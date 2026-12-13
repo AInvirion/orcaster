@@ -113,19 +113,16 @@ def _has_output_handler(logger: logging.Logger) -> bool:
 
 
 def _configure_app_logging() -> None:
-    """Make the INFO logs of `app.*` and `alembic` visible on stderr (the journal).
+    """Make the INFO logs of `orcaster_server` and `alembic` visible on stderr by default.
 
-    uvicorn's default config only configures the `uvicorn.*` loggers: the root stays
-    at WARNING with no handler, so the app's INFO lines (`lifespan: ... loaded`,
-    housekeeping, `task_secrets.delivered`) were discarded. The helper only acts on
-    a logger whose records would reach no handler (not counting `NullHandler`) along
-    its propagation chain: in that case it adds a stderr handler to it and, if the
-    logger has no level of its own (`NOTSET`), sets `INFO` as a fallback level. If
-    some handler in the chain already receives its records (explicit operator
-    config, e.g. `uvicorn --log-config` configuring only the root), it touches
-    neither the handler nor the level: the logger keeps its inherited effective
-    level. Idempotent: on a second call the logger already has its own handler and
-    is not modified; the lifespan can run several times in the same process.
+    Uvicorn's default config leaves the root logger at WARNING without a handler.
+    If the propagation chain has a handler configured other than a `NullHandler`,
+    the helper defers to that configuration regardless of handler levels or filters.
+    Otherwise it adds a stderr handler and sets the logger's level to INFO if it was
+    NOTSET. Later calls see the fallback handler already installed.
+
+    Records still propagate. A root handler added after the fallback handler can
+    therefore emit a second copy of the same record.
     """
     for name in _APP_LOGGERS:
         logger = logging.getLogger(name)
@@ -179,13 +176,13 @@ def _report_boot_error(label: str, exc: BaseException) -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    _configure_app_logging()
-    log = logging.getLogger(__name__)
     housekeeping_task: asyncio.Task[None] | None = None
     housekeeping_stop: asyncio.Event | None = None
     listener_task: asyncio.Task[None] | None = None
     listener_stop: asyncio.Event | None = None
     try:
+        _configure_app_logging()
+        log = logging.getLogger(__name__)
         if settings.migrate_on_startup and settings.database_url:
             log.info("lifespan: applying alembic migrations to head")
             try:
