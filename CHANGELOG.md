@@ -69,6 +69,9 @@ This project versions the system as a whole (server + client + CLI) under a sing
   API errors, admin error pages and the API docs `Cache-Control` using the
   app-relative path. (#79, #60)
 
+- The admin task list and detail page no longer show "waiting for an eligible
+  worker" after a task's dispatch window expires. (#56)
+
 ## [2.0.3] - 2026-12-12
 
 ### Fixed
