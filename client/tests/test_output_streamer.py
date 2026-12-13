@@ -133,10 +133,34 @@ async def test_output_413_logs_and_skips_rejected_single_event(
     assert s._queue_bytes == 0
     (encoded_size,) = rejected_sizes
     (message,) = [record.message for record in caplog.records if record.levelno == logging.ERROR]
-    assert "task_id=1" in message
+    assert "task_id=1 " in message
     assert "seq=2" in message
     assert f"encoded_bytes={encoded_size}" in message
     assert rejected_text.rstrip("\x00") not in caplog.text
+
+
+async def test_output_413_split_stops_after_lease_lost() -> None:
+    attempted = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seqs = [ev["seq"] for ev in json.loads(request.content)["events"]]
+        attempted.append(seqs)
+        if len(seqs) > 1:
+            return httpx.Response(413)
+        return httpx.Response(409)
+
+    async with OrchestratorAPI(
+        "http://test", api_key="key", transport=httpx.MockTransport(handle)
+    ) as api:
+        s = _mk(api)
+        for _ in range(4):
+            await s.feed(stdout="x")
+        await asyncio.wait_for(s.aclose(), timeout=2)
+
+    # The 409 on the first half kills the streamer: the second half is never sent.
+    assert attempted == [[1, 2, 3, 4], [1, 2], [1]]
+    assert s._queue_bytes == 0
+    assert not s._queue
 
 
 async def test_seq_is_monotonic_and_ts_iso8601() -> None:
