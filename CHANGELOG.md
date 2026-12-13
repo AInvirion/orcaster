@@ -7,6 +7,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+## [2.0.4] - 2026-12-13
+
 ### Fixed
 
 - Worker output batches now account for JSON event overhead. When the server
