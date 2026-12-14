@@ -62,8 +62,8 @@ def safe_admin_path(raw: str | None) -> str | None:
     Prevents open redirect and escaping /admin: only accepts `/admin` as a whole
     first segment (`/admin`, `/admin/...`, `/admin?...`), which already rules out
     `//host`, absolute URLs and `/administrator`; no `.`/`..` path segments, also
-    percent-encoded (the browser resolves `/admin/%2e%2e/x` to `/x`); no backslash
-    and no control characters. Returns the clean value or None if it does not
+    percent-encoded (the browser resolves `/admin/%2e%2e/x` to `/x`); no backslash,
+    no `#` and no control characters. Returns the clean value or None if it does not
     validate.
     """
     if not raw:
@@ -76,7 +76,11 @@ def safe_admin_path(raw: str | None) -> str | None:
     # No control characters (leading/trailing spaces, newlines, tabs)
     if raw != raw.strip():
         return None
-    if "\n" in raw or "\r" in raw or "\t" in raw:
+    # Any C0 control or DEL: the browser drops some of them while parsing a URL.
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
+        return None
+    # No fragment: the browser cuts the path at `#` before resolving dot segments.
+    if "#" in raw:
         return None
     # Browsers treat `%2e` as a dot when resolving dot segments; decoding `%2f`
     # too also refuses segments a server might resolve after decoding.

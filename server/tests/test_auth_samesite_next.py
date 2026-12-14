@@ -166,6 +166,11 @@ async def test_valid_admin_next_rendered_correctly(app_client: AsyncClient) -> N
         "/administrator",
         "/adminx/tasks",
         "/admin#x",
+        "/admin/..#",
+        "/admin/%2e%2e#x",
+        "/admin/..\x01",
+        "/admin/..\x1b",
+        "/admin/tasks\x7f",
     ],
 )
 def test_safe_admin_path_refuses_paths_outside_the_admin_segment(raw: str) -> None:
