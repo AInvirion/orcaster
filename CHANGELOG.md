@@ -14,6 +14,12 @@ This project versions the system as a whole (server + client + CLI) under a sing
   and never matching a browser's RP ID. Valid values are normalized as before.
   (#131)
 
+- The server now logs one warning when `ARTIFACT_INDICATOR_SYNC_WORKSPACES`
+  names no existing workspace (a typo, a renamed workspace or a JSON list),
+  which hides the sync status in every workspace. It warns once per value,
+  not on every indicator poll; unknown slugs still never cause an error.
+  (#163)
+
 ## [2.0.10] - 2026-12-14
 
 ### Fixed

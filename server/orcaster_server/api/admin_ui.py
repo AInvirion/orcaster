@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import zipfile
 from collections.abc import AsyncIterator, Iterator, Mapping
@@ -125,6 +126,8 @@ from orcaster_server.workspaces.service import (
     rename_workspace,
     set_active_workspace,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin", tags=["admin-ui"], include_in_schema=False)
 
@@ -3125,6 +3128,34 @@ async def admin_storage_partial(
 
 
 _SQL_WORKSPACE_SLUG = text("SELECT slug FROM workspaces WHERE id = :workspace_id")
+_SQL_ANY_WORKSPACE_SLUG = text("SELECT EXISTS (SELECT 1 FROM workspaces WHERE slug = ANY(:slugs))")
+
+# ARTIFACT_INDICATOR_SYNC_WORKSPACES values already checked against `workspaces`,
+# so a value that matches no workspace is warned about once per process, not on
+# every indicator poll.
+_sync_scope_checked: set[frozenset[str]] = set()
+
+
+async def _warn_if_sync_scope_matches_nothing(
+    session: AsyncSession, allowed: frozenset[str]
+) -> None:
+    """Log one warning when no slug in the setting names an existing workspace.
+
+    Such a value (a typo, a renamed workspace, a JSON list) hides the sync
+    status in every workspace; without the warning nothing says why.
+    """
+    if allowed in _sync_scope_checked:
+        return
+    _sync_scope_checked.add(allowed)
+    exists = (
+        await session.execute(_SQL_ANY_WORKSPACE_SLUG, {"slugs": sorted(allowed)})
+    ).scalar_one()
+    if not exists:
+        logger.warning(
+            "ARTIFACT_INDICATOR_SYNC_WORKSPACES matches no workspace (slugs: %s); "
+            "the sync status is hidden in every workspace",
+            ", ".join(sorted(allowed)),
+        )
 
 
 async def _workspace_sees_sync_status(session: AsyncSession, workspace_id: str) -> bool:
@@ -3138,7 +3169,11 @@ async def _workspace_sees_sync_status(session: AsyncSession, workspace_id: str) 
     slug = (
         await session.execute(_SQL_WORKSPACE_SLUG, {"workspace_id": workspace_id})
     ).scalar_one_or_none()
-    return slug in allowed
+    if slug in allowed:
+        _sync_scope_checked.add(allowed)
+        return True
+    await _warn_if_sync_scope_matches_nothing(session, allowed)
+    return False
 
 
 # auth: gated by require_workspace (session + membership); role-based authz (owner/member) TODO

@@ -7,6 +7,7 @@ with the configured suffix, in the active workspace. The default suffix is empty
 
 from __future__ import annotations
 
+import logging
 import uuid
 
 import pytest
@@ -25,6 +26,14 @@ def _indicator_on(monkeypatch) -> None:
     from orcaster_server.config import settings as app_settings
 
     monkeypatch.setattr(app_settings, "artifact_indicator_suffix", ".report.json")
+
+
+@pytest.fixture(autouse=True)
+def _reset_sync_scope_warning(monkeypatch) -> None:
+    """The no-match warning is once per process: each test starts unwarned."""
+    from orcaster_server.api import admin_ui
+
+    monkeypatch.setattr(admin_ui, "_sync_scope_checked", set(), raising=False)
 
 
 async def _seed_signature_raw(
@@ -426,3 +435,63 @@ async def test_sync_scope_tolerates_unknown_slugs_and_spaces(
     rb = await authed_admin_client.get("/admin/artifact-indicator", headers={"HX-Request": "true"})
     assert rb.status_code == 200, rb.text
     _assert_sync_hidden(rb.text)
+
+
+_NO_MATCH_WARNING = "ARTIFACT_INDICATOR_SYNC_WORKSPACES matches no workspace"
+
+
+def _no_match_warnings(caplog) -> list[logging.LogRecord]:
+    return [
+        rec
+        for rec in caplog.records
+        if rec.levelno == logging.WARNING and _NO_MATCH_WARNING in rec.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sync_scope_matching_no_workspace_warns_once(
+    authed_admin_client: AsyncClient, migrated_db_url: str, monkeypatch, tmp_path, caplog
+) -> None:
+    """A value whose slugs match no workspace logs one warning naming them, not
+    one per poll, and the indicator still answers 200 with only produced."""
+    from orcaster_server.config import settings as app_settings
+
+    monkeypatch.setattr(
+        app_settings, "artifact_indicator_sync_status_path", _write_status(tmp_path)
+    )
+    monkeypatch.setattr(
+        app_settings, "artifact_indicator_sync_workspaces", '["no-such-ws", typo-ws'
+    )
+
+    caplog.set_level(logging.WARNING, logger="orcaster_server.api.admin_ui")
+    for _ in range(3):
+        r = await authed_admin_client.get(
+            "/admin/artifact-indicator", headers={"HX-Request": "true"}
+        )
+        assert r.status_code == 200, r.text
+        _assert_sync_hidden(r.text)
+
+    warnings = _no_match_warnings(caplog)
+    assert len(warnings) == 1, [w.getMessage() for w in warnings]
+    assert "typo-ws" in warnings[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_sync_scope_with_a_matching_slug_does_not_warn(
+    authed_admin_client: AsyncClient, migrated_db_url: str, monkeypatch, tmp_path, caplog
+) -> None:
+    """One existing slug is enough: an unlisted workspace polling does not warn."""
+    from orcaster_server.config import settings as app_settings
+
+    slug_a, client_a = await _workspace_with_client("ws-scope-ok")
+    await client_a.aclose()
+    monkeypatch.setattr(
+        app_settings, "artifact_indicator_sync_status_path", _write_status(tmp_path)
+    )
+    monkeypatch.setattr(app_settings, "artifact_indicator_sync_workspaces", f"no-such-ws,{slug_a}")
+
+    caplog.set_level(logging.WARNING, logger="orcaster_server.api.admin_ui")
+    r = await authed_admin_client.get("/admin/artifact-indicator", headers={"HX-Request": "true"})
+    assert r.status_code == 200, r.text
+    _assert_sync_hidden(r.text)
+    assert _no_match_warnings(caplog) == []
