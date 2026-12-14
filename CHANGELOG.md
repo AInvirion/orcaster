@@ -22,6 +22,13 @@ This project versions the system as a whole (server + client + CLI) under a sing
   characters; characters a path may carry unencoded (`+`, `@`, ...) stay
   literal, and the htmx deep link keeps its `next` under such a prefix.
   (#192, #193)
+- A worker's remembered task-secret refusal is now dropped after the keyring
+  cache is reset or the keys are loaded from a new `TASK_SECRETS_KEYS_PATH`,
+  instead of staying valid for up to 30 seconds. The first load of the keys
+  in a process still keeps the memory valid. (#132)
+- A worker's remembered task-secret refusal is now dropped on its next poll
+  when the server's keyring is replaced by any means, not only when the keys
+  file changes on disk, instead of staying valid for up to 30 seconds. (#132)
 
 ## [2.0.9] - 2026-12-14
 

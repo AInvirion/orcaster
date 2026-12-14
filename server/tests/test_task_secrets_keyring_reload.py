@@ -261,3 +261,79 @@ def test_require_keyring_without_a_path_still_refuses(monkeypatch: pytest.Monkey
     keyring.reset_keyring_cache()
     with pytest.raises(service.TaskSecretsUnconfigured):
         service.require_keyring()
+
+
+def test_first_lazy_load_keeps_the_generation(keys: tuple[Path, bytes]) -> None:
+    generation = keyring.keyring_generation()
+    assert keyring.get_keyring() is not None
+    assert keyring.keyring_generation() == generation
+
+
+def test_reset_advances_the_generation(keys: tuple[Path, bytes]) -> None:
+    keyring.get_keyring()
+    generation = keyring.keyring_generation()
+    keyring.reset_keyring_cache()
+    assert keyring.keyring_generation() == generation + 1
+    assert keyring.get_keyring() is not None
+    assert keyring.keyring_generation() == generation + 1
+
+
+def test_load_under_a_new_path_advances_the_generation(
+    keys: tuple[Path, bytes], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old_ring = keyring.get_keyring()
+    generation = keyring.keyring_generation()
+    other = tmp_path / "other-keys"
+    other.write_text(Fernet.generate_key().decode() + "\n")
+    monkeypatch.setattr(settings, "task_secrets_keys_path", str(other))
+
+    new_ring = keyring.get_keyring()
+
+    assert new_ring is not None and new_ring is not old_ring
+    assert keyring.keyring_generation() == generation + 1
+    assert keyring.get_keyring() is new_ring
+    assert keyring.keyring_generation() == generation + 1
+
+
+def test_failed_load_under_a_new_path_keeps_the_generation(
+    keys: tuple[Path, bytes], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keyring.get_keyring()
+    generation = keyring.keyring_generation()
+    bad = tmp_path / "bad-keys"
+    bad.write_text("not-a-fernet-key\n")
+    monkeypatch.setattr(settings, "task_secrets_keys_path", str(bad))
+
+    with pytest.raises(keyring.KeyringError):
+        keyring.get_keyring()
+    assert keyring.keyring_generation() == generation
+
+
+def test_reload_loads_a_new_path_and_advances_the_generation(
+    keys: tuple[Path, bytes], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old_ring = keyring.get_keyring()
+    generation = keyring.keyring_generation()
+    other = tmp_path / "other-keys"
+    other.write_text(Fernet.generate_key().decode() + "\n")
+    monkeypatch.setattr(settings, "task_secrets_keys_path", str(other))
+
+    assert keyring.reload_keyring_if_changed() is True
+
+    assert keyring.keyring_generation() == generation + 1
+    new_ring = keyring.get_keyring()
+    assert new_ring is not None and new_ring is not old_ring
+    assert keyring.keyring_generation() == generation + 1
+
+
+def test_reload_keeps_the_cache_when_the_new_path_is_invalid(
+    keys: tuple[Path, bytes], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keyring.get_keyring()
+    generation = keyring.keyring_generation()
+    bad = tmp_path / "bad-keys"
+    bad.write_text("not-a-fernet-key\n")
+    monkeypatch.setattr(settings, "task_secrets_keys_path", str(bad))
+
+    assert keyring.reload_keyring_if_changed() is False
+    assert keyring.keyring_generation() == generation
