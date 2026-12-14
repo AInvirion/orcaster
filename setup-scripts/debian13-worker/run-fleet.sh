@@ -215,7 +215,7 @@ for i in $(seq 1 "$WORKER_COUNT"); do
 done
 if [ -n "$no_creds" ]; then
     die "These worker(s) have no credentials, no worker was touched:$no_creds
-    These workers have no effective ORCH_ENROLLMENT_TOKEN and their volumes
+    they have no effective ORCH_ENROLLMENT_TOKEN and their volumes
     have no state.json with worker_id and api_key. The worker ignores
     ORCH_API_KEY. Mint a multi-use token and put it in setup.env."
 fi
@@ -671,7 +671,8 @@ printf "\n=== 1/2 · Client deployment: %s container(s) started ===\n" "$WORKER_
 : "${ENROLL_WAIT:=120}"
 : "${ENROLL_POLL:=5}"
 elapsed=0
-# Retain each pending worker's last probe error across polls for the timeout.
+# Keep each pending worker's latest probe error for the timeout message. A
+# later poll that succeeds or reports "not enrolled" clears it.
 declare -a last_probe_error=()
 while true; do
     pending=()
@@ -690,14 +691,17 @@ while true; do
     [ -z "${pending[*]-}" ] && break
     if [ "$elapsed" -ge "$ENROLL_WAIT" ]; then
         probe_errors=""
+        probe_hint=""
         for i in "${pending[@]}"; do
             if [ -n "${last_probe_error[i]:-}" ]; then
                 probe_errors+="
     Last enrollment probe error for worker $i (volume $(worker_volume "$i")):
     ${last_probe_error[i]}"
+                probe_hint="
+    Check Podman, the subuid/subgid mappings and the runtime directory for $WORKER_USER."
             fi
         done
-        die "Enrollment timeout (${ENROLL_WAIT}s): worker(s) not enrolled: ${pending[*]}.$probe_errors
+        die "Enrollment timeout (${ENROLL_WAIT}s): worker(s) not enrolled: ${pending[*]}.$probe_errors$probe_hint
     Check the token (expired or max_uses exhausted?) and the container logs:
     podman logs orcaster-worker-<N> (as the worker user)."
     fi

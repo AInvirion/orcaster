@@ -743,6 +743,7 @@ W
     run bash "$SCRIPT"
     [ "$status" -eq 0 ]
     assert_out "$output" "2/2"
+    refute_out "$output" "database is locked"
     [ "$(grep -c 'podman volume exists orcaster-data-2' "$CALLS")" -eq 2 ]
 }
 
@@ -758,6 +759,8 @@ W
     assert_out "$output" "worker 2 (volume orcaster-data-2)"
     assert_out "$output" "cannot open storage database"
     refute_out "$output" "database is locked"
+    assert_out "$output" "Check Podman, the subuid/subgid mappings"
+    refute_out "$output" "key-1"
     refute_out "$output" "2/2"
     [ "$(grep -c 'podman volume exists orcaster-data-2' "$CALLS")" -eq 2 ]
 }
