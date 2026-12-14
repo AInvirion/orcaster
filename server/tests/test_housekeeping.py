@@ -434,6 +434,33 @@ async def test_expire_assigned_skips_a_locked_task_and_closes_it_next_pass(
 
 
 @pytest.mark.asyncio
+async def test_expire_assigned_recovery_bound_does_not_count_locked_tasks(
+    app_client, migrated_db_url: str, monkeypatch
+) -> None:
+    # A task skipped by `SKIP LOCKED` must not use a slot of the recovery bound.
+    monkeypatch.setattr(housekeeping, "_RECOVER_EXPIRED_MAX_TASKS", 2)
+    done = await _insert_worker(migrated_db_url, hostname="lb-done")
+    late = await _insert_worker(migrated_db_url, hostname="lb-late")
+    stuck = [
+        await _insert_all_available_task(
+            migrated_db_url, [(done, "completed", 0, None), (late, "expired", 0, None)]
+        )
+        for _ in range(3)
+    ]
+    holder = create_async_engine(migrated_db_url)
+    try:
+        async with holder.begin() as conn:
+            await conn.execute(
+                text("SELECT 1 FROM tasks WHERE id = :t FOR UPDATE"), {"t": stuck[0]}
+            )
+            await asyncio.wait_for(_expire_pass(migrated_db_url), timeout=10)
+            states = [(await _task_state(migrated_db_url, t))[0] for t in stuck]
+            assert states == ["dispatching", "failed", "failed"]
+    finally:
+        await holder.dispose()
+
+
+@pytest.mark.asyncio
 async def test_expire_assigned_leaves_a_paused_task_paused_until_resume(
     app_client, migrated_db_url: str
 ) -> None:

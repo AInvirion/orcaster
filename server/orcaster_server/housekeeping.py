@@ -301,8 +301,9 @@ _COUNT_HELD_ASSIGNED_SQL = text(
 # committed expiry through the recovery statement below.
 #
 # Fresh: the tasks whose rows THIS pass expired, checked in the same transaction
-# as the expiry, so a concurrent completion cannot leave them open. The set is
-# bounded by what one pass expires.
+# as the expiry, so a concurrent completion cannot leave them open. This set is
+# NOT capped: it holds every task whose rows this pass expired (large after an
+# outage, when many assignments time out at once).
 _EXPIRED_IN_CURRENT_EPOCH = """
     EXISTS (
         SELECT 1 FROM task_executions e
@@ -323,7 +324,8 @@ _LOCK_EXPIRED_TASKS_SQL = text(
     """
 )
 
-# Recovery: tasks left open by previous versions (or skipped above) whose
+# Recovery: tasks left open by previous versions, skipped above by `SKIP LOCKED`,
+# or missed by a concurrent `/complete` in an earlier pass, whose
 # current snapshot has an expired row and no active one. Every candidate closes,
 # so the `LIMIT` bounds the locks held per pass and later passes drain the rest.
 _RECOVER_EXPIRED_MAX_TASKS = 100
