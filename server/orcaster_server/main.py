@@ -39,6 +39,7 @@ from orcaster_server.api_errors import API_V1_ERROR_CODES
 from orcaster_server.auth import AuthConfig, make_auth
 from orcaster_server.auth.models import AuthBase
 from orcaster_server.auth.origin import AuthOriginCheckMiddleware
+from orcaster_server.auth.router import safe_admin_path
 from orcaster_server.body_limit import BodyLimitMiddleware, BodyLimitRule
 from orcaster_server.config import settings, webauthn_rp_id_mismatch
 from orcaster_server.deps import SESSION_COOKIE
@@ -636,7 +637,9 @@ async def _http_exception_handler(request: Request, exc: HTTPException) -> Respo
         return await _default_http_exception_handler(request, exc)
     if exc.status_code == 401 and path.startswith("/admin"):
         # The `Location` is seen by the browser: under a `root_path` it needs the prefix.
-        login_url = (request.scope.get("root_path") or "").rstrip("/") + _LOGIN_URL
+        # Encoded once so `Location` and `HX-Redirect` carry the same URL.
+        root_path = (request.scope.get("root_path") or "").rstrip("/")
+        login_url = urllib.parse.quote(root_path, safe="/") + _LOGIN_URL
         if _is_hx(request):
             # htmx: 401 + HX-Redirect makes the browser navigate to the login.
             # We try to preserve the deep link via HX-Current-URL if it is present
@@ -647,10 +650,8 @@ async def _http_exception_handler(request: Request, exc: HTTPException) -> Respo
                 parsed = urllib.parse.urlsplit(hx_current)
                 # The browser URL carries the `root_path` prefix; `next` is app-relative.
                 hx_path = strip_root_path(parsed.path, request.scope.get("root_path", ""))
-                if hx_path.startswith("/admin"):
-                    target = hx_path
-                    if parsed.query:
-                        target = target + "?" + parsed.query
+                target = hx_path + ("?" + parsed.query if parsed.query else "")
+                if safe_admin_path(target):
                     redirect_target = login_url + "?next=" + urllib.parse.quote(target, safe="")
             return Response(
                 status_code=status.HTTP_401_UNAUTHORIZED,

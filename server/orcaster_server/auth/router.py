@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import re
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Annotated
@@ -58,13 +59,17 @@ def _clean_display_name(raw: str) -> str | None:
 def safe_admin_path(raw: str | None) -> str | None:
     """Validates that `raw` is a local path under /admin that is safe to redirect to.
 
-    Prevents open redirect: only accepts paths that start with /admin
-    (which already rules out `//host` and absolute URLs), without backslash, without
-    control characters. Returns the clean value or None if it does not validate.
+    Prevents open redirect and escaping /admin: only accepts `/admin` as a whole
+    first segment (`/admin`, `/admin/...`, `/admin?...`), which already rules out
+    `//host`, absolute URLs and `/administrator`; no `.`/`..` path segments, also
+    percent-encoded (the browser resolves `/admin/%2e%2e/x` to `/x`); no backslash
+    and no control characters. Returns the clean value or None if it does not
+    validate.
     """
     if not raw:
         return None
-    if not raw.startswith("/admin"):
+    path = raw.split("?", 1)[0]
+    if path != "/admin" and not path.startswith("/admin/"):
         return None
     if "\\" in raw:
         return None
@@ -72,6 +77,11 @@ def safe_admin_path(raw: str | None) -> str | None:
     if raw != raw.strip():
         return None
     if "\n" in raw or "\r" in raw or "\t" in raw:
+        return None
+    # Browsers treat `%2e` as a dot when resolving dot segments; decoding `%2f`
+    # too also refuses segments a server might resolve after decoding.
+    decoded = urllib.parse.unquote(path)
+    if "\\" in decoded or any(seg in (".", "..") for seg in decoded.split("/")):
         return None
     return raw
 

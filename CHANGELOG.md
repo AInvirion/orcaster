@@ -14,6 +14,12 @@ This project versions the system as a whole (server + client + CLI) under a sing
   another worker), in the same order as the default `task output` and the
   `task get` execution list. It used to pick by execution UUID, which is
   arbitrary. (#197, #200)
+- The sign-in `next` must now stay under the `/admin` segment: `/admin/../x`,
+  `/admin/%2e%2e/x` (any `.`/`..` segment, also percent-encoded) and
+  `/administrator` are refused, on the login page and for the htmx deep link.
+  The admin 401 login URL encodes the `root_path` once, so `Location` and
+  `HX-Redirect` carry the same URL for a prefix with spaces or non-ASCII
+  characters. (#192, #193)
 
 ## [2.0.9] - 2026-12-14
 

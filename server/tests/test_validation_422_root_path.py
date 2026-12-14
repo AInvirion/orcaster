@@ -422,3 +422,23 @@ def test_is_api_v1_path(path: str, expected: bool) -> None:
     from orcaster_server.paths import is_api_v1_path
 
     assert is_api_v1_path(path) is expected
+
+
+@pytest.mark.asyncio
+async def test_admin_401_location_and_hx_redirect_encode_the_root_path_alike(
+    app_client: AsyncClient,
+) -> None:
+    """A `root_path` with a space gives the same encoded login URL in both headers (#193)."""
+    from orcaster_server.main import app
+
+    transport = ASGITransport(app=app, root_path="/my prefix")
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        html = await client.get("/admin/tasks", headers={"accept": "text/html"})
+        hx = await client.get("/admin/tasks", headers={"HX-Request": "true"})
+
+    assert html.status_code == 303
+    assert hx.status_code == 401
+    assert html.headers["location"] == "/my%20prefix/auth/login?next=" + quote(
+        "/admin/tasks", safe=""
+    )
+    assert hx.headers["hx-redirect"] == "/my%20prefix/auth/login"
