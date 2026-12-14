@@ -7,6 +7,13 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Fixed
+
+- `WEBAUTHN_RP_ID` with an empty label (`a..b`, `.example.com`) is now refused
+  at startup like other invalid values, instead of being accepted unchanged
+  and never matching a browser's RP ID. Valid values are normalized as before.
+  (#131)
+
 ## [2.0.10] - 2026-12-14
 
 ### Fixed

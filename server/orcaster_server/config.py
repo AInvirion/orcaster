@@ -59,9 +59,14 @@ def canonical_rp_id(value: str) -> str:
     try:
         # UTS 46 maps an ideographic full stop (U+3002) to `.`, so the trailing dot
         # can appear only after the conversion.
-        return _ascii_host(rp_id).rstrip(".")
+        rp_id = _ascii_host(rp_id).rstrip(".")
     except (idna.IDNAError, UnicodeError) as exc:
         raise _bad_rp_id(raw, f"domain cannot be converted to ASCII: {exc}") from exc
+    # An ASCII value skips the IDNA conversion, which would refuse it: `a..b` or
+    # `.example.com` is no domain and can never match a browser's RP ID.
+    if "" in rp_id.split("."):
+        raise _bad_rp_id(raw, "empty label")
+    return rp_id
 
 
 def webauthn_rp_id_mismatch(rp_id: str, origin: str) -> str | None:
