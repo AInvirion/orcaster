@@ -54,5 +54,6 @@ if [[ "$major" != v0 && "$major" != v1 ]]; then
         echo "ERROR: module path $module_path at $COMMIT must end in /$major for $TAG." >&2
         exit 1
     fi
+    echo "OK  module path $module_path matches $major"
 fi
 echo "OK  $GO_TAG and $TAG point at $COMMIT"

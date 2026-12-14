@@ -274,7 +274,7 @@ Or with the CLI. Install `orcaster` in one of three ways:
 
   Each release `vX.Y.Z` also carries the Go module tag `orcaster/vX.Y.Z`, so
   `@vX.Y.Z` pins a release. The `/v2` module path is available starting with
-  `v2.0.9`. Starting with `v2.1.0`, `orcaster version` prints the installed
+  `v2.0.9`. In releases after `v2.0.9`, `orcaster version` prints the installed
   module version.
 
 - or build it from the checkout with `make build orcaster`. The binary is

@@ -37,7 +37,7 @@ go install github.com/AInvirion/orcaster/orcaster/v2@latest
 ```
 
 Pin a release with `@vX.Y.Z`. The `/v2` module path is available starting with
-`v2.0.9`. Starting with `v2.1.0`, `orcaster version` prints the installed module
+`v2.0.9`. In releases after `v2.0.9`, `orcaster version` prints the installed module
 version, and the CLI sends it in the HTTP User-Agent. Release archives and
 `make build orcaster` use the version set at build time.
 

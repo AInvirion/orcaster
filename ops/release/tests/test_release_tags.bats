@@ -134,3 +134,26 @@ commit_module() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"cannot read orcaster/go.mod at $C1"* ]]
 }
+
+@test "check-tags: checks the module path of a prerelease tag" {
+    commit_module v2
+    local release_commit
+    release_commit="$(git rev-parse HEAD)"
+    bash "$TAG_SCRIPT" v2.0.10-rc.1 --push
+    run bash "$CHECK_SCRIPT" v2.0.10-rc.1 "$release_commit"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"module path example.invalid/orcaster/v2 matches v2"* ]]
+}
+
+@test "check-tags: fails when go.mod at the tagged commit is not valid" {
+    mkdir -p orcaster
+    printf 'not a go.mod\n' > orcaster/go.mod
+    git add orcaster/go.mod
+    git commit -q -m "Break go.mod"
+    local release_commit
+    release_commit="$(git rev-parse HEAD)"
+    bash "$TAG_SCRIPT" v2.1.0 --push
+    run bash "$CHECK_SCRIPT" v2.1.0 "$release_commit"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot determine the Go module path at $release_commit"* ]]
+}

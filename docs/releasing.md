@@ -45,7 +45,7 @@ Server, worker and CLI share one version, `vX.Y.Z`.
   pushes both tags. The workflow checks the module tag and, for major versions
   2 and later, the `/vN` suffix declared in `go.mod` at the release commit.
   GoReleaser ignores the module tag (`git.ignore_tags`) when naming assets.
-- Starting with `v2.1.0`, `orcaster version` and the HTTP User-Agent use the
+- In releases after `v2.0.9`, `orcaster version` and the HTTP User-Agent use the
   installed module version when GoReleaser or `make build orcaster` has not
   injected a version. A build without either version reports `dev`. CI builds
   the CLI with `make build-orcaster` and checks that it reports the git version.
@@ -110,10 +110,12 @@ the end it prints the release title, the asset list and the path of the notes.
 
 After publishing, verify that the public Go proxy resolves the new version.
 Run this from the release checkout and replace `vX.Y.Z` with the release tag.
+The empty `GONOPROXY` and `GOPRIVATE` make sure the query goes to the proxy.
 
 ```sh
 module_path="$(cd orcaster && GOWORK=off go list -m)"
-GOPROXY=https://proxy.golang.org go list -m "$module_path@vX.Y.Z"
+GOPROXY=https://proxy.golang.org GONOPROXY= GOPRIVATE= \
+    go list -m "$module_path@vX.Y.Z"
 ```
 
 ## If the release body check fails
