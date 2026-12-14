@@ -366,6 +366,8 @@ async def test_worker_warns_once_at_startup_for_lowercase_only_proxies(
     assert "lowercase" in warning
     assert "per-task allowlist" in warning and "disabled" in warning
     assert "HTTPS_PROXY" in warning and "HTTP_PROXY" in warning
+    assert "strict tasks get no proxy unless they declare the lowercase names" in warning
+    assert "make up client" in warning
     assert "example-password" not in caplog.text
 
 

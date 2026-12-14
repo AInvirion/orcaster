@@ -857,9 +857,10 @@ def _take_egress_key_from_environ(settings: Settings) -> bool:
     proxy_configured = bool(os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY"))
     if not proxy_configured and (os.environ.get("https_proxy") or os.environ.get("http_proxy")):
         log.warning(
-            "startup: per-task allowlist writes are disabled because only lowercase proxy "
-            "variables (https_proxy or http_proxy) are set. Set HTTPS_PROXY or HTTP_PROXY "
-            "for the worker's egress proxy."
+            "startup: only lowercase proxy variables (https_proxy or http_proxy) are set: "
+            "per-task allowlist writes are disabled and strict tasks get no proxy unless "
+            "they declare the lowercase names. If a proxy reads the per-task allowlist, set "
+            "HTTPS_PROXY or HTTP_PROXY and recreate with `make up client`."
         )
         return False
     if not proxy_configured and os.environ.get("ORCH_EGRESS_ISOLATION") == "1":

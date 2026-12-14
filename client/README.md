@@ -734,7 +734,10 @@ run with the same scrubbed env as the task commands
 proxy variables are injected there too. At startup the worker logs one WARNING
 for each lowercase proxy name of its environment that differs from its uppercase
 name (the name only, never the value), and one warning per execution, with the
-task id, when a strict task declares none of the proxy names.
+task id, when a strict task declares none of the proxy names. If only lowercase
+proxy names are set (no `HTTPS_PROXY` or `HTTP_PROXY`), the worker logs instead
+one startup WARNING: it does not write the per-task allowlist, and strict tasks
+get no proxy unless they declare the lowercase names.
 
 ### Recommended allowlist for tasks that download packages or data
 
