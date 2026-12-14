@@ -62,7 +62,15 @@ M
     cat > "$T/bin/sudo" <<'M'
 #!/usr/bin/env bash
 echo "sudo $*" >> "$CALLS"
+if [[ "$*" == *" bash -s" ]]; then exec bash -s; fi
 exit 0
+M
+    cat > "$T/bin/podman" <<'M'
+#!/usr/bin/env bash
+[ "$#" -eq 3 ] && [ "$1" = version ] && [ "$2" = --format ] \
+    && [ "$3" = '{{.Client.Version}}' ] || exit 2
+printf '%s\n' "${PODMAN_TEST_VERSION:-5.4.2}"
+exit "${PODMAN_TEST_STATUS:-0}"
 M
     cat > "$T/bin/apt-get" <<'M'
 #!/usr/bin/env bash
@@ -114,7 +122,7 @@ M
     # `install -d` of line 84 (mocked above: does mkdir -p of the last argument)
     # creates it, empty, only then. The chown -R over $INSTALL_DIR runs
     # afterwards, against that empty directory.
-    chmod +x "$T/bin/id" "$T/bin/sudo" "$T/bin/apt-get" "$T/bin/useradd" \
+    chmod +x "$T/bin/id" "$T/bin/sudo" "$T/bin/podman" "$T/bin/apt-get" "$T/bin/useradd" \
         "$T/bin/usermod" "$T/bin/loginctl" "$T/bin/sleep" "$T/bin/install" \
         "$T/bin/chown"
     write_ls_stub "$T/bin"
@@ -122,6 +130,35 @@ M
 }
 
 teardown() { rm -rf "$T"; }
+
+@test "00-preflight: below-minimum Podman warns and provisioning continues" {
+    run env PODMAN_TEST_VERSION=4.5.1 bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARNING: Podman 4.5.1 is below the required version 4.6.0"* ]]
+    grep -qE '^sudo -u orcaster env .*XDG_RUNTIME_DIR=/run/user/1001 .* bash -s$' "$CALLS"
+    grep -qF "chown -R orcaster:orcaster $INSTALL_DIR" "$CALLS"
+}
+
+@test "00-preflight: the minimum and Debian 13 Podman are accepted quietly" {
+    for version in 4.6.0 5.4.2+ds1-2+b2; do
+        run env PODMAN_TEST_VERSION="$version" bash "$SCRIPT"
+        [ "$status" -eq 0 ]
+        [[ "$output" != *"WARNING:"*"Podman"* ]]
+        grep -qE '^sudo -u orcaster env .* bash -s$' "$CALLS"
+    done
+}
+
+@test "00-preflight: malformed Podman version warns and provisioning continues" {
+    run env PODMAN_TEST_VERSION='unrecognized 5.4.2' bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARNING: could not parse the Podman client version"* ]]
+}
+
+@test "00-preflight: a failing Podman version command warns and provisioning continues" {
+    run env PODMAN_TEST_STATUS=125 bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARNING: could not query the Podman client version"* ]]
+}
 
 @test "00-preflight: reconciles the group of a pre-existing setup.env to root:orcaster" {
     run bash "$SCRIPT"

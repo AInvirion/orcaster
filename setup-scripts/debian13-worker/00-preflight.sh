@@ -97,6 +97,9 @@ else
     warn "/run/user/$uid did not appear; systemctl --user may need a retry."
 fi
 
+as_worker bash -s < "$SCRIPT_DIR/check-podman-version.sh" \
+    || warn "WARNING: could not run the Podman version check as $WORKER_USER."
+
 install -d -o "$WORKER_USER" -g "$WORKER_USER" "$INSTALL_DIR"
 
 # Converge ownership of the installed code tree. INSTALL_DIR belongs to the

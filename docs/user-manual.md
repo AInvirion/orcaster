@@ -244,7 +244,7 @@ a source checkout.
 |-----------|-----------------|-------|
 | Python | 3.13+ | Required on the host where the server runs. |
 | uv | latest stable | Manages the virtual environment and the dependencies. |
-| Podman | 4.4+ | Needed for the development database and for the workers. |
+| Podman | 4.6.0+ | Needed for the development database and for the workers. See [worker host requirements](#what-the-worker-host-needs). |
 | PostgreSQL | 16+ | The only infrastructure dependency. In production it can be external. |
 | GNU make | any | The `Makefile` uses GNU extensions (`$(word ...)`, `$(shell ...)`). On FreeBSD, use `gmake`. |
 
@@ -261,6 +261,8 @@ podman machine init && podman machine start
    ```bash
    make db-up
    export DATABASE_URL='postgresql+asyncpg://orcaster:orcaster@127.0.0.1:5432/orcaster'
+   printf 'DATABASE_URL=%s\n' "$DATABASE_URL" >> server/.env
+   printf 'ARTIFACTS_ROOT=%s\n' "$HOME/.local/share/orcaster/artifacts" >> server/.env
    ```
 
 2. Apply the migrations:
@@ -477,11 +479,20 @@ The full flow requires:
 
 | Requirement | Minimum version | Notes |
 |-------------|-----------------|-------|
-| Rootless Podman | 4.4+ | The project is **Podman-only**: there is no Docker alternative. |
+| Rootless Podman | 4.6.0+ | Runs the worker and proxy containers. |
 | `aardvark-dns` | **1.11.0** | The `Makefile` validates it before starting (see [Egress isolation precondition errors](#egress-precondition-errors)). |
-| `nftables`, `netavark`, `passt` | any recent | Needed for the internal network of [egress isolation](#isolating-a-workers-network-egress). The `Makefile` does **not** validate their presence (unlike `aardvark-dns`); if they are missing, the failure only appears when the network is created. |
+| `netavark` | **1.11.0** | With aardvark-dns, keeps DNS queries on the internal network from reaching upstream resolvers. |
+| `nftables`, `passt` | any recent | Needed for the internal network of [egress isolation](#isolating-a-workers-network-egress). |
 | GNU make | any | On FreeBSD use `gmake`. |
 | macOS | Podman Machine | Start the VM before continuing: `podman machine init && podman machine start`. |
+
+Podman 4.6.0 supports the worker's owned tmpfs and the worker and proxy's
+named environment secrets and internal network. It introduced the
+`podman info` DNS backend field used by the Makefile's egress check.
+See the [Podman 4.6.0 release notes](https://github.com/podman-container-tools/podman/releases/tag/v4.6.0)
+and [run options](https://docs.podman.io/en/v4.6.0/markdown/podman-run.1.html).
+Worker setup and release installation continue with a warning if the worker
+user's Podman client is below the minimum or its version cannot be determined.
 
 <details>
 <summary>Technical Information</summary>
@@ -1420,13 +1431,14 @@ for it to finish what it has in progress. Then, as the rootless user, run
 `make up client N=<n>`, which recreates the secret, the sidecar and the worker;
 once it is back online, resume it. Do not use `make purge client` to rotate: it
 also deletes the worker's data volume (`state.json`, its enrollment identity)
-and forces it to register again. Podman resolves the secret every time a
-container starts: one created with it does not start if the secret no longer
-exists (`podman start` fails with `no secret with name or id ...: no such
-secret`), nor does the `systemd --user` unit when the machine boots or on its
-restarts. So do not leave the secret deleted while the containers exist. To go
-back to a previous release, deploy it first (it recreates the containers
-without the secret) and delete the secret afterwards.
+and forces it to register again. Podman 4.6.0 and Debian 13's Podman 5.4.2
+package both look up environment secrets when generating the container's
+runtime spec and return an error if the secret is missing. This affects
+`podman start` and the systemd user unit that runs it. Recreate the containers
+immediately after removing the secret. When rolling back to a release that
+creates the containers without the secret, deploy it first, then delete the secret.
+[Podman 4.6.0 source](https://github.com/podman-container-tools/podman/blob/v4.6.0/libpod/container_internal_common.go#L603-L618),
+[Debian 13 Podman source](https://sources.debian.org/data/main/p/podman/5.4.2%2Bds1-2/libpod/container_internal_common.go#L611).
 
 The fixed passthrough base in strict `task_env` mode
 (`task_env.BASE_ENV_PASSTHROUGH`) is: `HOME`, `LANG`, `LC_ALL`,

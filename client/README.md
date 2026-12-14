@@ -18,11 +18,19 @@ from Docker Hub; no prebuilt worker image is published. The full operations manu
 
 | Platform | Requirement | Notes |
 |---|---|---|
-| Linux x86_64 / arm64 | Podman >= 4.4 (rootless, preferred) | Main target. Podman-only by project decision. |
+| Linux x86_64 / arm64 | Podman 4.6.0 or newer (rootless, preferred) | Main target. Podman-only by project decision. |
 | macOS arm64 | Podman Machine (`podman machine init && podman machine start`) | VM overhead accepted. Recommended sizing: 4 vCPU, 4 GB RAM. |
 | FreeBSD 15+ amd64 | Supported through the linuxulator (Linux compat layer). | Requires additional host configuration. See [FreeBSD 15 setup](#freebsd-15-setup). |
 | Windows | **Not supported** | Use WSL2. |
 | WSL2 | Works as Linux x86_64 | Not an official target; follow the Linux instructions. |
+
+Podman 4.6.0 supports the worker's owned tmpfs and the worker and proxy's
+named environment secrets and internal network. It first exposes DNS backend
+details in `podman info`, which the Makefile's egress check reads.
+See the [Podman 4.6.0 release notes](https://github.com/podman-container-tools/podman/releases/tag/v4.6.0)
+and [run options](https://docs.podman.io/en/v4.6.0/markdown/podman-run.1.html).
+Worker setup and release installation warn when the worker user's Podman
+client is older than this minimum or its version cannot be determined.
 
 > **Host network prerequisites (egress isolation by default).** The default is
 > `EGRESS_ISOLATION=1`: `make up client` creates an `--internal` network plus a
@@ -32,15 +40,13 @@ from Docker Hub; no prebuilt worker image is published. The full operations manu
 > - `aardvark-dns >= 1.11.0` — **validated** by the Makefile (target
 >   `.aardvark-check`), which aborts with a clear message if it is missing or too
 >   old.
-> - `nftables` (the `nft` binary), `netavark` and `passt` — used by Podman to
->   build the `--internal` network. **The Makefile does NOT validate them**: if
->   `nft` is missing, startup does not give an actionable error; it fails with
->   `netavark: nftables error: unable to execute nft`.
+> - `nftables` (the `nft` binary), `netavark >= 1.11.0` and `passt` — used by
+>   Podman to build the `--internal` network. A missing `nft` binary causes
+>   `netavark: nftables error: unable to execute nft` at startup.
 >
-> Podman Machine (macOS) ships with them. On a freshly provisioned Linux host,
-> install them first (Debian: `apt install aardvark-dns nftables passt`;
-> `netavark` is installed together with Podman). For dev/CI without this
-> infrastructure, use the opt-out `make up client EGRESS_ISOLATION=0` (see
+> Podman Machine (macOS) ships with them. On Debian, run
+> `apt install aardvark-dns netavark nftables passt`. To disable egress
+> isolation in dev or CI, use `make up client EGRESS_ISOLATION=0` (see
 > [Network topology deployment](#network-topology-deployment-authoritative-default)).
 
 ---

@@ -1336,6 +1336,26 @@ if [ "$RESTART" -eq 1 ]; then
             exit 1
         fi
     fi
+
+    # Use the same rootless environment for the pre-swap version probe and
+    # post-swap recreation. Start in a directory the worker can access.
+    run_as_worker() {
+        ( cd / && sudo -u "$WORKER_USER" env \
+            HOME="$home" \
+            XDG_RUNTIME_DIR="/run/user/$uid" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+            PATH="/usr/local/bin:/usr/bin:/bin" \
+            "$@" )
+    }
+
+    # The candidate release provides its own minimum. Earlier bundles can
+    # still be installed for rollback. Pass the check on stdin because the
+    # worker user cannot traverse the root-owned staging directory.
+    podman_check="$extracted/setup-scripts/debian13-worker/check-podman-version.sh"
+    if [ -f "$podman_check" ]; then
+        run_as_worker bash -s < "$podman_check" \
+            || echo "WARNING: could not run the Podman version check as $WORKER_USER." >&2
+    fi
 fi
 
 # 3. Swap. The previous one stays at hand in .orcaster.old for a manual
@@ -1595,19 +1615,6 @@ if [ "$RESTART" -eq 1 ]; then
     # Makefile's `?= 1` remains the source of truth, we do not force it by hand.
     egress_arg=""
     [ -n "$egress_isolation" ] && egress_arg="EGRESS_ISOLATION=$egress_isolation"
-
-    # sudo -u wrapper with the minimal environment that rootless podman and
-    # systemd --user need (XDG_RUNTIME_DIR + DBUS). The `cd /` keeps sudo from
-    # inheriting a cwd that WORKER_USER cannot access (same reason documented
-    # in lib.sh:as_worker).
-    run_as_worker() {
-        ( cd / && sudo -u "$WORKER_USER" env \
-            HOME="$home" \
-            XDG_RUNTIME_DIR="/run/user/$uid" \
-            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-            PATH="/usr/local/bin:/usr/bin:/bin" \
-            "$@" )
-    }
 
     # Exact command that regenerates worker N's systemd --user unit against
     # the freshly created container. It is the only thing that fixes an
