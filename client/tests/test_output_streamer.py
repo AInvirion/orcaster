@@ -13,6 +13,7 @@ import contextlib
 import json
 import logging
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -161,6 +162,47 @@ async def test_output_413_split_stops_after_lease_lost() -> None:
     assert attempted == [[1, 2, 3, 4], [1, 2], [1]]
     assert s._queue_bytes == 0
     assert not s._queue
+
+
+async def test_drain_deadline_cancels_output_413_split(tmp_path: Path) -> None:
+    attempted = []
+    single_started = asyncio.Event()
+    release_single = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        seqs = [ev["seq"] for ev in json.loads(request.content)["events"]]
+        attempted.append(seqs)
+        if len(seqs) > 1:
+            return httpx.Response(413)
+        single_started.set()
+        await release_single.wait()
+        return httpx.Response(202)
+
+    async with OrchestratorAPI(
+        "http://test", api_key="key", transport=httpx.MockTransport(handle)
+    ) as api:
+        s = _mk(api, max_bytes=4, buffer_max_bytes=4, spill_dir=tmp_path)
+        for _ in range(5):
+            await s.feed(stdout="x")
+        assert list(tmp_path.glob("*.jsonl"))
+
+        s.start()
+        sender = s._sender
+        assert sender is not None
+        await asyncio.wait_for(single_started.wait(), timeout=2)
+        async with asyncio.timeout(2) as timeout:
+            await s.aclose(drain_deadline=0.1)
+        assert not timeout.expired()
+        assert sender.cancelled()
+
+        release_single.set()
+        await asyncio.sleep(0)
+
+    assert attempted == [[1, 2, 3, 4], [1, 2], [1]]
+    assert not s._queue
+    assert s._queue_bytes == 0
+    assert s._spill_pending == 0
+    assert list(tmp_path.glob("*.jsonl")) == []
 
 
 async def test_seq_is_monotonic_and_ts_iso8601() -> None:
