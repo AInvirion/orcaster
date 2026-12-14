@@ -1412,6 +1412,44 @@ async def test_expired_refusal_memory_probes_again_and_delivers_after_the_secret
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["reset", "path_change"])
+async def test_names_memory_is_dropped_after_the_keyring_is_replaced(
+    authed_admin_client: AsyncClient,
+    keys_file: Path,
+    tmp_path: Path,
+    migrated_db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    replacement: str,
+) -> None:
+    """A cache reset or a new keys path invalidates the remembered names (#132)."""
+    from orcaster_server.api import poll
+    from orcaster_server.task_secrets import keyring
+
+    await _block_api_token(monkeypatch, keys_file, "undecryptable")
+    wid, key = await _register(authed_admin_client)
+    await _create_task(authed_admin_client, target="1", payload={"task_env": ["API_TOKEN"]})
+    assert (await _poll(authed_admin_client, wid, key))["task"] is None
+    stale = poll._refusal_memory[wid]
+    assert stale.names == frozenset({"API_TOKEN"})
+
+    if replacement == "reset":
+        keyring.reset_keyring_cache()
+    else:
+        other = tmp_path / "other-task-secrets-keys"
+        other.write_text(keys_file.read_text())
+        monkeypatch.setattr(settings, "task_secrets_keys_path", str(other))
+    assert keyring.get_keyring() is not None
+    calls = _count_attempts(monkeypatch)
+
+    assert (await _poll(authed_admin_client, wid, key))["task"] is None
+
+    # The memory was dropped: the poll probes again without exclusions.
+    assert calls[0] == {"exclude_all": False, "names": []}
+    assert poll._refusal_memory[wid].keyring_generation == keyring.keyring_generation()
+    assert poll._refusal_memory[wid].keyring_generation != stale.keyring_generation
+
+
+@pytest.mark.asyncio
 async def test_refusal_memory_disabled_with_zero_seconds(
     authed_admin_client: AsyncClient,
     keys_file: Path,
