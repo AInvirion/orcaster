@@ -197,11 +197,6 @@ fi
 # same verdict as the worker reading the stamped file. state.json is probed ONLY when there is no
 # token, so podman is not touched when not needed; it goes through
 # $ENROLL_CHECK, the same probe (and the same test seam) as step 2/2.
-#
-# Compatibility guard: an env.N with ORCH_API_KEY but no token and no
-# state.json passed the old check. It cannot start either, but in this release
-# it only gets a warning and the run goes on, as before. A later release turns
-# it into the abort below (CHANGELOG).
 no_creds=""
 for i in $(seq 1 "$WORKER_COUNT"); do
     env_file="$(worker_envfile "$i" "$CONFIG_DIR")"
@@ -213,11 +208,6 @@ for i in $(seq 1 "$WORKER_COUNT"); do
         echo ">> Worker $i: no token, but state.json in $(worker_volume "$i") holds worker_id and api_key: reusing that identity (local check, not verified against the server)."
     elif [ "$?" -ne 1 ]; then
         enrollment_probe_failed "$i"
-    elif [ -f "$env_file" ] && grep -q '^ORCH_API_KEY=.\+$' "$env_file"; then
-        warn "Worker $i has only ORCH_API_KEY in $env_file, no token and no state.json
-    with worker_id and api_key in the volume $(worker_volume "$i"). The worker does not
-    read ORCH_API_KEY, so it will not start. Continuing as in earlier releases;
-    a later release aborts here. Mint a multi-use token and put it in setup.env."
     else
         no_creds="$no_creds
     worker $i (volume $(worker_volume "$i"))"
@@ -225,10 +215,9 @@ for i in $(seq 1 "$WORKER_COUNT"); do
 done
 if [ -n "$no_creds" ]; then
     die "These worker(s) have no credentials, no worker was touched:$no_creds
-    ORCH_ENROLLMENT_TOKEN is empty in setup.env, their env.N has no previous
-    token and their volume has no state.json with worker_id and api_key.
-    ORCH_API_KEY is not a credential: the
-    worker does not read it. Mint a multi-use token and put it in setup.env."
+    they have no effective ORCH_ENROLLMENT_TOKEN and their volumes
+    have no state.json with worker_id and api_key. The worker ignores
+    ORCH_API_KEY. Mint a multi-use token and put it in setup.env."
 fi
 
 printf "\n=== run-fleet · %s worker(s) · prefix '%s' ===\n" "$WORKER_COUNT" "$PREFIX"
@@ -682,20 +671,37 @@ printf "\n=== 1/2 · Client deployment: %s container(s) started ===\n" "$WORKER_
 : "${ENROLL_WAIT:=120}"
 : "${ENROLL_POLL:=5}"
 elapsed=0
+# Keep each pending worker's latest probe error for the timeout message. A
+# later poll that succeeds or reports "not enrolled" clears it.
+declare -a last_probe_error=()
 while true; do
-    pending=""
+    pending=()
     for i in $(seq 1 "$WORKER_COUNT"); do
         # shellcheck disable=SC2086 # intentional word-split of ENROLL_CHECK
-        if $ENROLL_CHECK "$i"; then
+        if diagnostic="$($ENROLL_CHECK "$i" 2>&1)"; then
+            unset 'last_probe_error[i]'
             continue
         elif [ "$?" -ne 1 ]; then
-            enrollment_probe_failed "$i"
+            last_probe_error[i]="${diagnostic:-Probe failed without a diagnostic.}"
+        else
+            unset 'last_probe_error[i]'
         fi
-        pending="$pending $i"
+        pending+=("$i")
     done
-    [ -z "$pending" ] && break
+    [ -z "${pending[*]-}" ] && break
     if [ "$elapsed" -ge "$ENROLL_WAIT" ]; then
-        die "Enrollment timeout (${ENROLL_WAIT}s): worker(s) not enrolled:$pending.
+        probe_errors=""
+        probe_hint=""
+        for i in "${pending[@]}"; do
+            if [ -n "${last_probe_error[i]:-}" ]; then
+                probe_errors+="
+    Last enrollment probe error for worker $i (volume $(worker_volume "$i")):
+    ${last_probe_error[i]}"
+                probe_hint="
+    Check Podman, the subuid/subgid mappings and the runtime directory for $WORKER_USER."
+            fi
+        done
+        die "Enrollment timeout (${ENROLL_WAIT}s): worker(s) not enrolled: ${pending[*]}.$probe_errors$probe_hint
     Check the token (expired or max_uses exhausted?) and the container logs:
     podman logs orcaster-worker-<N> (as the worker user)."
     fi

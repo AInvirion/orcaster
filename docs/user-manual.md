@@ -3286,10 +3286,12 @@ enables it with `enable --now`, so disk and manager are consistent again.
 ### Fleet enrollment timeout
 
 `Enrollment timeout (120s): worker(s) not enrolled: …` in
-`run-fleet.sh`/`cloud-init-worker.sh` means one or more workers started (step
-`1/2`) but did not manage to register within the time limit (step `2/2`,
-`ENROLL_WAIT`, 120 seconds by default). Check whether the enrollment token
-expired or used up its `max_uses`, and the logs of each affected worker:
+`run-fleet.sh`/`cloud-init-worker.sh` means step `2/2` could not confirm local
+enrollment state for all workers after starting them. It retries probe errors
+until `ENROLL_WAIT` (120 seconds by default) and includes the last probe
+error for each pending worker that had one. Check the Podman diagnostic if
+one is shown. For missing state, check whether the enrollment token expired
+or used up its `max_uses`, and check the affected workers' logs.
 
 ```bash
 podman logs orcaster-worker-<N>
@@ -3298,20 +3300,15 @@ podman logs orcaster-worker-<N>
 ### Early abort of `run-fleet.sh`
 
 `These worker(s) have no credentials, no worker was touched: …` lists every
-worker that has nothing to start with, as `worker N (volume orcaster-data-N)`:
-`setup.env` had no token configured, its `env.N` carried no earlier token, and
-its `orcaster-data-N` volume has no `state.json` with `worker_id` and `api_key`
-(or it could not be read as the worker's user). The check runs for the whole
-fleet before anything is stopped or started, so no worker is restarted, not
-even the ones that do have credentials. Set `ORCH_ENROLLMENT_TOKEN` and run it
-again.
+worker that lacks both an effective enrollment token and a `state.json`
+with `worker_id` and `api_key` in its data volume. Each entry names the worker
+and volume as `worker N (volume orcaster-data-N)`. The check runs for the
+whole fleet before any worker is stopped or started. Set
+`ORCH_ENROLLMENT_TOKEN` and run it again.
 
-`ORCH_API_KEY` in `env.N` does not count as a credential: the worker never
-reads it. A worker whose `env.N` has only `ORCH_API_KEY` (no token and no
-`state.json`) gets the warning `Worker N has only ORCH_API_KEY in …` naming its
-volume, and the run continues as in earlier releases. That worker cannot start
-and ends in the enrollment timeout. A later release turns this warning into the
-abort above.
+The worker ignores `ORCH_API_KEY` in `env.N`, so the abort also lists workers
+configured with only that variable. If the preflight probe fails while
+checking a volume, the script aborts immediately with the Podman diagnostic.
 
 A worker that has already enrolled does not need a token: on startup it loads
 its identity from that `state.json`. That is why, in an enrolled fleet, the
