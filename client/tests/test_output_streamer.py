@@ -193,7 +193,7 @@ async def test_drain_deadline_cancels_output_413_split(tmp_path: Path) -> None:
         async with asyncio.timeout(2) as timeout:
             await s.aclose(drain_deadline=0.1)
         assert not timeout.expired()
-        assert sender.done()
+        assert sender.cancelled()
 
         release_single.set()
         await asyncio.sleep(0)
