@@ -135,7 +135,8 @@ exclusive modes**:
   workers: the most recent start time, or assignment time for an execution
   that never started. The later assignment, then the largest execution UUID,
   break ties. `--attempt N` selects the Nth execution
-  on a worker (1-based). If several workers match, the largest UUID wins.
+  on a worker (1-based). If several workers match, the newest of them wins,
+  in the same order.
 - **By execution** (`orcaster task output --execution <uuid>`) downloads any
   specific execution. Find its UUID in `orcaster task get <id>` (table or
   `--json`) or in the representative run from `insights failures`. Use

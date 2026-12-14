@@ -595,7 +595,7 @@ async def get_task_output(
     `COALESCE(started_at, assigned_at)`, then the latest `assigned_at`, then the
     largest execution UUID (pre-assigned `all-available` rows share one
     `assigned_at`, so the start time decides among them). `attempt` is the 1-based
-    index on a worker. If several workers match, the largest UUID wins. Use
+    index on a worker. If several workers match, the same order picks one. Use
     `GET /api/v1/executions/{execution_id}/output` to select a specific execution.
     Use `format=text` (default) for the raw log or `jsonl` for one event per line.
     Missing or cross-tenant task → 404. Task with
