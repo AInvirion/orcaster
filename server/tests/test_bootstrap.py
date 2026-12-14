@@ -6,15 +6,13 @@ test that runs the real passkey ceremony on the issued token and verifies that a
 `owner` membership is created.
 """
 
-import base64
-import json
-
 import pytest
 from sqlalchemy import text
 
 from orcaster_server.auth.config import AuthConfig
 from orcaster_server.cli.bootstrap import bootstrap, slugify
 from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
+from tests.auth.passkey_helpers import attestation_to_json, to_soft_create_options
 from tests.soft_webauthn_device import SoftWebauthnDevice
 
 
@@ -139,36 +137,6 @@ async def test_bootstrap_default_missing_errors(db_session):
 # ---------------------------------------------------------------------------
 
 
-def _to_soft_create_options(options: dict) -> dict:
-    def b64url_to_bytes(s: str) -> bytes:
-        pad = "=" * (-len(s) % 4)
-        return base64.urlsafe_b64decode(s + pad)
-
-    opts = dict(options)
-    opts["challenge"] = b64url_to_bytes(options["challenge"])
-    opts["user"] = dict(options["user"])
-    opts["user"]["id"] = b64url_to_bytes(options["user"]["id"])
-    return opts
-
-
-def _attestation_to_json(att: dict) -> str:
-    def b(x: bytes) -> str:
-        return base64.urlsafe_b64encode(x).decode().rstrip("=")
-
-    return json.dumps(
-        {
-            "id": b(att["rawId"]),
-            "rawId": b(att["rawId"]),
-            "type": att["type"],
-            "response": {
-                "clientDataJSON": b(att["response"]["clientDataJSON"]),
-                "attestationObject": b(att["response"]["attestationObject"]),
-            },
-            "clientExtensionResults": {},
-        }
-    )
-
-
 @pytest.mark.asyncio
 async def test_bootstrap_token_creates_owner_membership(app_client, migrated_db_url):
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -192,10 +160,10 @@ async def test_bootstrap_token_creates_owner_membership(app_client, migrated_db_
         options = begin.json()
 
         device = SoftWebauthnDevice()
-        attestation = device.create({"publicKey": _to_soft_create_options(options)}, origin)
+        attestation = device.create({"publicKey": to_soft_create_options(options)}, origin)
         complete = await app_client.post(
             f"/auth/accept/{token}/register/complete",
-            content=_attestation_to_json(attestation),
+            content=attestation_to_json(attestation),
         )
         assert complete.status_code == 200, complete.text
         assert complete.json()["ok"] is True

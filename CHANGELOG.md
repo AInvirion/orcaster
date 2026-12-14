@@ -35,6 +35,12 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 - Worker tests cover shutdown during a `413` output split and check that the
   drain deadline clears queued and spilled output and stops further sends. (#127)
+- Server tests: the passkey challenge-cap test now holds the pending rows
+  locked until all concurrent `login/begin` calls wait on them, so the calls
+  really overlap, and checks the exact overshoot (within the documented bound
+  of the cap plus the calls in flight). Passkey test helpers live in one shared
+  module and require the auth config to use, so tests that log in or register
+  through the app use the app's RP ID and origin. (#182, #183)
 
 ## [2.0.10] - 2026-12-14
 

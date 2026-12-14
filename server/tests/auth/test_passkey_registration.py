@@ -5,15 +5,12 @@ import cbor2
 import pytest
 from sqlalchemy import text
 
-from orcaster_server.auth.config import AuthConfig
 from orcaster_server.auth.service.passkey import (
     begin_registration,
     complete_registration,
 )
+from tests.auth.passkey_helpers import CFG, attestation_to_json, to_soft_create_options
 from tests.soft_webauthn_device import SoftWebauthnDevice
-
-CFG = AuthConfig(rp_id="localhost", rp_name="Test", origin="https://localhost")
-
 
 # Credential public keys that "none" attestation accepts but py_webauthn can
 # never use to verify a login. The marker detects a leak of the key into the log.
@@ -61,14 +58,14 @@ async def test_full_registration_persists_credential(db_session):
 
     device = SoftWebauthnDevice()
     options = json.loads(options_json)
-    attestation = device.create({"publicKey": _to_soft_create_options(options)}, CFG.origin)
+    attestation = device.create({"publicKey": to_soft_create_options(options)}, CFG.origin)
 
     cred = await complete_registration(
         db_session,
         CFG,
         challenge_id=challenge_id,
         user_id=uid,
-        response=_attestation_to_json(attestation),
+        response=attestation_to_json(attestation),
         label="MacBook",
     )
     await db_session.commit()
@@ -96,7 +93,7 @@ async def test_registration_rejects_unusable_public_key(db_session, caplog, vari
     await db_session.commit()
     device = _UnusableKeyDevice(_UNUSABLE_KEYS[variant])
     attestation = device.create(
-        {"publicKey": _to_soft_create_options(json.loads(options_json))}, CFG.origin
+        {"publicKey": to_soft_create_options(json.loads(options_json))}, CFG.origin
     )
 
     with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
@@ -105,7 +102,7 @@ async def test_registration_rejects_unusable_public_key(db_session, caplog, vari
             CFG,
             challenge_id=challenge_id,
             user_id=uid,
-            response=_attestation_to_json(attestation),
+            response=attestation_to_json(attestation),
             label=None,
         )
     await db_session.commit()
@@ -139,7 +136,7 @@ async def test_registration_rejects_undecodable_public_key(db_session, caplog, v
     await db_session.commit()
     device = _UnusableKeyDevice(_UNDECODABLE_KEYS[variant])
     attestation = device.create(
-        {"publicKey": _to_soft_create_options(json.loads(options_json))}, CFG.origin
+        {"publicKey": to_soft_create_options(json.loads(options_json))}, CFG.origin
     )
 
     with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
@@ -148,7 +145,7 @@ async def test_registration_rejects_undecodable_public_key(db_session, caplog, v
             CFG,
             challenge_id=challenge_id,
             user_id=uid,
-            response=_attestation_to_json(attestation),
+            response=attestation_to_json(attestation),
             label=None,
         )
     await db_session.commit()
@@ -193,11 +190,11 @@ async def test_failed_register_complete_leaves_challenge_row(
 
     from httpx import ASGITransport, AsyncClient
 
-    from orcaster_server.config import settings
-    from orcaster_server.main import app
+    from orcaster_server.main import _auth, app
 
+    # The challenge is completed through the app: begin and sign with its config.
     options_json, cid = await begin_registration(
-        db_session, CFG, user_id="00000000-0000-0000-0000-000000000001", user_name="Ada"
+        db_session, _auth.config, user_id="00000000-0000-0000-0000-000000000001", user_name="Ada"
     )
     await db_session.commit()
     if attestation in ("valid", "unusable_key"):
@@ -207,10 +204,10 @@ async def test_failed_register_complete_leaves_challenge_row(
             else _UnusableKeyDevice(_UNUSABLE_KEYS["unknown_curve"])
         )
         att = device.create(
-            {"publicKey": _to_soft_create_options(json.loads(options_json))},
-            settings.webauthn_origin,
+            {"publicKey": to_soft_create_options(json.loads(options_json))},
+            _auth.config.origin,
         )
-        body = _attestation_to_json(att).encode()
+        body = attestation_to_json(att).encode()
         expected_status = 410 if attestation == "valid" else 400
     else:
         body = b"{}"
@@ -240,39 +237,3 @@ async def test_failed_register_complete_leaves_challenge_row(
     for table in ("users", "passkey_credentials", "sessions"):
         rows = await db_session.execute(text(f"SELECT count(*) FROM {table}"))
         assert rows.scalar_one() == 0, table
-
-
-def _to_soft_create_options(options: dict) -> dict:
-    """Adapt the py_webauthn JSON to the shape SoftWebauthnDevice consumes."""
-    import base64
-
-    def b64url_to_bytes(s: str) -> bytes:
-        pad = "=" * (-len(s) % 4)
-        return base64.urlsafe_b64decode(s + pad)
-
-    opts = dict(options)
-    opts["challenge"] = b64url_to_bytes(options["challenge"])
-    opts["user"] = dict(options["user"])
-    opts["user"]["id"] = b64url_to_bytes(options["user"]["id"])
-    return opts
-
-
-def _attestation_to_json(att: dict) -> str:
-    """Serialize the SoftWebauthnDevice attestation to the JSON py_webauthn expects."""
-    import base64
-
-    def b(x: bytes) -> str:
-        return base64.urlsafe_b64encode(x).decode().rstrip("=")
-
-    return json.dumps(
-        {
-            "id": b(att["rawId"]),
-            "rawId": b(att["rawId"]),
-            "type": att["type"],
-            "response": {
-                "clientDataJSON": b(att["response"]["clientDataJSON"]),
-                "attestationObject": b(att["response"]["attestationObject"]),
-            },
-            "clientExtensionResults": {},
-        }
-    )

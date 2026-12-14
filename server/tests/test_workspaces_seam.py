@@ -6,8 +6,6 @@ real app of `orcaster_server/main.py` (which already has the handler wired),
 also exercising the call-site that passes the active `db`.
 """
 
-import base64
-import json
 import uuid
 
 import pytest
@@ -18,6 +16,7 @@ from orcaster_server.auth.models import Invitation, User
 from orcaster_server.auth.service.invitation import create_invitation
 from orcaster_server.workspaces import service
 from orcaster_server.workspaces.seam import describe_invitation, on_invitation_accepted
+from tests.auth.passkey_helpers import attestation_to_json, to_soft_create_options
 from tests.soft_webauthn_device import SoftWebauthnDevice
 
 
@@ -122,36 +121,6 @@ async def test_none_payload_is_tolerated(db_session):
 # ---------------------------------------------------------------------------
 
 
-def _to_soft_create_options(options: dict) -> dict:
-    def b64url_to_bytes(s: str) -> bytes:
-        pad = "=" * (-len(s) % 4)
-        return base64.urlsafe_b64decode(s + pad)
-
-    opts = dict(options)
-    opts["challenge"] = b64url_to_bytes(options["challenge"])
-    opts["user"] = dict(options["user"])
-    opts["user"]["id"] = b64url_to_bytes(options["user"]["id"])
-    return opts
-
-
-def _attestation_to_json(att: dict) -> str:
-    def b(x: bytes) -> str:
-        return base64.urlsafe_b64encode(x).decode().rstrip("=")
-
-    return json.dumps(
-        {
-            "id": b(att["rawId"]),
-            "rawId": b(att["rawId"]),
-            "type": att["type"],
-            "response": {
-                "clientDataJSON": b(att["response"]["clientDataJSON"]),
-                "attestationObject": b(att["response"]["attestationObject"]),
-            },
-            "clientExtensionResults": {},
-        }
-    )
-
-
 @pytest.mark.asyncio
 async def test_register_ceremony_creates_membership(app_client, migrated_db_url):
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -183,10 +152,10 @@ async def test_register_ceremony_creates_membership(app_client, migrated_db_url)
         options = begin.json()
 
         device = SoftWebauthnDevice()
-        attestation = device.create({"publicKey": _to_soft_create_options(options)}, origin)
+        attestation = device.create({"publicKey": to_soft_create_options(options)}, origin)
         complete = await app_client.post(
             f"/auth/accept/{token}/register/complete",
-            content=_attestation_to_json(attestation),
+            content=attestation_to_json(attestation),
         )
         assert complete.status_code == 200, complete.text
         assert complete.json()["ok"] is True
