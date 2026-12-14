@@ -36,11 +36,10 @@ If you have Go installed (at least the version in `go.mod`):
 go install github.com/AInvirion/orcaster/orcaster/v2@latest
 ```
 
-Pin a release with `@vX.Y.Z`. The Go module path ends in
-`/v2`, and the releases up to `v2.0.8` cannot be installed this way: the first
-release after that fix is the first that can. A binary built with `go install`
-reports `dev` from `orcaster version`; the release archives and
-`make build orcaster` report the release version.
+Pin a release with `@vX.Y.Z`. The `/v2` module path is available starting with
+`v2.0.9`. Starting with `v2.1.0`, `orcaster version` prints the installed module
+version, and the CLI sends it in the HTTP User-Agent. Release archives and
+`make build orcaster` use the version set at build time.
 
 ### Local build from the repo
 

@@ -8,8 +8,32 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime/debug"
 	"testing"
 )
+
+func TestResolveVersion(t *testing.T) {
+	installed := &debug.BuildInfo{Main: debug.Module{Version: "v2.1.0"}}
+	for _, tc := range []struct {
+		name    string
+		version string
+		info    *debug.BuildInfo
+		want    string
+	}{
+		{"installed version", "dev", installed, "v2.1.0"},
+		{"linker override", "v2.1.0-override", installed, "v2.1.0-override"},
+		{"development build", "dev", &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, "dev"},
+		{"empty module version", "dev", &debug.BuildInfo{}, "dev"},
+		{"missing build info", "dev", nil, "dev"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readBuildInfo := func() (*debug.BuildInfo, bool) { return tc.info, tc.info != nil }
+			if got := resolveVersion(tc.version, readBuildInfo); got != tc.want {
+				t.Errorf("resolved version = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
 
 // httptest.NewServer starts a real HTTP server on an ephemeral port and gives us
 // its URL. It is the Go equivalent of a pytest fixture that starts a test server:

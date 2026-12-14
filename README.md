@@ -272,11 +272,10 @@ Or with the CLI. Install `orcaster` in one of three ways:
   go install github.com/AInvirion/orcaster/orcaster/v2@latest
   ```
 
-  (each release `vX.Y.Z` also carries the Go module tag `orcaster/vX.Y.Z`, so
-  `@vX.Y.Z` pins a release. The releases up to `v2.0.8` cannot be installed
-  with `go install`; the first release after that fix is the first that can.
-  The binary reports `dev` as its version, because `go install` does not set
-  it);
+  Each release `vX.Y.Z` also carries the Go module tag `orcaster/vX.Y.Z`, so
+  `@vX.Y.Z` pins a release. The `/v2` module path is available starting with
+  `v2.0.9`. Starting with `v2.1.0`, `orcaster version` prints the installed
+  module version.
 
 - or build it from the checkout with `make build orcaster`. The binary is
   written to `orcaster/orcaster`, which is not on your `PATH`: copy it to a

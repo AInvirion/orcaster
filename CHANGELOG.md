@@ -34,6 +34,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   After startup, it retries enrollment probe errors until `ENROLL_WAIT` and
   includes the last error for each affected pending worker in the timeout.
   (#151, #184)
+- The release workflow checks the Go module's major suffix at the tagged
+  commit. The CLI reports its installed Go module version when the build
+  supplies no linker override, and CI verifies the Makefile's version
+  injection. (#207)
 
 ## [2.0.9] - 2026-12-14
 

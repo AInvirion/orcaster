@@ -148,6 +148,20 @@ jobs:
       - name: Tests (go test)
         run: go test ./...
 
+      - name: Smoke-test the Makefile version
+        working-directory: .
+        env:
+          # Without VCS metadata the version must come from the linker flag.
+          GOFLAGS: -buildvcs=false
+        run: |
+          expected="orcaster $(git describe --tags --match 'v*' --always --dirty)"
+          make build-orcaster
+          actual="$(./orcaster/orcaster version)"
+          if [ "$actual" != "$expected" ]; then
+            printf 'Expected %s, got %s\n' "$expected" "$actual" >&2
+            exit 1
+          fi
+
   # Licences of the Go CLI: every linked module must have an allowed licence and
   # an entry in the third-party notice. Without this job, a Dependabot bump
   # leaves the notice out of date until the release. go-licenses is pinned: a
@@ -387,6 +401,12 @@ jobs:
         run: |
           git config --global user.name "ci"
           git config --global user.email "ci@example.invalid"
+
+      - name: Set up Go for the release tag tests
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: orcaster/go.mod
+          cache: false
 
       - name: ops/release
         run: bats ops/release/tests

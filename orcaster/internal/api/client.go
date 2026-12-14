@@ -8,13 +8,32 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// Version is injected at build time (ldflags) and goes in the User-Agent. Default dev.
-var Version = "dev"
+const devVersion = "dev"
+
+// Version is reported by the CLI and sent in the User-Agent. A linker override
+// takes precedence over the main module version in Go build metadata.
+var Version = devVersion
+
+func init() {
+	Version = resolveVersion(Version, debug.ReadBuildInfo)
+}
+
+func resolveVersion(version string, readBuildInfo func() (*debug.BuildInfo, bool)) string {
+	if version != devVersion {
+		return version
+	}
+	info, ok := readBuildInfo()
+	if ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
+}
 
 // Client talks to /api/v1. host is the origin without a path (e.g. https://orca.example.com);
 // token is the plain PAT that goes in every request as a Bearer.
