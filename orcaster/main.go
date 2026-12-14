@@ -5,7 +5,7 @@
 // equivalent to `if __name__ == "__main__"`. The logic lives in cmd/ (cobra).
 package main
 
-import "github.com/AInvirion/orcaster/orcaster/cmd"
+import "github.com/AInvirion/orcaster/orcaster/v2/cmd"
 
 func main() {
 	cmd.Execute()

@@ -1,4 +1,4 @@
-module github.com/AInvirion/orcaster/orcaster
+module github.com/AInvirion/orcaster/orcaster/v2
 
 go 1.26.3
 

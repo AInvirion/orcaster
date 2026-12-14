@@ -13,7 +13,7 @@ import (
 	"text/tabwriter"
 	"unicode/utf8"
 
-	"github.com/AInvirion/orcaster/orcaster/internal/api"
+	"github.com/AInvirion/orcaster/orcaster/v2/internal/api"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )

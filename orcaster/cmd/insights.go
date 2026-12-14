@@ -7,7 +7,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/AInvirion/orcaster/orcaster/internal/api"
+	"github.com/AInvirion/orcaster/orcaster/v2/internal/api"
 	"github.com/spf13/cobra"
 )
 

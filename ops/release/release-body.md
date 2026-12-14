@@ -72,6 +72,6 @@ tar -xzf orcaster-cli-@VERSION@-linux-amd64.tar.gz orcaster
 sudo install orcaster /usr/local/bin/
 ```
 
-Or `go install github.com/AInvirion/orcaster/orcaster@v@VERSION@`.
+Or `go install github.com/AInvirion/orcaster/orcaster/v2@v@VERSION@`.
 
 ## Changes

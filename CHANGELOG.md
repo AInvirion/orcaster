@@ -7,6 +7,18 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Fixed
+
+- The Go module path is now `github.com/AInvirion/orcaster/orcaster/v2`, so
+  `go install github.com/AInvirion/orcaster/orcaster/v2@vX.Y.Z` (or `@latest`)
+  installs a release. Go requires the `/v2` suffix for a module at major
+  version 2 or higher, and the old path made the Go proxy reject every
+  `orcaster/v2.*` tag. The tags up to `v2.0.8` cannot be installed with
+  `go install`; the first release after this fix can. The tag scheme
+  `orcaster/vX.Y.Z` does not change. A binary from `go install` reports `dev`
+  as its version; the release archives and `make build orcaster` report the
+  release version. (#205)
+
 ## [2.0.8] - 2026-12-13
 
 ### Fixed

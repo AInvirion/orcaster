@@ -42,7 +42,7 @@ sudo install orcaster /usr/local/bin/orcaster
 orcaster version
 ```
 
-Alternatives: `go install github.com/AInvirion/orcaster/orcaster@latest`, or
+Alternatives: `go install github.com/AInvirion/orcaster/orcaster/v2@latest`, or
 `make build orcaster` from a checkout (see the [CLI guide](../orcaster/README.md#installation)).
 
 ### Get a Personal Access Token

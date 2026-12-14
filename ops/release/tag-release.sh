@@ -4,11 +4,14 @@
 #
 #   vX.Y.Z           the release number of the whole system; it starts the
 #                    release workflow (trigger `v*`) and names the release.
-#   orcaster/vX.Y.Z  the version of the Go module in orcaster/. The Go proxy
-#                    versions a module that lives in a subdirectory only by
-#                    tags prefixed with that directory, so without this tag
-#                    `go install github.com/AInvirion/orcaster/orcaster@vX.Y.Z`
-#                    fails and `@latest` resolves to a pseudo-version.
+#   orcaster/vX.Y.Z  the version of the Go module in orcaster/, whose path is
+#                    github.com/AInvirion/orcaster/orcaster/v2 (a module at
+#                    major version 2 or higher needs the /vN suffix). The Go
+#                    proxy versions a module that lives in a subdirectory only
+#                    by tags prefixed with that directory, so without this tag
+#                    `go install github.com/AInvirion/orcaster/orcaster/v2@vX.Y.Z`
+#                    fails and `@latest` resolves to a pseudo-version. The
+#                    major version of the tag must match the /vN of the path.
 #
 # A tag that already exists at the same commit is kept; one that exists at
 # another commit is an error (tags are never moved). The release workflow

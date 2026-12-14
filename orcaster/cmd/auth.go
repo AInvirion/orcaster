@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AInvirion/orcaster/orcaster/internal/api"
-	"github.com/AInvirion/orcaster/orcaster/internal/config"
+	"github.com/AInvirion/orcaster/orcaster/v2/internal/api"
+	"github.com/AInvirion/orcaster/orcaster/v2/internal/config"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )

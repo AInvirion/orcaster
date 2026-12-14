@@ -13,8 +13,9 @@
 #   vX.Y.Z           the release number of the whole system (server, worker,
 #                    dashboard and client share one version); starts this
 #                    workflow and names the GitHub release;
-#   orcaster/vX.Y.Z  the version of the Go module in orcaster/, which
-#                    `go install github.com/AInvirion/orcaster/orcaster@vX.Y.Z`
+#   orcaster/vX.Y.Z  the version of the Go module in orcaster/ (module path
+#                    github.com/AInvirion/orcaster/orcaster/v2), which
+#                    `go install github.com/AInvirion/orcaster/orcaster/v2@vX.Y.Z`
 #                    resolves. The job fails when it is missing or elsewhere.
 #
 # Only AInvirion/orcaster publishes the official release: the job is skipped

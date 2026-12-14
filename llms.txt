@@ -106,7 +106,7 @@ The worker runs each task inside an ephemeral Python virtual environment created
 
 ## CLI orcaster
 
-`orcaster` is a single Go binary that wraps this API. Install from the GitHub release assets (Linux, macOS and Windows on amd64 and arm64; FreeBSD on amd64) or with `go install github.com/AInvirion/orcaster/orcaster@latest`.
+`orcaster` is a single Go binary that wraps this API. Install from the GitHub release assets (Linux, macOS and Windows on amd64 and arm64; FreeBSD on amd64) or with `go install github.com/AInvirion/orcaster/orcaster/v2@latest`.
 
 ```sh
 export ORCASTER_HOST=https://orcaster.example.com

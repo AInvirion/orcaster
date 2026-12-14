@@ -26,7 +26,7 @@ repository with the same tags the job is skipped. The full procedure is in
 - `tag-release.sh vX.Y.Z [--ref REF] [--remote NAME] [--push]`: creates, on a
   single commit, the release tag `vX.Y.Z` (triggers the workflow, names the
   release) and the Go module tag `orcaster/vX.Y.Z` (the one that resolves
-  `go install github.com/AInvirion/orcaster/orcaster@vX.Y.Z`; the Go proxy only
+  `go install github.com/AInvirion/orcaster/orcaster/v2@vX.Y.Z`; the Go proxy only
   versions a module in a subdirectory with tags prefixed by that directory).
   It keeps a tag that is already on that commit, never moves one, and with
   `--push` pushes both in a single `git push --atomic`.

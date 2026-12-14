@@ -4,7 +4,8 @@
 #
 # The release workflow runs it before building: a release without the module
 # tag would publish binaries whose version `go install` cannot resolve. See
-# tag-release.sh for the two-tag scheme.
+# tag-release.sh for the two-tag scheme. The tag scheme is the same for the
+# module path .../orcaster/v2: the subdirectory prefix plus the semver tag.
 #
 # Usage:
 #   ops/release/check-tags.sh vX.Y.Z <commit> [remote]

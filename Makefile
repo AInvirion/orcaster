@@ -764,7 +764,7 @@ fmt-orcaster: .go-check
 build-orcaster: .go-check
 	@echo ">> go build -> $(ORCASTER_DIR)/orcaster"
 	cd $(ORCASTER_DIR) && V="$$(git describe --tags --match 'v*' --always --dirty 2>/dev/null || echo dev)" && \
-	    $(GO) build -ldflags "-X github.com/AInvirion/orcaster/orcaster/internal/api.Version=$$V" -o orcaster .
+	    $(GO) build -ldflags "-X github.com/AInvirion/orcaster/orcaster/v2/internal/api.Version=$$V" -o orcaster .
 
 # Cross-compiles all platforms without publishing (validates the release config).
 snapshot-orcaster: .go-check

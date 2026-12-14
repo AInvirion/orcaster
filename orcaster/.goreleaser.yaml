@@ -63,7 +63,7 @@ builds:
     # carries. The default in code is "dev".
     ldflags:
       - -s -w
-      - -X github.com/AInvirion/orcaster/orcaster/internal/api.Version={{ .Version }}
+      - -X github.com/AInvirion/orcaster/orcaster/v2/internal/api.Version={{ .Version }}
 
 archives:
   - id: orcaster
