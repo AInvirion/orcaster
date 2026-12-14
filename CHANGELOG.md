@@ -19,7 +19,9 @@ This project versions the system as a whole (server + client + CLI) under a sing
   `/administrator` are refused, on the login page and for the htmx deep link.
   The admin 401 login URL encodes the `root_path` once, so `Location` and
   `HX-Redirect` carry the same URL for a prefix with spaces or non-ASCII
-  characters. (#192, #193)
+  characters; characters a path may carry unencoded (`+`, `@`, ...) stay
+  literal, and the htmx deep link keeps its `next` under such a prefix.
+  (#192, #193)
 
 ## [2.0.9] - 2026-12-14
 
