@@ -291,14 +291,23 @@ load_env() {
     EXTRA_ENV="${EXTRA_ENV:-}"
     ORCH_ENROLLMENT_TOKEN="${ORCH_ENROLLMENT_TOKEN:-}"
 
-    # EXTRA_ENV follows the stamped name in the env file. Podman keeps the
-    # last assignment, including an explicitly empty value.
+    # EXTRA_ENV follows the stamped name. A bare name can replace a previous
+    # assignment only if Podman finds the variable in its own environment.
     local extra_worker_name
-    extra_worker_name="$(printf '%s\n' "$EXTRA_ENV" | sed -n 's/^[[:blank:]]*\(ORCH_WORKER_NAME=.*\)$/\1/p' | tail -n1)"
-    if [ -n "$extra_worker_name" ]; then
-        extra_worker_name="${extra_worker_name%$'\r'}"
-        warn "ORCH_WORKER_NAME in EXTRA_ENV overrides the stamped name. The container will use '${extra_worker_name#*=}'."
-    fi
+    extra_worker_name="$(printf '%s\n' "$EXTRA_ENV" |
+        sed -nE -e $'s/\r$//' -e 's/^[[:blank:]]*//' -e '/^ORCH_WORKER_NAME(=.*)?$/p' |
+        tail -n1)"
+    case "$extra_worker_name" in
+        ORCH_WORKER_NAME)
+            warn "Bare ORCH_WORKER_NAME in EXTRA_ENV imports the value from Podman's environment if set. It can override the name for every worker in the fleet. If unset, the previous assignment applies."
+            ;;
+        ORCH_WORKER_NAME=)
+            warn "ORCH_WORKER_NAME in EXTRA_ENV overrides the stamped name with an empty value. Every worker in the fleet will omit its name when registering and polling."
+            ;;
+        ORCH_WORKER_NAME=*)
+            warn "ORCH_WORKER_NAME in EXTRA_ENV overrides the stamped name. Every worker in the fleet will use '${extra_worker_name#*=}'."
+            ;;
+    esac
 
     # Egress isolation: the authoritative default is on. The fleet deployment
     # propagates it to `make up client`; opt out with EGRESS_ISOLATION=0.
