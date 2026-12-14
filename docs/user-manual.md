@@ -1433,12 +1433,13 @@ once it is back online, resume it. Do not use `make purge client` to rotate: it
 also deletes the worker's data volume (`state.json`, its enrollment identity)
 and forces it to register again. Podman 4.6.0 and Debian 13's Podman 5.4.2
 package both look up environment secrets when generating the container's
-runtime spec and return an error if the secret is missing. This affects
+runtime spec and return an error if the secret is missing; `podman start`
+then fails with `no such secret` (observed on both versions). This affects
 `podman start` and the systemd user unit that runs it. Recreate the containers
 immediately after removing the secret. When rolling back to a release that
 creates the containers without the secret, deploy it first, then delete the secret.
 [Podman 4.6.0 source](https://github.com/podman-container-tools/podman/blob/v4.6.0/libpod/container_internal_common.go#L603-L618),
-[Debian 13 Podman source](https://sources.debian.org/data/main/p/podman/5.4.2%2Bds1-2/libpod/container_internal_common.go#L611).
+[Debian 13 Podman source](https://sources.debian.org/src/podman/5.4.2%2Bds1-2/libpod/container_internal_common.go/#L650-L660).
 
 The fixed passthrough base in strict `task_env` mode
 (`task_env.BASE_ENV_PASSTHROUGH`) is: `HOME`, `LANG`, `LC_ALL`,
@@ -3294,7 +3295,7 @@ enables it with `enable --now`, so disk and manager are consistent again.
 
 | Message | Cause | What to do |
 |---------|-------|------------|
-| `ERROR: aardvark-dns not detected…` | `aardvark-dns` is not installed. | Install the `aardvark-dns` package. |
+| `ERROR: aardvark-dns not detected…` | `aardvark-dns` is not installed, or Podman is older than 4.6.0 and does not report it. | Install the `aardvark-dns` package; check `podman --version` and upgrade Podman to 4.6.0 or later. |
 | `ERROR: aardvark-dns X < 1.11.0.` | The installed version is older than the minimum validated one. | Update `aardvark-dns` to 1.11.0 or later. |
 | `netavark: nftables error: unable to execute nft` | `nftables` is missing on the host. This precondition is **not** validated beforehand by the `Makefile`: the failure only appears when the egress network is created. | Install the `nftables` package. |
 

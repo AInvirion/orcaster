@@ -386,7 +386,7 @@ PROXY_NAME       ?= orcaster-proxy$(WORKER_SUFFIX)
 # followed by `make up client N=<n>` (recreates the secret, the proxy and the
 # worker). Podman looks up the environment secret when starting a stopped
 # container. The 4.6.0 and 5.4.2 sources both return an error if it is missing,
-# and the failure was reproduced on 6.0.2. This also affects the systemd user
+# and `podman start` failed with `no such secret` on 4.6.0, 5.4.2 and 6.0.2. This also affects the systemd user
 # unit, which calls `podman start`. For a rollback to a release without the
 # secret, recreate the containers with that release before deleting it.
 EGRESS_KEY_SECRET ?= orcaster-egress-key$(WORKER_SUFFIX)
@@ -812,6 +812,7 @@ AARDVARK_MIN := 1.11.0
 	    echo "       $(PROXY_NAME) in the --internal network."; \
 	    echo "       On Debian: apt-get install aardvark-dns (it is a Recommends of netavark;"; \
 	    echo "       --no-install-recommends leaves it out)."; \
+	    echo "       Podman older than 4.6.0 does not report this field either: check 'podman --version'."; \
 	    exit 1; \
 	fi; \
 	if [ "$$(printf '%s\n%s\n' "$(AARDVARK_MIN)" "$$aardvark_ver" | sort -V | head -n1)" != "$(AARDVARK_MIN)" ]; then \
@@ -1093,7 +1094,8 @@ autostart-sync-client:
 # Brings the worker down and ALSO its egress sidecar. The $(PROXY_NAME) sidecar
 # is per-worker (it carries the same N suffix as the worker container) and is
 # created by `up-client`, through the up-proxy dependency that EGRESS_ISOLATION=1
-# adds: it never exists without its worker, so it must not outlive it either.
+# adds: outside `make up proxy` (a manual, sidecar-only start) it never exists
+# without its worker, so it must not outlive it either.
 # The two concrete failures that deleting it here avoids: the orphaned proxy
 # keeps occupying the egress networks (and its autostart unit raises it again at
 # boot, pointing at a worker that no longer exists), and on a tarball-deployed

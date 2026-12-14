@@ -62,7 +62,10 @@ M
     cat > "$T/bin/sudo" <<'M'
 #!/usr/bin/env bash
 echo "sudo $*" >> "$CALLS"
-if [[ "$*" == *" bash -s" ]]; then exec bash -s; fi
+if [[ "$*" == *" bash -s" ]]; then
+    [ "${SUDO_BASH_FAIL:-0}" = 1 ] && exit 1
+    exec bash -s
+fi
 exit 0
 M
     cat > "$T/bin/podman" <<'M'
@@ -158,6 +161,14 @@ teardown() { rm -rf "$T"; }
     run env PODMAN_TEST_STATUS=125 bash "$SCRIPT"
     [ "$status" -eq 0 ]
     [[ "$output" == *"WARNING: could not query the Podman client version"* ]]
+}
+
+@test "00-preflight: a version check that cannot run warns once and provisioning continues" {
+    run env SUDO_BASH_FAIL=1 bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"could not run the Podman version check as orcaster"* ]]
+    [[ "$output" != *"WARNING: could not run"* ]]
+    grep -qF "chown -R orcaster:orcaster $INSTALL_DIR" "$CALLS"
 }
 
 @test "00-preflight: reconciles the group of a pre-existing setup.env to root:orcaster" {

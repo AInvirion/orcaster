@@ -264,7 +264,8 @@ needs cgroup delegation for the worker's PID limit. If the start fails with
 `crun: sd-bus call: Interactive authentication required` in a shell without a
 user session, use
 `make up client EGRESS_ISOLATION=0 WORKER_PIDS_LIMIT=-1` to start without a
-PID limit. If an Orcaster user unit already exists and its manager is
+PID limit. Use this only on a development host with trusted tasks, never on a
+production worker. If an Orcaster user unit already exists and its manager is
 unreachable, `make up client` stops before replacing the containers.
 `AUTOSTART_SYNC=0` skips that check on development hosts.
 

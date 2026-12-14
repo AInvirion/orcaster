@@ -1077,7 +1077,7 @@ if [ "$RESTART" -eq 1 ]; then
     # Only if some autostart unit of the worker or its sidecar exists: a host
     # that has not yet handed its containers to systemd does not need a
     # manager, and requiring one would break a deploy that works today. Same
-    # environment as run_as_worker (defined only in step 4) and the same
+    # environment as run_as_worker (defined before the swap) and the same
     # side-effect-free query as user-bus.sh. It goes after resolving $uid and
     # $home, which it uses.
     bus_units=""
