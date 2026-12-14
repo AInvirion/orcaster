@@ -228,9 +228,12 @@ _SQL_LATEST_EXECUTION = text(
     f"ORDER BY {LATEST_EXECUTION_ORDER_SQL} LIMIT 1"
 )
 
+# `attempt_index` counts per worker, so several executions (fan-out or
+# cross-worker retry) can share it: pick the newest, as the default output does.
 _SQL_EXECUTION_BY_ATTEMPT = text(
-    "SELECT id::text AS id FROM task_executions "
-    "WHERE task_id = :id AND attempt_index = :attempt ORDER BY id DESC LIMIT 1"
+    "SELECT e.id::text AS id FROM task_executions e "
+    "WHERE e.task_id = :id AND e.attempt_index = :attempt "
+    f"ORDER BY {LATEST_EXECUTION_ORDER_SQL} LIMIT 1"
 )
 
 

@@ -281,7 +281,10 @@ async def test_output_explicit_attempt(app_client: AsyncClient) -> None:
 
 @pytest.mark.asyncio
 async def test_output_attempt_with_multiple_workers_same_index(app_client: AsyncClient) -> None:
-    """Explicit selection keeps the largest UUID when workers share an index."""
+    """Workers sharing an attempt index: --attempt N serves the newest execution.
+
+    The older execution has the larger UUID, so a UUID-only order picks the wrong row.
+    """
     token, _ = await mint_pat_via_app()
     task_id = await _create_task(app_client, token)
     w1 = await _seed_worker_default()
@@ -307,7 +310,10 @@ async def test_output_attempt_with_multiple_workers_same_index(app_client: Async
         f"/api/v1/tasks/{task_id}/output", headers=_bearer(token), params={"attempt": 1}
     )
     assert resp.status_code == 200, resp.text
-    assert resp.text == "worker-one\n"
+    assert resp.text == "worker-two\n"
+    default = await app_client.get(f"/api/v1/tasks/{task_id}/output", headers=_bearer(token))
+    assert default.text == resp.text
+    await _assert_task_execution_order(app_client, token, task_id, e2, e1)
 
 
 @pytest.mark.asyncio

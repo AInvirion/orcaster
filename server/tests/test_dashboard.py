@@ -3193,6 +3193,56 @@ async def test_runtime_column_uses_most_recent_execution(
     [(30, None, 3), (-30, 60, 3), (0, 60, 1)],
     ids=["effective-start", "assignment-tiebreak", "id-tiebreak"],
 )
+async def test_runtime_column_matches_output_execution_order_across_workers(
+    authed_admin_client: AsyncClient,
+    migrated_db_url: str,
+    other_assignment: int,
+    other_start: int | None,
+    other_id: int,
+) -> None:
+    """RUNTIME uses the execution that task output serves, with two workers.
+
+    Both workers are on attempt 1. The output execution is running; the other
+    one never started or already finished, so picking it changes the state.
+    """
+    task_id = await _create_task(authed_admin_client)
+    latest_worker = await _register(authed_admin_client, hostname="rt-latest-worker")
+    other_worker = await _register(authed_admin_client, hostname="rt-other-worker")
+    await _exec_sql(
+        migrated_db_url,
+        """
+        INSERT INTO task_executions
+            (id, task_id, worker_id, status, attempt_index,
+             assigned_at, started_at, finished_at)
+        VALUES (:latest_id, :tid, :latest_worker, 'running', 1,
+                now(), now() + interval '60 seconds', NULL),
+               (:other_id, :tid, :other_worker, 'completed', 1,
+                now() + make_interval(secs => :other_assignment),
+                now() + make_interval(secs => :other_start),
+                now() + make_interval(secs => :other_start))
+        """,
+        {
+            "latest_id": str(uuid.UUID(int=2)),
+            "tid": task_id,
+            "latest_worker": latest_worker,
+            "other_id": str(uuid.UUID(int=other_id)),
+            "other_worker": other_worker,
+            "other_assignment": other_assignment,
+            "other_start": other_start,
+        },
+    )
+    resp = await authed_admin_client.get("/admin/tasks", headers={"HX-Request": "true"})
+    assert resp.status_code == 200
+    row = _row_html(resp.text, task_id)
+    assert 'data-runtime-state="running"' in row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("other_assignment", "other_start", "other_id"),
+    [(30, None, 3), (-30, 60, 3), (0, 60, 1)],
+    ids=["effective-start", "assignment-tiebreak", "id-tiebreak"],
+)
 async def test_failure_signal_matches_output_execution_order(
     authed_admin_client: AsyncClient,
     migrated_db_url: str,

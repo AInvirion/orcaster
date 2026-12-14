@@ -33,10 +33,19 @@ from orcaster_server.stream_access import StreamAccessCheck
 
 _DOWNLOAD_BATCH_SIZE = 1000
 
-# Use the same recency order for task output and the execution lists that link to it.
-LATEST_EXECUTION_ORDER_SQL = (
-    "COALESCE(e.started_at, e.assigned_at) DESC, e.assigned_at DESC, e.id DESC"
-)
+
+def latest_execution_order_sql(alias: str) -> str:
+    """Recency ORDER BY for `task_executions` rows bound to `alias`.
+
+    Use the same order for task output and the execution lists that link to it.
+    """
+    return (
+        f"COALESCE({alias}.started_at, {alias}.assigned_at) DESC, "
+        f"{alias}.assigned_at DESC, {alias}.id DESC"
+    )
+
+
+LATEST_EXECUTION_ORDER_SQL = latest_execution_order_sql("e")
 
 _SQL_EXECUTION_IN_WORKSPACE = text(
     """

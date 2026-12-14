@@ -7,6 +7,14 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Fixed
+
+- `orcaster task output <id> --attempt N` now serves the newest execution with
+  that attempt number when several workers have it (fan-out or a retry on
+  another worker), in the same order as the default `task output` and the
+  `task get` execution list. It used to pick by execution UUID, which is
+  arbitrary. (#197, #200)
+
 ## [2.0.9] - 2026-12-14
 
 ### Fixed
