@@ -25,6 +25,12 @@ This project versions the system as a whole (server + client + CLI) under a sing
   holds every task lock in one transaction; later passes close the rest. Tasks
   whose assignment expires in a pass are still closed in that same transaction,
   without a cap. (#134, #135)
+- `run-fleet.sh` reports volume inspection stderr only when inspection fails.
+  A dangling `state.json` symlink is a probe error. `ENROLL_CHECK` exits 0
+  for local enrollment state and 1 for missing or incomplete state. Other
+  statuses abort preflight or trigger a retry during enrollment polling.
+  Worker setup now explains how explicit, empty, and bare `ORCH_WORKER_NAME`
+  entries in `EXTRA_ENV` affect every worker in the fleet. (#185, #186)
 
 ## [2.0.10] - 2026-12-14
 

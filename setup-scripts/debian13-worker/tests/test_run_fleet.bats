@@ -205,11 +205,34 @@ ro_fixture() {
     printf "EXTRA_ENV='ORCH_WORKER_NAME=earlier-name\n  ORCH_WORKER_NAME=override-name\r\nEXAMPLE_TOKEN=secret-sentinel'\n" >> "$ENV_FILE_OVERRIDE"
     run bash "$SCRIPT"
     [ "$status" -eq 0 ]
-    assert_out "$output" "ORCH_WORKER_NAME in EXTRA_ENV overrides the stamped name. The container will use 'override-name'."
+    assert_out "$output" "ORCH_WORKER_NAME in EXTRA_ENV overrides the stamped name. Every worker in the fleet will use 'override-name'."
     refute_out "$output" "earlier-name"
     refute_out "$output" "secret-sentinel"
     assert_out "$output" "Worker 1/3 (existing-name)"
     [ "$(sed -n 's/^ORCH_WORKER_NAME=//p' "$CONFIG_DIR/env.1" | head -n1)" = "existing-name" ]
+}
+
+@test "run-fleet: warns that an empty EXTRA_ENV worker name suppresses the name for the whole fleet" {
+    printf "EXTRA_ENV='ORCH_WORKER_NAME=earlier-name\n  ORCH_WORKER_NAME=\r\n'\n" >> "$ENV_FILE_OVERRIDE"
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "Every worker in the fleet will omit its name when registering and polling."
+    refute_out "$output" "earlier-name"
+}
+
+@test "run-fleet: warns that a bare EXTRA_ENV worker name can import the same name for the fleet" {
+    printf "EXTRA_ENV='ORCH_WORKER_NAME=earlier-name\n  ORCH_WORKER_NAME\r\n'\n" >> "$ENV_FILE_OVERRIDE"
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "Bare ORCH_WORKER_NAME in EXTRA_ENV imports the value from Podman's environment if set."
+    assert_out "$output" "It can override the name for every worker in the fleet."
+}
+
+@test "run-fleet: EXTRA_ENV worker name lookalikes do not warn" {
+    printf "EXTRA_ENV='ORCH_WORKER_NAME_SUFFIX=example\nORCH_WORKER_NAME_SUFFIX\n# ORCH_WORKER_NAME=comment'\n" >> "$ENV_FILE_OVERRIDE"
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    refute_out "$output" "ORCH_WORKER_NAME in EXTRA_ENV"
 }
 
 @test "run-fleet: rerun keeps the name already stamped in env.N" {
@@ -494,6 +517,9 @@ if [ "${1:-}" = "volume" ] && [ "${2:-}" = "inspect" ]; then
         exit 125
     fi
     [ -d "$FLEET_VOLS/$3/_data" ] || { echo "Error: no such volume $3" >&2; exit 125; }
+    if [ "${VOLUME_INSPECT_NOISY:-0}" = 1 ]; then
+        echo "Warning: volume inspect notice" >&2
+    fi
     printf '%s/%s/_data\n' "$FLEET_VOLS" "$3"
     exit 0
 fi
@@ -728,6 +754,36 @@ W
     [ "$status" -ne 0 ]
     assert_out "$output" "podman volume inspect failed"
     assert_out "$output" "cannot read volume metadata"
+    refute_out "$output" "have no credentials"
+    run grep -q 'up client' "$CALLS"
+    [ "$status" -ne 0 ]
+}
+
+@test "run-fleet: ignores volume inspect stderr when inspection succeeds" {
+    empty_token_setup_env
+    unset ENROLL_CHECK
+    state_podman_mock
+    export VOLUME_INSPECT_NOISY=1 ENROLL_WAIT=0
+    for i in 1 2 3; do
+        write_state "$i" "wid-$i" "key-$i"
+    done
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "2/2"
+    refute_out "$output" "volume inspect notice"
+}
+
+@test "run-fleet: a dangling state.json symlink is a preflight probe error" {
+    empty_token_setup_env
+    unset ENROLL_CHECK
+    state_podman_mock
+    local mountpoint="$FLEET_VOLS/orcaster-data-1/_data"
+    mkdir -p "$mountpoint"
+    ln -s absent.json "$mountpoint/state.json"
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "podman unshare failed (exit 2)"
+    assert_out "$output" "Enrollment probe failed for worker 1"
     refute_out "$output" "have no credentials"
     run grep -q 'up client' "$CALLS"
     [ "$status" -ne 0 ]

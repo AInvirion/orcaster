@@ -32,8 +32,9 @@ RUN_AS_WORKER="${RUN_AS_WORKER-as_worker}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 : "${AUTOSTART_SCRIPT:=$SCRIPT_DIR/06-autostart.sh}"
 # ENROLL_CHECK: command for worker N (its only arg). Returns 0 for local state,
-# 1 for missing or incomplete state, and 2 for a probe error.
-# Same "-" convention as RUN_AS_WORKER: an empty value/test mock is respected.
+# 1 for missing or incomplete state, and any other status for a probe error.
+# Preflight aborts on probe errors. Step 2/2 retries them until ENROLL_WAIT.
+# Defaults to worker_enrolled when unset.
 ENROLL_CHECK="${ENROLL_CHECK-worker_enrolled}"
 
 # Does worker N hold a local identity? Enrollment persists state.json
@@ -67,9 +68,19 @@ worker_enrolled() {
         warn "podman volume exists failed (exit $rc)${diagnostic:+: $diagnostic}"
         return 2
     fi
-    # shellcheck disable=SC2086 # intentional word-split of RUN_AS_WORKER
-    if ! mp="$($RUN_AS_WORKER podman volume inspect "$vol" --format '{{.Mountpoint}}')" || [ -z "$mp" ]; then
-        warn "podman volume inspect failed to get a mountpoint for $vol."
+    # Capture stderr separately so warnings cannot contaminate the mountpoint.
+    if ! mp="$(
+        inspect_err="$(mktemp)" || exit 2
+        trap 'rm -f -- "$inspect_err"' EXIT
+        # shellcheck disable=SC2086 # intentional word-split of RUN_AS_WORKER
+        if ! mountpoint="$($RUN_AS_WORKER podman volume inspect "$vol" --format '{{.Mountpoint}}' 2>"$inspect_err")" ||
+            [ -z "$mountpoint" ]; then
+            diagnostic="$(cat "$inspect_err")"
+            warn "podman volume inspect failed to get a mountpoint for $vol${diagnostic:+: $diagnostic}"
+            exit 2
+        fi
+        printf '%s' "$mountpoint"
+    )"; then
         return 2
     fi
     # podman unshare: the container runs as USER orcaster (internal uid 1000),
@@ -78,6 +89,7 @@ worker_enrolled() {
     # step 2/2 would always time out). Inside the userns the file is readable.
     # The inner shell uses exit 3 for missing state or no match. Exit 1 from
     # the outer command can also come from sudo before the probe runs.
+    # A dangling symlink reaches grep and is reported as a probe error.
     # shellcheck disable=SC2086,SC2016 # split RUN_AS_WORKER and expand variables inside sh
     diagnostic="$($RUN_AS_WORKER podman unshare sh -c '
         cd -- "$1" || exit 2
