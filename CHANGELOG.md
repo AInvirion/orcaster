@@ -29,6 +29,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
 - A worker's remembered task-secret refusal is now dropped on its next poll
   when the server's keyring is replaced by any means, not only when the keys
   file changes on disk, instead of staying valid for up to 30 seconds. (#132)
+- `run-fleet.sh` now aborts before touching workers when a worker has only
+  `ORCH_API_KEY` and lacks both an enrollment token and persisted state.
+  After startup, it retries enrollment probe errors until `ENROLL_WAIT` and
+  includes the last error for each affected pending worker in the timeout.
+  (#151, #184)
 
 ## [2.0.9] - 2026-12-14
 

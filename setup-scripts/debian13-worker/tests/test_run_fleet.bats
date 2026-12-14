@@ -474,6 +474,17 @@ if [ "${1:-}" = "volume" ] && [ "${2:-}" = "exists" ]; then
         echo "Error: database is locked" >&2
         exit 125
     fi
+    if [ "$3" = orcaster-data-2 ] && [ -n "${VOLUME_EXISTS_RETRY:-}" ]; then
+        if [ ! -e "$FLEET_VOLS/probe-attempted" ]; then
+            touch "$FLEET_VOLS/probe-attempted"
+            echo "Error: database is locked" >&2
+            exit 125
+        fi
+        if [ "$VOLUME_EXISTS_RETRY" = persistent ]; then
+            echo "Error: cannot open storage database" >&2
+            exit 125
+        fi
+    fi
     [ -d "$FLEET_VOLS/$3/_data" ]
     exit "$?"
 fi
@@ -515,32 +526,27 @@ WORKER_NAME_PREFIX=myfleet
 EOF
 }
 
-@test "run-fleet: empty token with only ORCH_API_KEY and no state.json probes, warns and keeps going" {
-    # The worker never reads ORCH_API_KEY: without a token or state.json it
-    # cannot start. This release only warns (compatibility guard, #73) and
-    # does not block a run that the old check let through.
+@test "run-fleet: a worker with only ORCH_API_KEY aborts before touching the fleet" {
     empty_token_setup_env
     unset ENROLL_CHECK
     state_podman_mock
-    export ENROLL_WAIT=0
-    for i in 1 2 3; do
-        printf 'ORCH_API_KEY=key-%s\n' "$i" > "$CONFIG_DIR/env.$i"
-    done
-    write_state 1 "wid-1" "key-secret-1"
-    write_state 3 "wid-3" "key-secret-3"
+    export ENROLL_WAIT=0 ACTIVE_UNITS="container-orcaster-worker-1.service"
+    printf 'ORCH_API_KEY=legacy-key-sentinel\n' > "$CONFIG_DIR/env.2"
+    write_state 1 "wid-1" "key-1"
+    write_state 3 "wid-3" "key-3"
     run bash "$SCRIPT"
-    out="$output"
-    # The probe ran for worker 2 even though ORCH_API_KEY is set.
-    grep -q 'podman volume exists orcaster-data-2' "$CALLS"
-    assert_out "$out" "Worker 2 has only ORCH_API_KEY"
-    assert_out "$out" "orcaster-data-2"
-    refute_out "$out" "Worker 1 has only ORCH_API_KEY"
-    refute_out "$out" "key-secret"
-    # It keeps going: every worker is brought up. Worker 2 then times out in
-    # step 2/2 (ENROLL_WAIT=0), as it did before this change.
-    [ "$(grep -c 'make .*up client N=' "$CALLS")" -eq 3 ]
     [ "$status" -ne 0 ]
-    assert_out "$out" "not enrolled: 2"
+    assert_out "$output" "have no credentials, no worker was touched"
+    assert_out "$output" "worker 2 (volume orcaster-data-2)"
+    refute_out "$output" "worker 1 (volume"
+    refute_out "$output" "worker 3 (volume"
+    refute_out "$output" "legacy-key-sentinel"
+    refute_out "$output" "1/2"
+    grep -q 'podman volume exists orcaster-data-2' "$CALLS"
+    for pat in 'up client' 'systemctl --user stop' 'autostart N='; do
+        run grep -q "$pat" "$CALLS"
+        [ "$status" -eq 1 ]
+    done
 }
 
 @test "run-fleet: a token declared only in EXTRA_ENV counts as a credential (no probe, no abort)" {
@@ -727,7 +733,36 @@ W
     [ "$status" -ne 0 ]
 }
 
-@test "run-fleet: step 2/2 reports a state read error without a timeout" {
+@test "run-fleet: step 2/2 retries a transient Podman probe error" {
+    unset ENROLL_CHECK
+    state_podman_mock
+    export ENROLL_WAIT=1 ENROLL_POLL=1 VOLUME_EXISTS_RETRY=transient
+    for i in 1 2 3; do
+        write_state "$i" "wid-$i" "key-$i"
+    done
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "2/2"
+    [ "$(grep -c 'podman volume exists orcaster-data-2' "$CALLS")" -eq 2 ]
+}
+
+@test "run-fleet: step 2/2 timeout includes the last Podman probe error" {
+    unset ENROLL_CHECK
+    state_podman_mock
+    export ENROLL_WAIT=1 ENROLL_POLL=1 VOLUME_EXISTS_RETRY=persistent
+    write_state 1 "wid-1" "key-1"
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "1/2"
+    assert_out "$output" "Enrollment timeout (1s): worker(s) not enrolled: 2 3."
+    assert_out "$output" "worker 2 (volume orcaster-data-2)"
+    assert_out "$output" "cannot open storage database"
+    refute_out "$output" "database is locked"
+    refute_out "$output" "2/2"
+    [ "$(grep -c 'podman volume exists orcaster-data-2' "$CALLS")" -eq 2 ]
+}
+
+@test "run-fleet: step 2/2 reports a state read error when the wait is zero" {
     unset ENROLL_CHECK
     export ENROLL_WAIT=0
     state_podman_mock
@@ -737,7 +772,7 @@ W
     assert_out "$output" "1/2"
     assert_out "$output" "podman unshare failed"
     assert_out "$output" "worker 1 (volume orcaster-data-1)"
-    refute_out "$output" "Enrollment timeout"
+    assert_out "$output" "Enrollment timeout (0s)"
     refute_out "$output" "2/2"
 }
 

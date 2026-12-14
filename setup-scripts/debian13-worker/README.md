@@ -440,21 +440,21 @@ before snapshotting.
   worker revoked or deleted there keeps its `state.json`, passes this step and
   then restarts on 401. Confirm the fleet in the dashboard. With an expired token or exhausted `max_uses` the deployment
   aborts with a timeout and a message saying so, instead of reporting a false
-  success with the fleet in a crash loop. Knobs: `ENROLL_WAIT` (default 120 s) and
-  `ENROLL_POLL` (default 5 s), via environment or `setup.env`.
+  success with the fleet in a crash loop. Step 2/2 retries probe errors until
+  `ENROLL_WAIT` (default 120 s), polling every `ENROLL_POLL` seconds (default 5).
+  On timeout it includes the last probe error for each pending worker that
+  had one. Both settings can be set via environment or `setup.env`.
 - **Early credentials check:** before stopping or starting **any** worker,
   `run-fleet.sh` checks the whole fleet. Each worker needs something to register
-  or identify itself with: an enrollment token (from `setup.env`, or the previous
-  one in its `env.N`), or a `state.json` with `worker_id` and `api_key` in its
+  or identify itself with: an enrollment token (from `setup.env`, an earlier
+  `env.N`, or `EXTRA_ENV`), or a `state.json` with `worker_id` and `api_key` in its
   `orcaster-data-N` volume (the same probe as step 2/2, via `podman unshare` and
   without printing the content). `state.json` is probed only when there is no
   token. It is all or nothing: if any worker has neither, the script aborts
   once, lists every such worker with its volume, and touches none of them.
-  `ORCH_API_KEY` is **not** a credential source: the worker does not read it.
-  An `env.N` that has only `ORCH_API_KEY` (no token, no `state.json`) gets a
-  warning naming the worker and its volume and the run continues, as in earlier
-  releases; that worker cannot start. A later release turns this warning into
-  the abort.
+  The worker ignores `ORCH_API_KEY` in `env.N`, so the abort also lists
+  workers configured with only that variable. A preflight probe error aborts
+  immediately with the Podman diagnostic.
 - **Network retries:** in the zero-touch boot, the only network operation
   of `cloud-init-worker.sh` is the `healthz` preflight, which retries up to 5
   times (`retry()` in `lib.sh`, `RETRY_MAX`/`RETRY_DELAY`, default 5 s each):
