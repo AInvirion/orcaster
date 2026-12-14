@@ -95,7 +95,7 @@ async def test_disable_blocks_passkey_login(db_session) -> None:
 
     await user_cli.set_user_lock(db_session, uid, disabled=True)
     await db_session.commit()
-    cid, _, response = await assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin, CFG)
 
     assert (
         await complete_authentication(db_session, CFG, challenge_id=cid, response=response) is None

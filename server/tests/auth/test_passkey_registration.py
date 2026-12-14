@@ -190,11 +190,11 @@ async def test_failed_register_complete_leaves_challenge_row(
 
     from httpx import ASGITransport, AsyncClient
 
-    from orcaster_server.config import settings
-    from orcaster_server.main import app
+    from orcaster_server.main import _auth, app
 
+    # The challenge is completed through the app: begin and sign with its config.
     options_json, cid = await begin_registration(
-        db_session, CFG, user_id="00000000-0000-0000-0000-000000000001", user_name="Ada"
+        db_session, _auth.config, user_id="00000000-0000-0000-0000-000000000001", user_name="Ada"
     )
     await db_session.commit()
     if attestation in ("valid", "unusable_key"):
@@ -205,7 +205,7 @@ async def test_failed_register_complete_leaves_challenge_row(
         )
         att = device.create(
             {"publicKey": to_soft_create_options(json.loads(options_json))},
-            settings.webauthn_origin,
+            _auth.config.origin,
         )
         body = attestation_to_json(att).encode()
         expected_status = 410 if attestation == "valid" else 400

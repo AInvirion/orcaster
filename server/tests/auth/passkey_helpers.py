@@ -100,10 +100,12 @@ async def register(db_session, device: SoftWebauthnDevice, config: AuthConfig) -
     return uid
 
 
-async def assertion_for(
-    db_session, device: SoftWebauthnDevice, origin: str, config: AuthConfig = CFG
-):
-    """Start a ceremony with `config` and sign the assertion with the given origin."""
+async def assertion_for(db_session, device: SoftWebauthnDevice, origin: str, config: AuthConfig):
+    """Start a ceremony with `config` and sign the assertion with the given origin.
+
+    `config` is required, as in `register`: a test that logs in over HTTP must
+    pass the app's config (`_auth.config`), not `CFG`.
+    """
     opts_json, cid = await begin_authentication(db_session, config)
     await db_session.commit()
     options = json.loads(opts_json)

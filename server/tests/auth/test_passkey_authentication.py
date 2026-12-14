@@ -68,7 +68,7 @@ async def test_rejected_assertion_is_logged_without_secrets(db_session, caplog):
     # generic 401), but the reason is logged at WARNING.
     device = SoftWebauthnDevice()
     await register(db_session, device, CFG)
-    cid, challenge, response = await assertion_for(db_session, device, "https://evil.example")
+    cid, challenge, response = await assertion_for(db_session, device, "https://evil.example", CFG)
 
     with caplog.at_level(logging.WARNING, logger="orcaster_server.auth.service.passkey"):
         result = await complete_authentication(db_session, CFG, challenge_id=cid, response=response)
@@ -101,7 +101,7 @@ async def test_unexpected_verify_error_propagates(db_session, caplog, monkeypatc
     # short ERROR line, without exc_info (uvicorn records the traceback).
     device = SoftWebauthnDevice()
     await register(db_session, device, CFG)
-    cid, _, response = await assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin, CFG)
 
     def boom(**_kwargs):
         raise RuntimeError("broken stored key")
@@ -169,7 +169,7 @@ async def test_login_complete_unexpected_verify_error_returns_generic_500(
 async def test_valid_assertion_logs_nothing(db_session, caplog):
     device = SoftWebauthnDevice()
     uid = await register(db_session, device, CFG)
-    cid, _, response = await assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin, CFG)
 
     with caplog.at_level(logging.WARNING, logger="orcaster_server.auth.service.passkey"):
         result = await complete_authentication(db_session, CFG, challenge_id=cid, response=response)
@@ -185,7 +185,7 @@ async def test_rejected_assertion_log_is_bounded_and_single_line(db_session, cap
     device = SoftWebauthnDevice()
     await register(db_session, device, CFG)
     hostile = "https://evil.example/" + "a" * 100_000 + "\nCRITICAL forged line"
-    cid, _, response = await assertion_for(db_session, device, hostile)
+    cid, _, response = await assertion_for(db_session, device, hostile, CFG)
 
     with caplog.at_level(logging.WARNING, logger="orcaster_server.auth.service.passkey"):
         result = await complete_authentication(db_session, CFG, challenge_id=cid, response=response)
@@ -276,7 +276,7 @@ async def test_unusable_stored_key_logs_error_with_db_ids(db_session, caplog, va
     # library text may quote the stored key). The login still fails closed.
     device = SoftWebauthnDevice()
     uid = await register(db_session, device, CFG)
-    cid, _, response = await assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin, CFG)
     await _corrupt_stored_key(db_session, _UNUSABLE_STORED_KEYS[variant])
     cred_id = (await db_session.execute(text("SELECT id FROM passkey_credentials"))).scalar_one()
 
@@ -333,7 +333,7 @@ async def test_invalid_backup_flags_is_a_client_warning(db_session, caplog, monk
     # sent: a client failure, WARNING as any other rejected assertion.
     device = SoftWebauthnDevice()
     await register(db_session, device, CFG)
-    cid, _, response = await assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin, CFG)
 
     def bad_flags(**_kwargs):
         raise InvalidBackupFlags("backup state set without backup eligibility")
@@ -768,7 +768,7 @@ async def test_zero_sign_count_login_succeeds_and_always_writes_last_used_at(db_
     device = _ZeroCounterDevice()
     uid = await register(db_session, device, CFG)
 
-    cid, _, response = await assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin, CFG)
     assert (
         await complete_authentication(db_session, CFG, challenge_id=cid, response=response) == uid
     )
@@ -777,7 +777,7 @@ async def test_zero_sign_count_login_succeeds_and_always_writes_last_used_at(db_
     assert first_count == 0
     assert first_used is not None
 
-    cid, _, response = await assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin, CFG)
     assert (
         await complete_authentication(db_session, CFG, challenge_id=cid, response=response) == uid
     )
@@ -831,7 +831,7 @@ async def test_login_unknown_credential_logs_info_without_client_values(db_sessi
     await register(db_session, device, CFG)
     await db_session.execute(text("DELETE FROM passkey_credentials"))
     await db_session.commit()
-    cid, _, response = await assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin, CFG)
 
     with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
         result = await complete_authentication(db_session, CFG, challenge_id=cid, response=response)

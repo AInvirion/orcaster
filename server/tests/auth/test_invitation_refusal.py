@@ -95,11 +95,11 @@ async def _begin(client, token: str):
 
 async def _attest(client, begin_res) -> tuple[str, str]:
     """Valid attestation for the `begin_res` challenge; returns (body, cookie)."""
-    from orcaster_server.config import settings
+    from orcaster_server.main import _auth
 
     device = SoftWebauthnDevice()
     att = device.create(
-        {"publicKey": to_soft_create_options(begin_res.json())}, settings.webauthn_origin
+        {"publicKey": to_soft_create_options(begin_res.json())}, _auth.config.origin
     )
     return attestation_to_json(att), client.cookies["webauthn_challenge"]
 

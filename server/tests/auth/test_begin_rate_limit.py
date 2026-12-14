@@ -1043,14 +1043,16 @@ async def _challenge_rows(db_session) -> int:
     return (await db_session.execute(q)).scalar_one()
 
 
-async def _wait_for_lock_waiters(probe, n: int, timeout: float = 10.0) -> None:
+async def _wait_for_eviction_waiters(probe, n: int, timeout: float = 10.0) -> None:
     # A new transaction for each poll so that no per-transaction snapshot of the
-    # activity view hides the waits.
+    # activity view hides the waits. Only the eviction DELETE counts: another
+    # backend waiting on some lock must not release the rows too early.
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     q = text(
         "SELECT count(*) FROM pg_stat_activity "
-        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+        "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+        "AND query LIKE 'DELETE FROM webauthn_challenges%'"
     )
     while loop.time() < deadline:
         waiting = (await probe.execute(q)).scalar_one()
@@ -1058,14 +1060,21 @@ async def _wait_for_lock_waiters(probe, n: int, timeout: float = 10.0) -> None:
         if waiting >= n:
             return
         await asyncio.sleep(0.02)
-    pytest.fail(f"fewer than {n} concurrent begin calls waited on the held challenge rows")
+    pytest.fail(
+        f"fewer than {n} concurrent begin calls waited on the held challenge rows: "
+        "the eviction no longer blocks on locked rows (e.g. SKIP LOCKED) or the "
+        "calls do not overlap"
+    )
 
 
 @pytest.mark.asyncio
-async def test_begin_flood_with_the_limiter_disabled_keeps_rows_within_the_cap(
+async def test_begin_flood_with_the_limiter_disabled_overshoots_the_cap_only_by_calls_in_flight(
     limiter, db_session, monkeypatch, migrated_db_url
 ):
     # Only `challenge_max_pending` bounds the table when the limiter is off.
+    # Sequential calls keep it at the cap; overlapping calls may go over it by
+    # at most the number in flight (documented in `_store_challenge`). This test
+    # pins that behaviour: if the cap becomes exact, update it.
     from sqlalchemy.ext.asyncio import create_async_engine
 
     from orcaster_server.main import _auth
@@ -1098,7 +1107,7 @@ async def test_begin_flood_with_the_limiter_disabled_keeps_rows_within_the_cap(
                     for _ in range(in_flight)
                 ]
                 try:
-                    await _wait_for_lock_waiters(probe, in_flight)
+                    await _wait_for_eviction_waiters(probe, in_flight)
                     await holder.rollback()
                     res = await asyncio.wait_for(asyncio.gather(*tasks), timeout=30)
                 finally:
@@ -1108,10 +1117,10 @@ async def test_begin_flood_with_the_limiter_disabled_keeps_rows_within_the_cap(
                         t.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
             assert [r.status_code for r in res] == [200] * in_flight
-            # The overlapping calls all evicted the same oldest row: the table
-            # went over the cap, by at most the number in flight.
-            rows = await _challenge_rows(db_session)
-            assert cap < rows <= cap + in_flight
+            # The overlapping calls all evicted the same oldest row (the others
+            # skip it once deleted): cap - 1 kept rows plus one insert per call.
+            # This stays within the documented bound of cap + in_flight.
+            assert await _challenge_rows(db_session) == cap - 1 + in_flight
             # The next sequential insert brings it back to the cap.
             assert (await attacker.post("/auth/login/begin")).status_code == 200
     finally:
