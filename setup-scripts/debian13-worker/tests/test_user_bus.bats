@@ -366,6 +366,14 @@ S
     assert_calls 'podman rm -f orcaster-proxy'
 }
 
+@test "make up proxy: starts only the sidecar without a user manager or unit" {
+    FAKE_BUS=down real_make up proxy
+    [ "$status" -eq 0 ]
+    assert_calls 'podman run -d --name orcaster-proxy .*--secret orcaster-egress-key,type=env,target=ORCH_EGRESS_KEY'
+    refute_calls 'podman run -d --name orcaster-worker'
+    refute_calls 'systemctl'
+}
+
 # `make -f /abs/path/Makefile` from a cwd outside the repo is a supported way
 # to invoke it (see RO_MOUNTS_CHECK in the Makefile). SETUP_WORKER_DIR is
 # relative to the repo, so user-bus.sh has to be anchored to the Makefile and

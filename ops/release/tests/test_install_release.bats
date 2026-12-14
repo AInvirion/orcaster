@@ -173,6 +173,10 @@ echo "sudo $*" >> "$CALLS"
 last=""
 for last in "$@"; do :; done
 case " $* " in
+    *" bash -s ")
+        # Run the version check from stdin, with the fake Podman on PATH.
+        exec bash -s
+        ;;
     *" bash -s "*)
         # WORKER_RO_MOUNTS validator run as the worker with the script on
         # stdin: it is REALLY executed (without the `-u <user>`), so that the
@@ -258,6 +262,15 @@ esac
 exit 0
 EOS
     chmod +x "$FAKE_ROOT_BIN/sudo"
+    cat > "$FAKE_ROOT_BIN/podman" <<'EOS'
+#!/usr/bin/env bash
+[ "$#" -eq 3 ] && [ "$1" = version ] && [ "$2" = --format ] \
+    && [ "$3" = '{{.Client.Version}}' ] || exit 2
+echo "Podman probed with $(cat "$PODMAN_TEST_INSTALL_DIR/marker.txt") installed" >> "$CALLS"
+printf '%s\n' "${PODMAN_TEST_VERSION:-5.4.2}"
+exit "${PODMAN_TEST_STATUS:-0}"
+EOS
+    chmod +x "$FAKE_ROOT_BIN/podman"
     # `chown` mocked for the same reason as in test_run_fleet.bats: bats does
     # not run as root, and on top of that `chown user:user` with the real user
     # running the tests fails on macOS (its primary group is 'staff', not a
@@ -305,6 +318,46 @@ EOS
 teardown() {
     if [ -n "${T:-}" ]; then rm -rf "$T"; fi
     if [ -n "${FIX:-}" ]; then rm -rf "$FIX"; fi
+}
+
+deploy_with_podman_probe() {
+    mkdir -p "$SRC/setup-scripts/debian13-worker"
+    cp "${BATS_TEST_DIRNAME}/../../../setup-scripts/debian13-worker/check-podman-version.sh" \
+        "$SRC/setup-scripts/debian13-worker/"
+    tar czf "$TGZ" -C "$T/src" orcaster
+    ( cd "$T" && shasum -a 256 "$(basename "$TGZ")" > "$TGZ.sha256" )
+    echo "ORCH_ENROLLMENT_TOKEN=tok" > "$CONFIG_DIR/env.1"
+    echo "server-pubkey" > "$CONFIG_DIR/server-ed25519.pub"
+
+    local worker_user
+    worker_user="$(id -un)"
+    run env WORKER_USER="$worker_user" PODMAN_TEST_INSTALL_DIR="$INSTALL_DIR" "$@" \
+        bash "$SCRIPT" --tarball "$TGZ" --install-dir "$INSTALL_DIR"
+    [ "$status" -eq 0 ]
+    grep -qE "^sudo -u $worker_user env .*XDG_RUNTIME_DIR=/run/user/.* bash -s$" "$CALLS"
+    grep -qx 'Podman probed with old-code installed' "$CALLS"
+    [ "$(cat "$INSTALL_DIR/marker.txt")" = new-code ]
+    grep -qF "make -C $INSTALL_DIR up client N=1" "$CALLS"
+}
+
+@test "install-release: below-minimum Podman warns and the release deploys" {
+    deploy_with_podman_probe PODMAN_TEST_VERSION=4.5.1
+    assert_contains "$output" "WARNING: Podman 4.5.1 is below the required version 4.6.0"
+}
+
+@test "install-release: the minimum Podman version is accepted quietly" {
+    deploy_with_podman_probe PODMAN_TEST_VERSION=4.6.0
+    refute_contains "$output" "WARNING:"
+}
+
+@test "install-release: malformed Podman version warns and the release deploys" {
+    deploy_with_podman_probe PODMAN_TEST_VERSION='unrecognized 5.4.2'
+    assert_contains "$output" "WARNING: could not parse the Podman client version"
+}
+
+@test "install-release: a failing Podman version command warns and the release deploys" {
+    deploy_with_podman_probe PODMAN_TEST_STATUS=125
+    assert_contains "$output" "WARNING: could not query the Podman client version"
 }
 
 @test "install-release: installs the new code and leaves RELEASE at the root" {

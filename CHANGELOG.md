@@ -41,6 +41,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   of the cap plus the calls in flight). Passkey test helpers live in one shared
   module and require the auth config to use, so tests that log in or register
   through the app use the app's RP ID and origin. (#182, #183)
+- The public Quick Start configures writable artifact storage before starting
+  the server and documents rootless worker startup. Worker setup and release
+  installation warn when Podman is below 4.6.0 or its version cannot be
+  determined. `make up proxy` now completes after starting the sidecar. (#37, #87)
 
 ## [2.0.10] - 2026-12-14
 

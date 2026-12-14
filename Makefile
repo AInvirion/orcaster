@@ -384,13 +384,11 @@ PROXY_NAME       ?= orcaster-proxy$(WORKER_SUFFIX)
 # identity), i.e. a full reset. Rotation: pause and drain the worker; then, as
 # the rootless user, `podman secret rm $(EGRESS_KEY_SECRET)` immediately
 # followed by `make up client N=<n>` (recreates the secret, the proxy and the
-# worker). Podman resolves the secret on every container start: one created
-# with `--secret` does not start if the secret no longer exists (`podman start`
-# fails with `no secret with name or id ...: no such secret`, verified on
-# Podman 6.0.2), nor does the `systemd --user` unit at boot or on its restarts.
-# That is why the secret is not left deleted while containers created with it
-# exist. In a rollback, the previous release is redeployed first (it recreates
-# the containers without `--secret`) and the secret is deleted only afterwards.
+# worker). Podman looks up the environment secret when starting a stopped
+# container. The 4.6.0 and 5.4.2 sources both return an error if it is missing,
+# and `podman start` failed with `no such secret` on 4.6.0, 5.4.2 and 6.0.2. This also affects the systemd user
+# unit, which calls `podman start`. For a rollback to a release without the
+# secret, recreate the containers with that release before deleting it.
 EGRESS_KEY_SECRET ?= orcaster-egress-key$(WORKER_SUFFIX)
 EGRESS_KEY_FLAG   := --secret $(EGRESS_KEY_SECRET),type=env,target=ORCH_EGRESS_KEY
 PROXY_PORT       ?= 3128
@@ -488,7 +486,7 @@ COMPONENT := $(word 2,$(MAKECMDGOALS))
         build-client up-client down-client logs-client restart-client shell-client purge-client \
         egress-net up-proxy autostart-sync-client \
         test-orcaster lint-orcaster fmt-orcaster build-orcaster snapshot-orcaster release-dry-run licenses-orcaster \
-        db-up db-down db-shell db-wait clean server client orcaster debian13 setup-server bootstrap \
+        db-up db-down db-shell db-wait clean server client orcaster proxy debian13 setup-server bootstrap \
         .podman-check .aardvark-check .uv-check .openssl-check .go-check .worker-ro-mounts-check
 
 help:
@@ -510,7 +508,7 @@ help:
 	@echo "  make build client       Build the worker image (orcaster-worker:local)"
 	@echo "  make up client          Start the worker in a container (bind-mounts src/)"
 	@echo "    EGRESS_ISOLATION=0    Opt-out: disables the egress sidecar + internal network (default: 1, isolation on)"
-	@echo "  make up-proxy           Only the egress sidecar (orcaster-proxy); up client already includes it by default"
+	@echo "  make up proxy           Only the egress sidecar (orcaster-proxy); up client already includes it by default"
 	@echo "    ORCH_HOST=host        Orchestrator hostname (otherwise derived from ORCH_BASE_URL in .env)"
 	@echo "  make down client        Stop and remove the unsuffixed worker + its egress sidecar; with N=2, only that"
 	@echo "                          worker and its sidecar. The other workers on the host are left alone"
@@ -546,7 +544,7 @@ help:
 
 # Positional subcommands: no-op so that 'make run server' does not fail.
 # `debian13` is the "component" of the setup-server dispatcher.
-server client orcaster debian13:
+server client orcaster proxy debian13:
 	@:
 
 # Positional dispatchers
@@ -814,6 +812,7 @@ AARDVARK_MIN := 1.11.0
 	    echo "       $(PROXY_NAME) in the --internal network."; \
 	    echo "       On Debian: apt-get install aardvark-dns (it is a Recommends of netavark;"; \
 	    echo "       --no-install-recommends leaves it out)."; \
+	    echo "       Podman older than 4.6.0 does not report this field either: check 'podman --version'."; \
 	    exit 1; \
 	fi; \
 	if [ "$$(printf '%s\n%s\n' "$(AARDVARK_MIN)" "$$aardvark_ver" | sort -V | head -n1)" != "$(AARDVARK_MIN)" ]; then \
@@ -1095,7 +1094,8 @@ autostart-sync-client:
 # Brings the worker down and ALSO its egress sidecar. The $(PROXY_NAME) sidecar
 # is per-worker (it carries the same N suffix as the worker container) and is
 # created by `up-client`, through the up-proxy dependency that EGRESS_ISOLATION=1
-# adds: it never exists without its worker, so it must not outlive it either.
+# adds: outside `make up proxy` (a manual, sidecar-only start) it never exists
+# without its worker, so it must not outlive it either.
 # The two concrete failures that deleting it here avoids: the orphaned proxy
 # keeps occupying the egress networks (and its autostart unit raises it again at
 # boot, pointing at a worker that no longer exists), and on a tarball-deployed

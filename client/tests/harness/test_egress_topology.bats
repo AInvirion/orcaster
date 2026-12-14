@@ -144,6 +144,8 @@ EOF
     assert_contains "$output" "aardvark-dns not detected"
     assert_contains "$output" "1.11.0"
     assert_contains "$output" "sort -V"
+    # Podman < 4.6.0 lacks the field too (#87): the error names that cause.
+    assert_contains "$output" "Podman older than 4.6.0"
 }
 
 @test "up-client EGRESS_ISOLATION=1 N=2 suffixes the proxy and the egress volume per worker" {

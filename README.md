@@ -97,18 +97,33 @@ step says otherwise.
 |---|---|---|
 | Python | 3.13 or newer | Server host. |
 | [uv](https://docs.astral.sh/uv/) | latest stable | Manages the Python environments. |
-| [Podman](https://podman.io/) (rootless) | 4.4 or newer | Runs the development database and the worker. Orcaster is Podman-only. |
+| [Podman](https://podman.io/) (rootless) | 4.6.0 or newer | Runs the development database and the worker. See the [worker requirements](client/README.md#requirements). |
 | `aardvark-dns` | 1.11.0 or newer | Worker host, needed when egress isolation is on (the default for production; this quick start turns it off). On Debian: `apt-get install aardvark-dns`. |
-| `netavark`, `nftables`, `passt` | recent | Worker host, needed when egress isolation is on: they provide its internal network. |
+| `netavark`, `nftables`, `passt` | Netavark 1.11.0 or newer | Needed for egress isolation. On Debian 13, `passt` also provides the default rootless network helper for this quick start. |
 | PostgreSQL | 17 | `make db-up` starts one in Podman for development. |
-| OpenSSL | 1.1.1 or newer | Generates the server Ed25519 signing key. The LibreSSL that macOS ships in `/usr/bin/openssl` cannot: run `brew install openssl` and put it first on `PATH`. |
+| OpenSSL | 1.1.1 or newer | Generates the server Ed25519 signing key. On macOS, use the Homebrew OpenSSL shown below. |
 | GNU make | any | Use `gmake` on FreeBSD. |
 | Go | the version in `orcaster/go.mod` | Only to build the `orcaster` CLI from source. |
 
-On macOS, start the Podman virtual machine first:
+You also need Git, curl, a text editor and a browser for passkey registration.
+On Debian 13, install the host packages, then install uv from the link above.
+Run the quick start as a regular user, from a login session that started after
+`dbus-user-session` was installed (log out and back in, or reboot, if you
+installed it in the current session); Podman needs that user session to run
+containers.
+
+```bash
+sudo apt-get update
+sudo apt-get install ca-certificates curl dbus-user-session git make openssl python3 podman uidmap passt vim-tiny
+```
+
+On macOS, start the Podman virtual machine and put Homebrew's OpenSSL on
+`PATH` for key generation.
 
 ```bash
 podman machine init && podman machine start
+brew install openssl
+export PATH="$(brew --prefix openssl)/bin:$PATH"
 ```
 
 ### Installation
@@ -134,7 +149,11 @@ migrations and the bootstrap script read it from any terminal:
 ```bash
 export DATABASE_URL='<the URL printed by make db-up>'
 echo "DATABASE_URL=$DATABASE_URL" >> server/.env
+printf 'ARTIFACTS_ROOT=%s\n' "$HOME/.local/share/orcaster/artifacts" >> server/.env
 ```
+
+The server creates the artifact directory at startup. Keep it outside the
+checkout and writable by the user running the server.
 
 #### 3. Migrate, generate the signing key and start the server
 
@@ -157,11 +176,7 @@ start-up with `ED25519_PRIVATE_KEY_PATH not configured`.
 
 At start-up a development server logs two expected warnings: no plugin is
 loaded (see [Plugins](#plugins)) and task secrets are disabled
-(`TASK_SECRETS_KEYS_PATH`, see [Usage](#usage)). Artifact storage is not a
-warning: the server refuses to start if `ARTIFACTS_ROOT` (default
-`/var/lib/orcaster-artifacts`) cannot be created or written. To keep task
-artifacts in development, set `ARTIFACTS_ROOT` in `server/.env` to a directory
-you can write, outside the checkout, and restart the server.
+(`TASK_SECRETS_KEYS_PATH`, see [Usage](#usage)).
 
 Leave the server running and open a second terminal. Check that it answers:
 
@@ -203,7 +218,7 @@ Create `client/.env` from the example and paste the block:
 
 ```bash
 cp client/.env.example client/.env
-$EDITOR client/.env
+"${EDITOR:-vi}" client/.env
 ```
 
 The two values that matter:
@@ -238,15 +253,21 @@ configuration under `/etc` and no `setup.env`, so it uses `client/.env` and
 extra read-only mounts. These warnings are expected here; a production worker
 host is set up with the scripts under `setup-scripts/`.
 
-Egress isolation is on by default and needs `aardvark-dns` 1.11.0 or newer and an
-`https://` server URL; `make up client` stops with an error if aardvark-dns is
-missing or older. The development worker above runs without it, so do not run
-untrusted tasks on it.
+Egress isolation is on by default and needs Netavark and aardvark-dns 1.11.0
+or newer and an `https://` server URL. `make up client` stops with an error if
+aardvark-dns is missing or older. Run only trusted tasks on the development
+worker above, which has egress isolation off.
 
-If the host has a systemd user unit for the worker but the user manager is not
-reachable from your shell, `make up client` stops before it touches the
-containers and prints the cause. `AUTOSTART_SYNC=0` skips that probe on a
-development host.
+On a fresh checkout, with no Orcaster user unit installed, `make up client`
+skips the systemd user-manager probe and autostart sync. Podman itself still
+needs cgroup delegation for the worker's PID limit. If the start fails with
+`crun: sd-bus call: Interactive authentication required` in a shell without a
+user session, use
+`make up client EGRESS_ISOLATION=0 WORKER_PIDS_LIMIT=-1` to start without a
+PID limit. Use this only on a development host with trusted tasks, never on a
+production worker. If an Orcaster user unit already exists and its manager is
+unreachable, `make up client` stops before replacing the containers.
+`AUTOSTART_SYNC=0` skips that check on development hosts.
 
 #### 7. Run a first task
 
