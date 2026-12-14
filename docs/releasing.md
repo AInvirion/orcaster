@@ -40,14 +40,15 @@ Server, worker and CLI share one version, `vX.Y.Z`.
   requires the `/v2` suffix on a module at major version 2 or higher, so the
   major version of the tag and the `/vN` of `orcaster/go.mod` must match (a
   future v3 changes the module path, the imports and the `-X` path in the
-  `Makefile` and `orcaster/.goreleaser.yaml`). The tags up to `v2.0.8` cannot
-  be installed with `go install`, because their `go.mod` has the path without
-  `/v2`; the first release after that fix is the first one that can. A binary
-  from `go install` reports `dev` as its version, because no `-ldflags` set
-  it; the release archives report the release version. `ops/release/tag-release.sh` creates and pushes both tags, and the
-  workflow fails when the module tag is missing or points elsewhere. GoReleaser
-  ignores the module tag (`git.ignore_tags`), so it never becomes the version
-  of an asset.
+  `Makefile` and `orcaster/.goreleaser.yaml`). The `/v2` module path is
+  available starting with `v2.0.9`. `ops/release/tag-release.sh` creates and
+  pushes both tags. The workflow checks the module tag and, for major versions
+  2 and later, the `/vN` suffix declared in `go.mod` at the release commit.
+  GoReleaser ignores the module tag (`git.ignore_tags`) when naming assets.
+- In releases after `v2.0.9`, `orcaster version` and the HTTP User-Agent use the
+  installed module version when GoReleaser or `make build orcaster` has not
+  injected a version. A build without either version reports `dev`. CI builds
+  the CLI with `make build-orcaster` and checks that it reports the git version.
 - Because of that second tag, ask git for the release version with a pattern:
   `git describe --tags --match 'v*'`.
 
@@ -87,7 +88,8 @@ the end it prints the release title, the asset list and the path of the notes.
 6. The workflow `.github/workflows/release.yml` does the rest. It runs only in
    `AInvirion/orcaster`; in a fork that carries the same tags the job is
    skipped. Its steps:
-   1. check that `orcaster/vX.Y.Z` exists at the commit of the tag;
+   1. check that `orcaster/vX.Y.Z` exists at the commit of the tag and that
+      the module path at that commit ends in `/vX` for major versions 2 and later;
    2. check the licences of the Go module graph against the allowlist and the
       `THIRD_PARTY` notice;
    3. build the server and worker assets (`build-components.sh`);
@@ -105,6 +107,16 @@ the end it prints the release title, the asset list and the path of the notes.
       `orcaster/.goreleaser.yaml`. So the file must have no top-level
       `changelog` section (`check-goreleaser-config.sh`, run by a bats test).
       Trailing newlines are ignored in the comparison.
+
+After publishing, verify that the public Go proxy resolves the new version.
+Run this from the release checkout and replace `vX.Y.Z` with the release tag.
+The empty `GONOPROXY` and `GOPRIVATE` make sure the query goes to the proxy.
+
+```sh
+module_path="$(cd orcaster && GOWORK=off go list -m)"
+GOPROXY=https://proxy.golang.org GONOPROXY= GOPRIVATE= \
+    go list -m "$module_path@vX.Y.Z"
+```
 
 ## If the release body check fails
 
@@ -131,7 +143,8 @@ Nothing is published unless all of these hold:
 
 - the tag, `server/pyproject.toml` and `client/pyproject.toml` carry the same
   version;
-- the module tag `orcaster/vX.Y.Z` points at the same commit;
+- the module tag `orcaster/vX.Y.Z` points at the same commit, whose `go.mod`
+  declares a module path ending in `/vX` for major versions 2 and later;
 - every Go module linked in the CLI has an allowed licence and an entry in
   `THIRD_PARTY`;
 - the `## [X.Y.Z]` section of `CHANGELOG.md` exists and is not empty;

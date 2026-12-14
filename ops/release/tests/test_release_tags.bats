@@ -12,7 +12,7 @@ setup() {
     export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
     git init -q --bare "$T/remote.git"
     git init -q -b main "$T/repo"
-    cd "$T/repo"
+    cd "$T/repo" || return
     git remote add origin "$T/remote.git"
     git commit -q --allow-empty -m one
     C1="$(git rev-parse HEAD)"
@@ -98,4 +98,62 @@ teardown() {
     git push -q origin refs/tags/orcaster/v1.2.30
     run bash "$CHECK_SCRIPT" v1.2.3 "$C1"
     [ "$status" -eq 1 ]
+}
+
+commit_module() {
+    mkdir -p orcaster
+    printf 'module example.invalid/orcaster/%s\n\ngo 1.22\n' "$1" > orcaster/go.mod
+    git add orcaster/go.mod
+    git commit -q -m "Set Go module suffix to $1"
+}
+
+@test "check-tags: passes when the tagged module path ends in /v2 for v2.1.0" {
+    commit_module v2
+    local release_commit
+    release_commit="$(git rev-parse HEAD)"
+    bash "$TAG_SCRIPT" v2.1.0 --push
+    commit_module v3
+    run bash "$CHECK_SCRIPT" v2.1.0 "$release_commit"
+    [ "$status" -eq 0 ]
+}
+
+@test "check-tags: fails when the tagged module path ends in /v2 for v3.0.0" {
+    commit_module v2
+    local release_commit
+    release_commit="$(git rev-parse HEAD)"
+    bash "$TAG_SCRIPT" v3.0.0 --push
+    commit_module v3
+    run bash "$CHECK_SCRIPT" v3.0.0 "$release_commit"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"example.invalid/orcaster/v2"*"must end in /v3 for v3.0.0"* ]]
+}
+
+@test "check-tags: fails when go.mod is missing at the tagged commit" {
+    bash "$TAG_SCRIPT" v2.1.0 --ref "$C1" --push
+    run bash "$CHECK_SCRIPT" v2.1.0 "$C1"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot read orcaster/go.mod at $C1"* ]]
+}
+
+@test "check-tags: checks the module path of a prerelease tag" {
+    commit_module v2
+    local release_commit
+    release_commit="$(git rev-parse HEAD)"
+    bash "$TAG_SCRIPT" v2.0.10-rc.1 --push
+    run bash "$CHECK_SCRIPT" v2.0.10-rc.1 "$release_commit"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"module path example.invalid/orcaster/v2 matches v2"* ]]
+}
+
+@test "check-tags: fails when go.mod at the tagged commit is not valid" {
+    mkdir -p orcaster
+    printf 'not a go.mod\n' > orcaster/go.mod
+    git add orcaster/go.mod
+    git commit -q -m "Break go.mod"
+    local release_commit
+    release_commit="$(git rev-parse HEAD)"
+    bash "$TAG_SCRIPT" v2.1.0 --push
+    run bash "$CHECK_SCRIPT" v2.1.0 "$release_commit"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot determine the Go module path at $release_commit"* ]]
 }

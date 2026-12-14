@@ -16,7 +16,8 @@
 #   orcaster/vX.Y.Z  the version of the Go module in orcaster/ (module path
 #                    github.com/AInvirion/orcaster/orcaster/v2), which
 #                    `go install github.com/AInvirion/orcaster/orcaster/v2@vX.Y.Z`
-#                    resolves. The job fails when it is missing or elsewhere.
+#                    resolves. The job checks the tag and the module path's
+#                    major version suffix at the release commit.
 #
 # Only AInvirion/orcaster publishes the official release: the job is skipped
 # in any other repository that carries the same tags.
@@ -64,16 +65,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Check the Go module tag
-        # orcaster/vX.Y.Z versions the Go module for `go install`; it must point
-        # at the commit of the release tag (ops/release/tag-release.sh pushes both).
-        run: ops/release/check-tags.sh "${GITHUB_REF_NAME}" "${GITHUB_SHA}"
-
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: orcaster/go.mod
           cache-dependency-path: orcaster/go.sum
+
+      - name: Check the Go module tag and path
+        run: ops/release/check-tags.sh "${GITHUB_REF_NAME}" "${GITHUB_SHA}"
 
       - name: Check licences of the module graph
         run: |
