@@ -297,7 +297,7 @@ async def test_proxy_warning_once_across_venv_install_and_task(fake_uv, monkeypa
 
 
 @pytest.mark.parametrize("requirements", [[], ["six"]])
-async def test_denied_and_reserved_names_warn_once_per_execution(
+async def test_venv_scrubs_denied_and_reserved_values_without_repeating_warnings(
     requirements, fake_uv, monkeypatch, caplog
 ):
     monkeypatch.setenv("ORCH_X", "worker-only-value")
@@ -309,9 +309,5 @@ async def test_denied_and_reserved_names_warn_once_per_execution(
     for env in fake_uv:
         assert "ORCH_X" not in env
         assert env["HOME"] == "/home/test"
-    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
-        "task_id=exec-reserved task declared denylisted env vars; refusing to inject "
-        "(2 total): 'ORCH_X'; 1 unlistable entry(ies) (text omitted)",
-        "task_id=exec-reserved refused server secrets with reserved env names; worker values apply "
-        "(1 total): 'HOME'",
-    ]
+    assert "task declared denylisted env vars" not in caplog.text
+    assert "refused server secrets with reserved env names" not in caplog.text

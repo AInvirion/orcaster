@@ -38,6 +38,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   commit. The CLI reports its installed Go module version when the build
   supplies no linker override, and CI verifies the Makefile's version
   injection. (#207)
+- The worker emits capped warnings for denied task environment names and
+  refused reserved secrets before setting up task egress. At startup it warns
+  once when lowercase-only proxy settings leave per-task allowlist writes
+  disabled. (#194, #180)
 
 ## [2.0.9] - 2026-12-14
 

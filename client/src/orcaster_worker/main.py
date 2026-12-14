@@ -111,6 +111,7 @@ from orcaster_worker.task_env import (
     render_names,
     required_env_names,
     warn_lowercase_proxy_mismatch,
+    warn_reserved_env,
 )
 from orcaster_worker.task_user import check_task_uid, check_uid_uv_cache, task_fs_call
 from orcaster_worker.transport_security import secrets_sent_in_cleartext
@@ -854,6 +855,14 @@ def _take_egress_key_from_environ(settings: Settings) -> bool:
     """
     os.environ.pop(EGRESS_KEY_ENV, None)
     proxy_configured = bool(os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY"))
+    if not proxy_configured and (os.environ.get("https_proxy") or os.environ.get("http_proxy")):
+        log.warning(
+            "startup: only lowercase proxy variables (https_proxy or http_proxy) are set: "
+            "per-task allowlist writes are disabled and strict tasks get no proxy unless "
+            "they declare the lowercase names. If a proxy reads the per-task allowlist, set "
+            "HTTPS_PROXY or HTTP_PROXY and recreate with `make up client`."
+        )
+        return False
     if not proxy_configured and os.environ.get("ORCH_EGRESS_ISOLATION") == "1":
         log.warning(
             "startup: ORCH_EGRESS_ISOLATION=1 but neither HTTPS_PROXY nor HTTP_PROXY is set: "
@@ -871,6 +880,7 @@ def _take_egress_key_from_environ(settings: Settings) -> bool:
             "without it lets task code add hosts. Recreate with `make up client`.",
             EGRESS_KEY_ENV,
         )
+    warn_lowercase_proxy_mismatch()
     return proxy_configured
 
 
@@ -1443,6 +1453,8 @@ async def _run_external(
         )
 
     try:
+        # Report denied names and refused secrets even if the allowlist setup fails.
+        warn_reserved_env(task_env, task_id=str(task.task_id), secrets=task.secrets)
         # Open the per-task egress window BEFORE ephemeral_venv:
         # a requirement declared by URL (github.com tarball,
         # `git+https://...`) has to see the same allowlist as the task's
@@ -2654,7 +2666,6 @@ async def run(settings: Settings | None = None, *, env_file: str = ".env") -> No
     # basicConfig only so that the ERROR reaches the log with formatting.
     make_process_non_dumpable()
     busy = BusyState(egress_proxy_configured=_take_egress_key_from_environ(settings))
-    warn_lowercase_proxy_mismatch()
 
     # Local logs mask the secrets of the task in progress.
     install_log_redaction()
