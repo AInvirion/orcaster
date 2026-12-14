@@ -7,6 +7,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+## [2.0.10] - 2026-12-14
+
 ### Fixed
 
 - `orcaster task output <id> --attempt N` now serves the newest execution with
