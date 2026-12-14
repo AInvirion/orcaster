@@ -8,7 +8,8 @@ lines and shows the server 422, which names only the index `payload.task_env[N]`
 
 The real `_new_task_modal.html` and `app.js` are served next to the create and
 fork POST routes, which use the real `AdminCreateTaskRequest` and 422 handler.
-Headless Chromium checks the validation result, console and page URL.
+Headless Chromium checks the field error and focus, validation result, console
+and page URL.
 
 Playwright is NOT a project dependency: without it (or without its Chromium)
 the whole module is skipped. To run it:
@@ -36,6 +37,7 @@ from fastapi.responses import HTMLResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
 from orcaster_server.api.admin_ui import templates  # noqa: E402
+from orcaster_server.env_names import TASK_ENV_MAX_ENTRIES  # noqa: E402
 from orcaster_server.main import _validation_exception_handler  # noqa: E402
 from orcaster_server.schemas.tasks import AdminCreateTaskRequest  # noqa: E402
 
@@ -59,6 +61,7 @@ def _build_app(received: list[dict[str, Any]]) -> FastAPI:
         return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <link rel="stylesheet" href="/static/app.css">
+<script>window.htmx = {{ trigger() {{}} }};</script>
 <script defer src="/static/app.js"></script></head>
 <body><main>{modal}</main></body></html>"""
 
@@ -121,7 +124,7 @@ def page(browser: Any, base_url: str, received: list[dict[str, Any]]) -> Iterato
     assert errors == [], errors
 
 
-def _submit_env(pg: Any, env_text: str) -> str:
+def _submit_env(pg: Any, env_text: str, *, close_isolation: bool = False) -> str:
     """Fills a valid task with `env_text` as Environment variables and submits it."""
     pg.fill("#nt-commands", "echo hi")
     pg.evaluate("""() => {
@@ -130,6 +133,8 @@ def _submit_env(pg: Any, env_text: str) -> str:
       if (!iso.checked) iso.click();
     }""")
     pg.fill("#nt-task-env", env_text)
+    if close_isolation:
+        pg.locator("details.isolation > summary").click()
     initial_url = pg.url
     pg.click("#nt-submit")
     # A native form submission navigates away. Finish the wait in that case too
@@ -137,10 +142,7 @@ def _submit_env(pg: Any, env_text: str) -> str:
     pg.wait_for_function(
         """initialUrl => {
           if (location.href !== initialUrl) return true;
-          const r = document.getElementById('nt-result').textContent.trim();
-          const fieldErr = Array.from(document.querySelectorAll('#new-task-form .err'))
-            .some(e => e.textContent.trim() !== '');
-          return (r !== '' && !/Submitting/.test(r)) || fieldErr;
+          return !document.getElementById('nt-submit').hasAttribute('aria-busy');
         }""",
         arg=initial_url,
         timeout=10_000,
@@ -184,9 +186,9 @@ def test_invalid_env_line_names_server_index_without_echo(
     page.on("request", requests.append)
     expected_url = page.url.rstrip("/") + submit_path
 
-    # Empty lines and surrounding spaces are dropped, so the bad line is index 1,
-    # the same index the server reports for the list the form sends.
-    result = _submit_env(page, f"\n  API_TOKEN  \n\n   {line}   \nHOME\n")
+    # Blank lines are dropped before sending, so textarea line 4 becomes list index 1.
+    env_text = f"\n  API_TOKEN  \n  \n   {line}   \nHOME\n"
+    result = _submit_env(page, env_text, close_isolation=True)
     assert all(MARK not in text for text in console_messages), console_messages
     assert [request.url for request in requests if request.method == "POST"] == [expected_url]
     assert result.startswith("Error 422:"), result
@@ -194,12 +196,39 @@ def test_invalid_env_line_names_server_index_without_echo(
     shown = _visible_text(page)
     assert MARK not in shown, shown
     assert line.split(MARK)[0] + MARK not in shown
-    assert page.text_content("#nt-task-env-err") == ""
+    sync_api.expect(page.locator("#nt-task-env-err")).to_have_text(
+        "Check line 4. See the error below."
+    )
+    sync_api.expect(page.locator("#nt-task-env-err")).to_be_visible()
+    field = page.locator("#nt-task-env")
+    sync_api.expect(field).to_have_attribute("aria-invalid", "true")
+    sync_api.expect(field).to_be_focused()
+    sync_api.expect(field).to_have_value(env_text)
     assert received == []
 
 
-def test_valid_env_lines_are_sent_trimmed(page: Any, received: list[dict[str, Any]]) -> None:
+def test_valid_env_retry_clears_field_error_and_sends_trimmed_lines(
+    page: Any, received: list[dict[str, Any]]
+) -> None:
+    _submit_env(page, f"TOKEN={MARK}")
+    sync_api.expect(page.locator("#nt-task-env-err")).to_have_text(
+        "Check line 1. See the error below."
+    )
+
     result = _submit_env(page, "\n  API_TOKEN  \n\nHOME\n")
-    assert not result.startswith("Error"), result
+    assert result == ""
+    assert page.get_attribute("#nt-task-env", "aria-invalid") is None
+    assert page.text_content("#nt-task-env-err") == ""
     assert len(received) == 1
     assert received[0]["payload"]["task_env"] == ["API_TOKEN", "HOME"]
+
+
+def test_env_list_limit_marks_field_without_a_line_number(page: Any) -> None:
+    env_text = "\n".join(f"VAR_{index}" for index in range(TASK_ENV_MAX_ENTRIES + 1))
+    result = _submit_env(page, env_text)
+
+    assert f"payload.task_env may have at most {TASK_ENV_MAX_ENTRIES} entries" in result
+    sync_api.expect(page.locator("#nt-task-env-err")).to_have_text("See the error below.")
+    field = page.locator("#nt-task-env")
+    sync_api.expect(field).to_have_attribute("aria-invalid", "true")
+    sync_api.expect(field).to_be_focused()
