@@ -59,6 +59,7 @@ from orcaster_server.failures import aggregate_outcomes, start_of_utc_day, termi
 from orcaster_server.models import TERMINAL_EXECUTION_STATUSES
 from orcaster_server.output_log import (
     LATEST_EXECUTION_ORDER_SQL,
+    latest_execution_order_sql,
     resolve_execution_in_workspace,
     stream_output_gzip,
 )
@@ -596,9 +597,9 @@ _SQL_LIST_TASKS_TEMPLATE = (
            -- The CASE avoids paying for the subquery on non-failed rows — the
            -- only condition under which the template shows it — because
            -- this listing is polled every 5s with ~50 rows, mostly non-failed.
-           SELECT e.started_at,
-                  e.finished_at,
-                  e.exit_code,
+           SELECT ex.started_at,
+                  ex.finished_at,
+                  ex.exit_code,
                   CASE WHEN t.status = 'failed' THEN (
                     SELECT NULLIF(
                              RIGHT(
@@ -613,15 +614,15 @@ _SQL_LIST_TASKS_TEMPLATE = (
                       FROM (
                           SELECT oe.seq, RIGHT(oe.text, 400) AS text
                             FROM output_events oe
-                           WHERE oe.execution_id = e.id
+                           WHERE oe.execution_id = ex.id
                              AND oe.stream = 'stderr'
                            ORDER BY oe.seq DESC
                            LIMIT 5
                       ) s
                   ) END AS stderr_tail
-             FROM task_executions e
-            WHERE e.task_id = t.id
-            ORDER BY {LATEST_EXECUTION_ORDER_SQL}
+             FROM task_executions ex
+            WHERE ex.task_id = t.id
+            ORDER BY {latest_execution_order_sql("ex")}
             LIMIT 1
       ) lx ON TRUE
     """

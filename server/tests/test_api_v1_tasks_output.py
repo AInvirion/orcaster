@@ -281,7 +281,10 @@ async def test_output_explicit_attempt(app_client: AsyncClient) -> None:
 
 @pytest.mark.asyncio
 async def test_output_attempt_with_multiple_workers_same_index(app_client: AsyncClient) -> None:
-    """Explicit selection keeps the largest UUID when workers share an index."""
+    """Workers sharing an attempt index: --attempt N serves the newest execution.
+
+    The older execution has the larger UUID, so a UUID-only order picks the wrong row.
+    """
     token, _ = await mint_pat_via_app()
     task_id = await _create_task(app_client, token)
     w1 = await _seed_worker_default()
@@ -307,7 +310,48 @@ async def test_output_attempt_with_multiple_workers_same_index(app_client: Async
         f"/api/v1/tasks/{task_id}/output", headers=_bearer(token), params={"attempt": 1}
     )
     assert resp.status_code == 200, resp.text
-    assert resp.text == "worker-one\n"
+    assert resp.text == "worker-two\n"
+    default = await app_client.get(f"/api/v1/tasks/{task_id}/output", headers=_bearer(token))
+    assert default.text == resp.text
+    await _assert_task_execution_order(app_client, token, task_id, e2, e1)
+
+
+@pytest.mark.asyncio
+async def test_output_attempt_with_multiple_workers_picks_latest_start(
+    app_client: AsyncClient,
+) -> None:
+    """--attempt N with workers on the same index: the start time decides first.
+
+    The execution assigned later started earlier, so it loses to the later start.
+    """
+    token, _ = await mint_pat_via_app()
+    task_id = await _create_task(app_client, token)
+    day = datetime(2026, 6, 1, tzinfo=UTC)
+    late_start = await _seed_execution(
+        task_id,
+        await _seed_worker_default(),
+        attempt=1,
+        execution_id="11111111-1111-4111-8111-111111111111",
+        assigned_at=day,
+        started_at=day + timedelta(hours=3),
+    )
+    late_assign = await _seed_execution(
+        task_id,
+        await _seed_worker_default(),
+        attempt=1,
+        execution_id="ffffffff-ffff-4fff-bfff-ffffffffffff",
+        assigned_at=day + timedelta(hours=1),
+        started_at=day + timedelta(hours=2),
+    )
+    await _insert_output_events(late_start, [(1, "stdout", "late start\n")])
+    await _insert_output_events(late_assign, [(1, "stdout", "late assignment\n")])
+
+    resp = await app_client.get(
+        f"/api/v1/tasks/{task_id}/output", headers=_bearer(token), params={"attempt": 1}
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.text == "late start\n"
+    await _assert_task_execution_order(app_client, token, task_id, late_start, late_assign)
 
 
 @pytest.mark.asyncio

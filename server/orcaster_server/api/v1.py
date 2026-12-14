@@ -228,9 +228,12 @@ _SQL_LATEST_EXECUTION = text(
     f"ORDER BY {LATEST_EXECUTION_ORDER_SQL} LIMIT 1"
 )
 
+# `attempt_index` counts per worker, so several executions (fan-out or
+# cross-worker retry) can share it: pick the newest, as the default output does.
 _SQL_EXECUTION_BY_ATTEMPT = text(
-    "SELECT id::text AS id FROM task_executions "
-    "WHERE task_id = :id AND attempt_index = :attempt ORDER BY id DESC LIMIT 1"
+    "SELECT e.id::text AS id FROM task_executions e "
+    "WHERE e.task_id = :id AND e.attempt_index = :attempt "
+    f"ORDER BY {LATEST_EXECUTION_ORDER_SQL} LIMIT 1"
 )
 
 
@@ -592,7 +595,7 @@ async def get_task_output(
     `COALESCE(started_at, assigned_at)`, then the latest `assigned_at`, then the
     largest execution UUID (pre-assigned `all-available` rows share one
     `assigned_at`, so the start time decides among them). `attempt` is the 1-based
-    index on a worker. If several workers match, the largest UUID wins. Use
+    index on a worker. If several workers match, the same order picks one. Use
     `GET /api/v1/executions/{execution_id}/output` to select a specific execution.
     Use `format=text` (default) for the raw log or `jsonl` for one event per line.
     Missing or cross-tenant task → 404. Task with
