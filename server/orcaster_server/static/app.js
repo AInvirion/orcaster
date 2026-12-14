@@ -3029,17 +3029,16 @@
 
     // Per-task isolation — client-side parsing only. Appending to the payload
     // happens further below (after building it). The Environment variables
-    // lines are NOT validated here: the server checks each entry (token prefix,
-    // then name shape, then ORCH_) and answers a 422 that names only the index
-    // (`payload.task_env[N]`), which the result line shows. A client-side message
-    // must never repeat a line: it may be a NAME=value carrying a secret.
-    let isolationEnabled = false;
-    let taskEnv = [];
-    let egressAllowlist = [];
+    // lines are validated by the server, which identifies a rejected entry by
+    // its index (`payload.task_env[N]`). Keep the submitted text for mapping
+    // that index to a line number. The text itself may contain a secret.
     const isoEnabledEl = document.getElementById('nt-isolation-enabled');
-    if (isoEnabledEl && isoEnabledEl.checked) {
-      isolationEnabled = true;
-      taskEnv = parseLines(document.getElementById('nt-task-env').value);
+    const isolationEnabled = isoEnabledEl && isoEnabledEl.checked;
+    const taskEnvField = document.getElementById('nt-task-env');
+    const taskEnvText = isolationEnabled ? taskEnvField.value : '';
+    const taskEnv = parseLines(taskEnvText);
+    let egressAllowlist = [];
+    if (isolationEnabled) {
       egressAllowlist = parseLines(document.getElementById('nt-egress-allowlist').value);
     }
 
@@ -3117,16 +3116,36 @@
       if (!r.ok) {
         const txt = await r.text();
         let detail = txt;
+        let envError;
         try {
           const j = JSON.parse(txt);
           if (j && j.detail) {
             detail = Array.isArray(j.detail)
               ? j.detail.map(d => `${(d.loc || []).join('.')}: ${d.msg}`).join(' · ')
               : j.detail;
+            if (isolationEnabled && r.status === 422 && Array.isArray(j.detail)) {
+              for (const { loc, msg } of j.detail) {
+                if (loc?.join('.') !== 'body.payload') continue;
+                envError = /^(?:Value error, )?payload\.task_env(?:\[(\d+)\])? /.exec(msg);
+                if (envError) break;
+              }
+            }
           }
         } catch (_) { /* no JSON */ }
         resultEl.className = 'form-result err';
         resultEl.textContent = `Error ${r.status}: ${String(detail).slice(0, 300)}`;
+        if (envError) {
+          // parseLines drops blank lines. Count only submitted entries when
+          // mapping the server's index back to the textarea's line number.
+          const lineNumbers = taskEnvText.split('\n').flatMap((line, i) => line.trim() ? [i + 1] : []);
+          const lineNumber = lineNumbers[Number(envError[1])];
+          setErr('nt-task-env-err', lineNumber === undefined
+            ? 'See the error below.'
+            : `Check line ${lineNumber}. See the error below.`);
+          const isolation = taskEnvField.closest('details');
+          if (isolation) isolation.open = true;
+          taskEnvField.focus();
+        }
         return false;
       }
       const out = await r.json();

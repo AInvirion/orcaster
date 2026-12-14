@@ -1,10 +1,9 @@
 """Environment variables field of the new-task form: static surface.
 
-The real behaviour (the form sends the lines and shows only the server 422,
-which names `payload.task_env[N]` and never the line) is covered by
-`test_task_env_form_browser.py`, which needs Playwright and is skipped without
-it. What is pinned here always runs: `submitNewTask` must not write a typed
-Environment variables line into a client-side error (#24).
+`test_task_env_form_browser.py` covers the position-only field feedback and
+server 422 in Chromium. The static checks cover the textarea's error description
+and guard against echoing a typed Environment variables line during client-side
+validation (#24).
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ from pathlib import Path
 
 SERVER_DIR = Path(__file__).resolve().parent.parent
 APP_JS = SERVER_DIR / "orcaster_server" / "static" / "app.js"
+MODAL_HTML = SERVER_DIR / "orcaster_server" / "templates" / "_new_task_modal.html"
 
 
 def _balanced(source: str, start: int, open_ch: str, close_ch: str) -> str:
@@ -55,5 +55,14 @@ def test_no_client_error_repeats_an_environment_variables_line() -> None:
 
 def test_environment_variables_lines_are_sent_unfiltered() -> None:
     body = _submit_new_task()
-    assert "taskEnv = parseLines(document.getElementById('nt-task-env').value)" in body
+    assert "taskEnvField = document.getElementById('nt-task-env')" in body
+    assert "taskEnvText = isolationEnabled ? taskEnvField.value : ''" in body
+    assert "taskEnv = parseLines(taskEnvText)" in body
     assert "payload.task_env = taskEnv" in body
+
+
+def test_environment_variables_textarea_describes_its_error() -> None:
+    template = MODAL_HTML.read_text(encoding="utf-8")
+    textarea = re.search(r'<textarea\b[^>]*\bid="nt-task-env"[^>]*>', template)
+    assert textarea is not None
+    assert 'aria-describedby="nt-task-env-err"' in textarea.group()

@@ -1778,7 +1778,11 @@ the variable name only (letters, digits and underscores, not starting with a
 digit), not NAME=value`. The number in brackets is the position of the line
 in the list, counting from 0 (the form first discards empty lines
 and the spaces at the start and end of each line): `[0]` is the first line
-with text, `[1]` the second, and so on. The message never repeats what you
+with text, `[1]` the second, and so on. The form also opens **Isolation (env / egress)**, marks
+**Environment variables** as invalid, moves the focus to it and shows `Check
+line N. See the error below.`, where N counts the lines of the text box as you
+typed them, empty lines included. When the error names no line (for example,
+too many entries), it shows `See the error below.`. The message never repeats what you
 typed, because a badly written line may contain the value of a secret; the
 server does not return it anywhere else in the response either. If the
 line is a valid name that starts with `ORCH_`, the error says

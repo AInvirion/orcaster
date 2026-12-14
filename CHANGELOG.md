@@ -42,6 +42,9 @@ This project versions the system as a whole (server + client + CLI) under a sing
   refused reserved secrets before setting up task egress. At startup it warns
   once when lowercase-only proxy settings leave per-task allowlist writes
   disabled. (#194, #180)
+- Creating or forking a task now focuses and marks the Environment variables
+  field when validation rejects it. The field error points to the rejected
+  line when available and omits the typed entry. (#147)
 
 ## [2.0.9] - 2026-12-14
 
