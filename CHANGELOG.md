@@ -19,6 +19,12 @@ This project versions the system as a whole (server + client + CLI) under a sing
   which hides the sync status in every workspace. It warns once per value,
   not on every indicator poll; unknown slugs still never cause an error.
   (#163)
+- Housekeeping now recovers at most 100 stuck all-available tasks per pass
+  (tasks left over from earlier versions, or skipped by an earlier pass while
+  another operation held them), so the first pass after an upgrade no longer
+  holds every task lock in one transaction; later passes close the rest. Tasks
+  whose assignment expires in a pass are still closed in that same transaction,
+  without a cap. (#134, #135)
 
 ## [2.0.10] - 2026-12-14
 

@@ -371,6 +371,68 @@ async def test_all_available_closes_after_completion_and_assignment_expiry(
         assert task["completed_at"] == finished_at[last_status]
 
 
+@pytest.mark.asyncio
+async def test_all_available_paused_with_expired_assignment_closes_after_resume(
+    authed_admin_client: AsyncClient, migrated_db_url: str
+) -> None:
+    worker_id, key = await _register(authed_admin_client, hostname="completing")
+    unclaimed_id, _ = await _register(authed_admin_client, hostname="unclaimed")
+    create = await authed_admin_client.post(
+        "/admin/tasks", json={"target": "all-available", "claim_timeout_seconds": 60}
+    )
+    assert create.status_code == 200, create.text
+    task_id = create.json()["task_id"]
+    poll = await authed_admin_client.post(
+        f"/v1/workers/{worker_id}/poll",
+        headers={"X-API-Key": key},
+        json={"status": "idle", "lease_seconds": 300},
+    )
+    assert poll.status_code == 200, poll.text
+    complete = await authed_admin_client.post(
+        f"/v1/tasks/{task_id}/complete",
+        headers={"X-API-Key": key},
+        json={
+            "lease_token": poll.json()["task"]["lease_token"],
+            "status": "completed",
+            "exit_code": 0,
+        },
+    )
+    assert complete.status_code == 200, complete.text
+    pause = await authed_admin_client.post(f"/admin/tasks/{task_id}/pause")
+    assert pause.status_code == 200, pause.text
+
+    engine = create_async_engine(migrated_db_url)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE task_executions SET assigned_at = now() - interval '2 minutes' "
+                    "WHERE task_id = :tid AND worker_id = :wid AND status = 'assigned'"
+                ),
+                {"tid": task_id, "wid": unclaimed_id},
+            )
+        for _ in range(2):  # the expiring pass, then a recovery pass
+            await _run_once(engine, settings, passes=1)
+            assert await _row(
+                migrated_db_url,
+                "SELECT t.status, count(e.*) FILTER (WHERE e.status = 'expired') AS expired "
+                "FROM tasks t JOIN task_executions e ON e.task_id = t.id "
+                "WHERE t.id = :tid GROUP BY t.status",
+                {"tid": task_id},
+            ) == {"status": "paused", "expired": 1}
+
+        resume = await authed_admin_client.post(f"/admin/tasks/{task_id}/resume")
+        assert resume.json() == {"status": "dispatching"}
+        await _run_once(engine, settings, passes=1)
+    finally:
+        await engine.dispose()
+
+    task = await _row(
+        migrated_db_url, "SELECT status, outcome FROM tasks WHERE id = :tid", {"tid": task_id}
+    )
+    assert task == {"status": "failed", "outcome": None}
+
+
 # --- work tasks no longer require `command` --------------------------------
 
 

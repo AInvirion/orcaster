@@ -295,28 +295,55 @@ _COUNT_HELD_ASSIGNED_SQL = text(
     """
 )
 
-# Include snapshots with older expired executions to recover tasks left open by
-# previous versions. Newly affected tasks also need the close check if a worker
-# is completing concurrently. Lock before aggregating in a separate statement.
+# Close check after the expiry. Lock before aggregating in a separate statement.
 # Skip locks held by other operations (such as cancel, which locks the task
-# before its executions). A later pass can still pick up the committed expiry.
-_LOCK_TASKS_AFTER_EXPIRY_SQL = text(
+# before its executions, or a concurrent `/complete`); a later pass picks up the
+# committed expiry through the recovery statement below.
+#
+# Fresh: the tasks whose rows THIS pass expired, checked in the same transaction
+# as the expiry, so a concurrent completion cannot leave them open. This set is
+# NOT capped: it holds every task whose rows this pass expired (large after an
+# outage, when many assignments time out at once).
+_EXPIRED_IN_CURRENT_EPOCH = """
+    EXISTS (
+        SELECT 1 FROM task_executions e
+         WHERE e.task_id = t.id AND e.snapshot_epoch = t.snapshot_epoch
+           AND e.status = 'expired'
+    )
+"""
+_LOCK_EXPIRED_TASKS_SQL = text(
+    f"""
+    SELECT t.id, t.workspace_id
+      FROM tasks t
+     WHERE t.id = ANY(CAST(:expired_task_ids AS bigint[]))
+       AND t.target_mode = 'all_available'
+       AND t.status = 'dispatching'
+       AND {_EXPIRED_IN_CURRENT_EPOCH}
+     ORDER BY t.id
+     FOR NO KEY UPDATE OF t SKIP LOCKED
+    """
+)
+
+# Recovery: tasks left open by previous versions, skipped above by `SKIP LOCKED`,
+# or missed by a concurrent `/complete` in an earlier pass, whose
+# current snapshot has an expired row and no active one. Every candidate closes,
+# so the `LIMIT` bounds the locks held per pass and later passes drain the rest.
+_RECOVER_EXPIRED_MAX_TASKS = 100
+_LOCK_RECOVERABLE_TASKS_SQL = text(
     f"""
     SELECT t.id, t.workspace_id
       FROM tasks t
      WHERE t.target_mode = 'all_available'
        AND t.status = 'dispatching'
-       AND EXISTS (
-            SELECT 1 FROM task_executions e
-             WHERE e.task_id = t.id AND e.snapshot_epoch = t.snapshot_epoch
-               AND e.status = 'expired'
-       )
-       AND (t.id = ANY(CAST(:expired_task_ids AS bigint[])) OR NOT EXISTS (
+       AND t.id <> ALL(CAST(:expired_task_ids AS bigint[]))
+       AND {_EXPIRED_IN_CURRENT_EPOCH}
+       AND NOT EXISTS (
             SELECT 1 FROM task_executions e
              WHERE e.task_id = t.id AND e.snapshot_epoch = t.snapshot_epoch
                AND e.status IN {sql_status_set(ACTIVE_EXECUTION_STATUSES)}
-       ))
+       )
      ORDER BY t.id
+     LIMIT :limit
      FOR NO KEY UPDATE OF t SKIP LOCKED
     """
 )
@@ -500,10 +527,15 @@ async def _expire_assigned(engine: AsyncEngine, *, in_grace: bool) -> int:
     async with engine.begin() as conn:
         result = await conn.execute(_EXPIRE_ASSIGNED_SQL, {"in_grace": in_grace})
         expired_task_ids = result.scalars().all()
-        candidates = await conn.execute(
-            _LOCK_TASKS_AFTER_EXPIRY_SQL, {"expired_task_ids": sorted(set(expired_task_ids))}
-        )
-        for task_id, workspace_id in candidates:
+        task_ids = sorted(set(expired_task_ids))
+        fresh = (await conn.execute(_LOCK_EXPIRED_TASKS_SQL, {"expired_task_ids": task_ids})).all()
+        recovered = (
+            await conn.execute(
+                _LOCK_RECOVERABLE_TASKS_SQL,
+                {"expired_task_ids": task_ids, "limit": _RECOVER_EXPIRED_MAX_TASKS},
+            )
+        ).all()
+        for task_id, workspace_id in [*fresh, *recovered]:
             result = await conn.execute(
                 _SQL_MAYBE_CLOSE_TASK, {"task_id": task_id, "workspace_id": workspace_id}
             )
