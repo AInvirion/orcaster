@@ -15,16 +15,16 @@ Contract verified here:
     4. Legacy (``egress_allowlist`` absent and ``enforce_isolation=False``):
        the file is touched neither on apply nor on clear.
 
-All tests observe the real allowlist file (the same one the sidecar proxy reads),
-not the function mocks: what matters is what the
-proxy would see in each phase.
+The lifecycle tests observe the real allowlist file the sidecar proxy reads.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -219,6 +219,53 @@ async def test_allowlist_applies_before_venv_setup(settings: Settings) -> None:
 
 
 # --- Close on the setup failure paths ---------------------------------------
+
+
+@respx.mock
+async def test_reserved_env_warnings_survive_egress_setup_failure(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    complete_calls = _mock_routes(907)
+    denied = [f"ORCH_DENIED_{i:02d}" for i in range(51)]
+    refused = [f"LD_REFUSED_{i:02d}" for i in range(51)]
+    task = replace(
+        _task(
+            task_id=907,
+            payload={
+                "requirements": [],
+                "commands": ["echo hi"],
+                "task_env": [*denied, *refused],
+                "egress_allowlist": ["example.com"],
+            },
+        ),
+        secrets=dict.fromkeys(refused, "example-secret-value"),
+    )
+
+    def fail_nonempty_write(path: Path, domains: list[str], key: bytes | None) -> None:
+        if domains:
+            raise RuntimeError("egress setup failed")
+        write_allowlist(path, domains, key)
+
+    monkeypatch.setattr("orcaster_worker.main.write_allowlist", fail_nonempty_write)
+    events: list[tuple[str, list[str]]] = []
+    await _run(
+        settings,
+        task,
+        venv=_fake_venv(events, settings.egress_allow_file),
+        dispatch=_fake_dispatch(events, settings.egress_allow_file),
+    )
+
+    assert events == []
+    assert complete_calls and complete_calls[0]["status"] == "failed"
+    assert complete_calls[0]["exit_code"] == 1
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    denied_warning, refused_warning = warnings
+    assert denied_warning.startswith("task_id=907 task declared denylisted env vars")
+    assert refused_warning.startswith("task_id=907 refused server secrets with reserved env names")
+    for warning, names in ((denied_warning, denied), (refused_warning, refused)):
+        assert [name for name in names if repr(name) in warning] == names[:50]
+        assert "1 more name(s) not listed" in warning
+    assert "example-secret-value" not in caplog.text
 
 
 @respx.mock
@@ -480,7 +527,7 @@ async def test_startup_proxy_configuration_controls_allowlist_io(
     from orcaster_worker.main import run
     from orcaster_worker.state import Credentials, save
 
-    for name in ("HTTPS_PROXY", "HTTP_PROXY"):
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("ORCH_EGRESS_ISOLATION", raising=False)
     for name in proxy_names:

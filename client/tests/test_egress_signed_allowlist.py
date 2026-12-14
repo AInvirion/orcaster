@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
@@ -30,9 +31,11 @@ from orcaster_worker.egress import (
 )
 from orcaster_worker.egress_proxy import ProxyPolicy
 from orcaster_worker.main import (
+    BusyState,
     _apply_task_egress,
     _clear_task_egress,
     _take_egress_key_from_environ,
+    run,
 )
 
 KEY_HEX = "11" * 32
@@ -309,7 +312,14 @@ def test_worker_without_proxy_reports_topology(
 ) -> None:
     """Empty proxy values count as unset; an isolation marker without a proxy is a
     broken topology and logs a WARNING instead of the calm INFO line."""
-    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ORCH_EGRESS_ISOLATION"):
+    for name in (
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "no_proxy",
+        "ORCH_EGRESS_ISOLATION",
+    ):
         monkeypatch.delenv(name, raising=False)
     if isolation is not None:
         monkeypatch.setenv("ORCH_EGRESS_ISOLATION", isolation)
@@ -321,6 +331,42 @@ def test_worker_without_proxy_reports_topology(
         assert _take_egress_key_from_environ(s) is False
     startup = [r for r in caplog.records if r.getMessage().startswith("startup:")]
     assert [r.levelname for r in startup] == [level]
+
+
+@pytest.mark.parametrize(
+    "proxy_names", [("https_proxy",), ("http_proxy",), ("https_proxy", "http_proxy")]
+)
+@pytest.mark.parametrize("isolation", ["0", "1"])
+async def test_worker_warns_once_at_startup_for_lowercase_only_proxies(
+    monkeypatch, tmp_path: Path, caplog, proxy_names: tuple[str, ...], isolation: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    if isolation == "1":
+        monkeypatch.setenv("HTTPS_PROXY", "")
+        monkeypatch.setenv("HTTP_PROXY", "")
+    monkeypatch.setenv("ORCH_EGRESS_ISOLATION", isolation)
+    monkeypatch.setenv(EGRESS_KEY_ENV, KEY_HEX)
+    proxy_url = "http://user:example-password@proxy.test:3128"
+    for name in proxy_names:
+        monkeypatch.setenv(name, proxy_url)
+
+    with (
+        patch("orcaster_worker.main.BusyState", wraps=BusyState) as busy_state,
+        patch("orcaster_worker.main.install_log_redaction", side_effect=SystemExit),
+        pytest.raises(SystemExit),
+    ):
+        await run(Settings(**_settings_kwargs(tmp_path)))
+
+    busy_state.assert_called_once_with(egress_proxy_configured=False)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    (warning,) = warnings
+    assert warning.startswith("startup:")
+    assert "lowercase" in warning
+    assert "per-task allowlist" in warning and "disabled" in warning
+    assert "HTTPS_PROXY" in warning and "HTTP_PROXY" in warning
+    assert "example-password" not in caplog.text
 
 
 def test_proxy_load_key(monkeypatch, caplog) -> None:

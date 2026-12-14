@@ -395,9 +395,10 @@ async def test_invalid_config_does_not_print_raw_values(monkeypatch, caplog) -> 
 
 
 async def test_worker_startup_warns_once_per_mismatched_proxy(tmp_path, monkeypatch, caplog):
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "ORCH_EGRESS_ISOLATION"):
+    for name in ("no_proxy", "ORCH_EGRESS_ISOLATION"):
         monkeypatch.delenv(name, raising=False)
     for name in ("http_proxy", "https_proxy"):
+        monkeypatch.setenv(name.upper(), "http://proxy.example")
         monkeypatch.setenv(name, "http://private.test")
     with (
         patch("orcaster_worker.main.install_log_redaction"),
