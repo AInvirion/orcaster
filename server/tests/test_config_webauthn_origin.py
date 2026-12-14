@@ -235,6 +235,11 @@ def test_webauthn_rp_id_canonical_at_load(monkeypatch, value: str, expected: str
         "user@orcaster.example.com",
         "ü..example",
         "-ü.example",
+        # Empty labels in an ASCII value (#131).
+        "a..b",
+        "orcaster..example.com",
+        ".example.com",
+        "a..b.",
     ],
 )
 def test_webauthn_rp_id_refused_at_load(monkeypatch, value: str) -> None:
