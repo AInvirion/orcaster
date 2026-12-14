@@ -22,9 +22,9 @@ from orcaster_server.auth.service.invitation import create_invitation, peek_invi
 from orcaster_server.workspaces import service
 from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
 from orcaster_server.workspaces.seam import is_invitation_refused
+from tests.auth.passkey_helpers import attestation_to_json, to_soft_create_options
 from tests.conftest import _mint_session_for_workspace
 from tests.soft_webauthn_device import SoftWebauthnDevice
-from tests.test_workspaces_seam import _attestation_to_json, _to_soft_create_options
 
 CFG = AuthConfig(rp_id="test", rp_name="Test", origin="http://test")
 
@@ -99,9 +99,9 @@ async def _attest(client, begin_res) -> tuple[str, str]:
 
     device = SoftWebauthnDevice()
     att = device.create(
-        {"publicKey": _to_soft_create_options(begin_res.json())}, settings.webauthn_origin
+        {"publicKey": to_soft_create_options(begin_res.json())}, settings.webauthn_origin
     )
-    return _attestation_to_json(att), client.cookies["webauthn_challenge"]
+    return attestation_to_json(att), client.cookies["webauthn_challenge"]
 
 
 class _UserInsertSpy:

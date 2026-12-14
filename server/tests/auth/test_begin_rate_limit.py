@@ -27,10 +27,10 @@ from orcaster_server.auth.service.passkey import (
     _take_challenge,
     begin_authentication,
 )
-from tests.auth.test_passkey_authentication import (
-    _assertion_to_json,
-    _register,
-    _to_soft_get_options,
+from tests.auth.passkey_helpers import (
+    assertion_to_json,
+    register,
+    to_soft_get_options,
 )
 from tests.soft_webauthn_device import SoftWebauthnDevice
 
@@ -792,7 +792,8 @@ async def test_flood_does_not_evict_a_victims_pending_challenge(limiter, db_sess
     cap = 10
     monkeypatch.setattr(_auth.config, "challenge_max_pending", cap)
     device = SoftWebauthnDevice()
-    await _register(db_session, device)
+    # Registered and logged in with the same (app) config.
+    await register(db_session, device, _auth.config)
 
     async def flood(attacker: AsyncClient, n: int) -> int:
         return sum(
@@ -806,12 +807,12 @@ async def test_flood_does_not_evict_a_victims_pending_challenge(limiter, db_sess
         assert begin.status_code == 200
         ok = await flood(attacker, 750)
         assertion = device.get(
-            {"publicKey": _to_soft_get_options(begin.json())}, _auth.config.origin
+            {"publicKey": to_soft_get_options(begin.json())}, _auth.config.origin
         )
         # The rest of the flood (all rejected by the limiter) runs at the same
         # time as the `complete`.
         complete, ok_rest = await asyncio.gather(
-            victim.post("/auth/login/complete", content=_assertion_to_json(assertion)),
+            victim.post("/auth/login/complete", content=assertion_to_json(assertion)),
             flood(attacker, 750),
         )
     # With the clock stopped no token refills: the attacker gets exactly the
@@ -1042,28 +1043,79 @@ async def _challenge_rows(db_session) -> int:
     return (await db_session.execute(q)).scalar_one()
 
 
+async def _wait_for_lock_waiters(probe, n: int, timeout: float = 10.0) -> None:
+    # A new transaction for each poll so that no per-transaction snapshot of the
+    # activity view hides the waits.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    q = text(
+        "SELECT count(*) FROM pg_stat_activity "
+        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    )
+    while loop.time() < deadline:
+        waiting = (await probe.execute(q)).scalar_one()
+        await probe.rollback()
+        if waiting >= n:
+            return
+        await asyncio.sleep(0.02)
+    pytest.fail(f"fewer than {n} concurrent begin calls waited on the held challenge rows")
+
+
 @pytest.mark.asyncio
 async def test_begin_flood_with_the_limiter_disabled_keeps_rows_within_the_cap(
-    limiter, db_session, monkeypatch
+    limiter, db_session, monkeypatch, migrated_db_url
 ):
     # Only `challenge_max_pending` bounds the table when the limiter is off.
+    from sqlalchemy.ext.asyncio import create_async_engine
+
     from orcaster_server.main import _auth
 
     cap = 5
     monkeypatch.setattr(_auth.config, "challenge_max_pending", cap)
     limiter.configure(0, 1, 0, 1)
-    async with _client("198.51.100.66") as attacker:
-        for _ in range(60):
+    # Below the app's connection pool (5 + 10 overflow): every call holds a
+    # connection while it waits.
+    in_flight = 10
+    engine = create_async_engine(migrated_db_url)
+    try:
+        async with _client("198.51.100.66") as attacker:
+            for _ in range(60):
+                assert (await attacker.post("/auth/login/begin")).status_code == 200
+                assert await _challenge_rows(db_session) <= cap
+            assert await _challenge_rows(db_session) == cap
+            # Another session locks the pending rows, so every concurrent
+            # `begin` blocks in its eviction DELETE (its snapshot already taken)
+            # until all of them are in flight at once: they overlap for sure.
+            async with engine.connect() as holder, engine.connect() as probe:
+                await holder.execute(
+                    text(
+                        "SELECT id FROM webauthn_challenges "
+                        "WHERE kind = 'authentication' FOR UPDATE"
+                    )
+                )
+                tasks = [
+                    asyncio.create_task(attacker.post("/auth/login/begin"))
+                    for _ in range(in_flight)
+                ]
+                try:
+                    await _wait_for_lock_waiters(probe, in_flight)
+                    await holder.rollback()
+                    res = await asyncio.wait_for(asyncio.gather(*tasks), timeout=30)
+                finally:
+                    # On failure, do not leave requests blocked on the held rows.
+                    await holder.rollback()
+                    for t in tasks:
+                        t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            assert [r.status_code for r in res] == [200] * in_flight
+            # The overlapping calls all evicted the same oldest row: the table
+            # went over the cap, by at most the number in flight.
+            rows = await _challenge_rows(db_session)
+            assert cap < rows <= cap + in_flight
+            # The next sequential insert brings it back to the cap.
             assert (await attacker.post("/auth/login/begin")).status_code == 200
-            assert await _challenge_rows(db_session) <= cap
-        assert await _challenge_rows(db_session) == cap
-        # Concurrent `begin` calls may exceed the cap by at most the number in
-        # flight; the next sequential insert brings it back to the cap.
-        in_flight = 20
-        res = await asyncio.gather(*(attacker.post("/auth/login/begin") for _ in range(in_flight)))
-        assert [r.status_code for r in res] == [200] * in_flight
-        assert await _challenge_rows(db_session) <= cap + in_flight
-        assert (await attacker.post("/auth/login/begin")).status_code == 200
+    finally:
+        await engine.dispose()
     assert await _challenge_rows(db_session) == cap
 
 

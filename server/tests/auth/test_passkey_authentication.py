@@ -13,84 +13,35 @@ from orcaster_server.auth.service.passkey import (
     begin_authentication,
     begin_registration,
     complete_authentication,
-    complete_registration,
 )
-from tests.auth.test_passkey_registration import (
-    _attestation_to_json,
-    _to_soft_create_options,
+from tests.auth.passkey_helpers import (
+    CFG,
+    assertion_for,
+    assertion_to_json,
+    register,
+    to_soft_get_options,
 )
 from tests.soft_webauthn_device import SoftWebauthnDevice
 
-CFG = AuthConfig(rp_id="localhost", rp_name="Test", origin="https://localhost")
 
+def _app_config() -> AuthConfig:
+    """Config of the running app: tests that log in over HTTP register with it."""
+    from orcaster_server.main import _auth
 
-async def _register(db_session, device: SoftWebauthnDevice) -> str:
-    row = await db_session.execute(
-        text("INSERT INTO users (display_name) VALUES ('Ada') RETURNING id")
-    )
-    uid = str(row.scalar_one())
-    await db_session.commit()
-    opts_json, cid = await begin_registration(db_session, CFG, user_id=uid, user_name="Ada")
-    await db_session.commit()
-    att = device.create({"publicKey": _to_soft_create_options(json.loads(opts_json))}, CFG.origin)
-    await complete_registration(
-        db_session,
-        CFG,
-        challenge_id=cid,
-        user_id=uid,
-        response=_attestation_to_json(att),
-        label=None,
-    )
-    await db_session.commit()
-    return uid
-
-
-def _assertion_to_json(ass: dict) -> str:
-    import base64
-
-    def b(x: bytes) -> str:
-        return base64.urlsafe_b64encode(x).decode().rstrip("=")
-
-    user_handle = ass["response"]["userHandle"]
-    return json.dumps(
-        {
-            "id": b(ass["rawId"]),
-            "rawId": b(ass["rawId"]),
-            "type": ass["type"],
-            "response": {
-                "clientDataJSON": b(ass["response"]["clientDataJSON"]),
-                "authenticatorData": b(ass["response"]["authenticatorData"]),
-                "signature": b(ass["response"]["signature"]),
-                "userHandle": b(user_handle) if user_handle is not None else None,
-            },
-            "clientExtensionResults": {},
-        }
-    )
-
-
-def _to_soft_get_options(options: dict) -> dict:
-    import base64
-
-    def b64url_to_bytes(s: str) -> bytes:
-        pad = "=" * (-len(s) % 4)
-        return base64.urlsafe_b64decode(s + pad)
-
-    opts = dict(options)
-    opts["challenge"] = b64url_to_bytes(options["challenge"])
-    return opts
+    return _auth.config
 
 
 @pytest.mark.asyncio
 async def test_authentication_returns_user_id(db_session):
     device = SoftWebauthnDevice()
-    uid = await _register(db_session, device)
+    uid = await register(db_session, device, CFG)
 
     opts_json, cid = await begin_authentication(db_session, CFG)
     await db_session.commit()
-    assertion = device.get({"publicKey": _to_soft_get_options(json.loads(opts_json))}, CFG.origin)
+    assertion = device.get({"publicKey": to_soft_get_options(json.loads(opts_json))}, CFG.origin)
 
     result = await complete_authentication(
-        db_session, CFG, challenge_id=cid, response=_assertion_to_json(assertion)
+        db_session, CFG, challenge_id=cid, response=assertion_to_json(assertion)
     )
     await db_session.commit()
     assert result == uid
@@ -107,15 +58,6 @@ async def test_authentication_bad_challenge_returns_none(db_session):
     assert result is None
 
 
-async def _assertion_for(db_session, device: SoftWebauthnDevice, origin: str):
-    """Start a ceremony and sign the assertion with the given origin."""
-    opts_json, cid = await begin_authentication(db_session, CFG)
-    await db_session.commit()
-    options = json.loads(opts_json)
-    assertion = device.get({"publicKey": _to_soft_get_options(options)}, origin)
-    return cid, options["challenge"], _assertion_to_json(assertion)
-
-
 def _passkey_records(caplog) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.name == "orcaster_server.auth.service.passkey"]
 
@@ -125,8 +67,8 @@ async def test_rejected_assertion_is_logged_without_secrets(db_session, caplog):
     # An invalid assertion still returns None (the router answers the same
     # generic 401), but the reason is logged at WARNING.
     device = SoftWebauthnDevice()
-    await _register(db_session, device)
-    cid, challenge, response = await _assertion_for(db_session, device, "https://evil.example")
+    await register(db_session, device, CFG)
+    cid, challenge, response = await assertion_for(db_session, device, "https://evil.example")
 
     with caplog.at_level(logging.WARNING, logger="orcaster_server.auth.service.passkey"):
         result = await complete_authentication(db_session, CFG, challenge_id=cid, response=response)
@@ -158,8 +100,8 @@ async def test_unexpected_verify_error_propagates(db_session, caplog, monkeypatc
     # assertion: it propagates (the request ends in 500) and leaves a single
     # short ERROR line, without exc_info (uvicorn records the traceback).
     device = SoftWebauthnDevice()
-    await _register(db_session, device)
-    cid, _, response = await _assertion_for(db_session, device, CFG.origin)
+    await register(db_session, device, CFG)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin)
 
     def boom(**_kwargs):
         raise RuntimeError("broken stored key")
@@ -191,14 +133,14 @@ async def test_login_complete_unexpected_verify_error_returns_generic_500(
     from orcaster_server.main import app
 
     device = SoftWebauthnDevice()
-    await _register(db_session, device)
+    await register(db_session, device, _app_config())
 
     begin = await app_client.post("/auth/login/begin")
     assert begin.status_code == 200
     cid = begin.cookies["webauthn_challenge"]
     options = begin.json()
-    assertion = device.get({"publicKey": _to_soft_get_options(options)}, CFG.origin)
-    body = _assertion_to_json(assertion)
+    assertion = device.get({"publicKey": to_soft_get_options(options)}, _app_config().origin)
+    body = assertion_to_json(assertion)
 
     def boom(**_kwargs):
         raise RuntimeError("SECRET-INTERNAL-DETAIL")
@@ -226,8 +168,8 @@ async def test_login_complete_unexpected_verify_error_returns_generic_500(
 @pytest.mark.asyncio
 async def test_valid_assertion_logs_nothing(db_session, caplog):
     device = SoftWebauthnDevice()
-    uid = await _register(db_session, device)
-    cid, _, response = await _assertion_for(db_session, device, CFG.origin)
+    uid = await register(db_session, device, CFG)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin)
 
     with caplog.at_level(logging.WARNING, logger="orcaster_server.auth.service.passkey"):
         result = await complete_authentication(db_session, CFG, challenge_id=cid, response=response)
@@ -241,9 +183,9 @@ async def test_rejected_assertion_log_is_bounded_and_single_line(db_session, cap
     # The py_webauthn message quotes the client origin: a huge origin with a
     # newline cannot inflate the log or forge a new line.
     device = SoftWebauthnDevice()
-    await _register(db_session, device)
+    await register(db_session, device, CFG)
     hostile = "https://evil.example/" + "a" * 100_000 + "\nCRITICAL forged line"
-    cid, _, response = await _assertion_for(db_session, device, hostile)
+    cid, _, response = await assertion_for(db_session, device, hostile)
 
     with caplog.at_level(logging.WARNING, logger="orcaster_server.auth.service.passkey"):
         result = await complete_authentication(db_session, CFG, challenge_id=cid, response=response)
@@ -333,8 +275,8 @@ async def test_unusable_stored_key_logs_error_with_db_ids(db_session, caplog, va
     # client failure: one ERROR with the DB ids and the class name only (the
     # library text may quote the stored key). The login still fails closed.
     device = SoftWebauthnDevice()
-    uid = await _register(db_session, device)
-    cid, _, response = await _assertion_for(db_session, device, CFG.origin)
+    uid = await register(db_session, device, CFG)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin)
     await _corrupt_stored_key(db_session, _UNUSABLE_STORED_KEYS[variant])
     cred_id = (await db_session.execute(text("SELECT id FROM passkey_credentials"))).scalar_one()
 
@@ -365,22 +307,19 @@ async def test_login_complete_unusable_stored_key_is_401(
     app_client, db_session, caplog, variant, exc_name
 ):
     device = SoftWebauthnDevice()
-    await _register(db_session, device)
+    await register(db_session, device, _app_config())
     await _corrupt_stored_key(db_session, _UNUSABLE_STORED_KEYS[variant])
 
     begin = await app_client.post("/auth/login/begin")
     assert begin.status_code == 200
     cid = begin.cookies["webauthn_challenge"]
-    from orcaster_server.config import settings
     from orcaster_server.main import app
 
     # Signed with the origin of the app config, so that only the stored key fails.
-    assertion = device.get(
-        {"publicKey": _to_soft_get_options(begin.json())}, settings.webauthn_origin
-    )
+    assertion = device.get({"publicKey": to_soft_get_options(begin.json())}, _app_config().origin)
 
     with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
-        res = await _post_complete(app, cid, _assertion_to_json(assertion).encode())
+        res = await _post_complete(app, cid, assertion_to_json(assertion).encode())
 
     assert res.status_code == 401
     assert res.json() == {"ok": False}
@@ -393,8 +332,8 @@ async def test_invalid_backup_flags_is_a_client_warning(db_session, caplog, monk
     # The backup flags come from the signed authenticator data the client
     # sent: a client failure, WARNING as any other rejected assertion.
     device = SoftWebauthnDevice()
-    await _register(db_session, device)
-    cid, _, response = await _assertion_for(db_session, device, CFG.origin)
+    await register(db_session, device, CFG)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin)
 
     def bad_flags(**_kwargs):
         raise InvalidBackupFlags("backup state set without backup eligibility")
@@ -770,7 +709,7 @@ async def test_concurrent_logins_never_move_sign_count_backwards(db_session):
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
     device = SoftWebauthnDevice()
-    uid = await _register(db_session, device)
+    uid = await register(db_session, device, CFG)
     # An authenticator with a real counter (a security key) sitting at 5.
     await db_session.execute(text("UPDATE passkey_credentials SET sign_count = 5"))
     await db_session.commit()
@@ -781,11 +720,11 @@ async def test_concurrent_logins_never_move_sign_count_backwards(db_session):
     opts_low, cid_low = await begin_authentication(db_session, CFG)
     opts_high, cid_high = await begin_authentication(db_session, CFG)
     await db_session.commit()
-    resp_low = _assertion_to_json(
-        device.get({"publicKey": _to_soft_get_options(json.loads(opts_low))}, CFG.origin)
+    resp_low = assertion_to_json(
+        device.get({"publicKey": to_soft_get_options(json.loads(opts_low))}, CFG.origin)
     )
-    resp_high = _assertion_to_json(
-        device.get({"publicKey": _to_soft_get_options(json.loads(opts_high))}, CFG.origin)
+    resp_high = assertion_to_json(
+        device.get({"publicKey": to_soft_get_options(json.loads(opts_high))}, CFG.origin)
     )
 
     maker = async_sessionmaker(db_session.bind, expire_on_commit=False)
@@ -827,9 +766,9 @@ async def test_zero_sign_count_login_succeeds_and_always_writes_last_used_at(db_
     # keep succeeding and `last_used_at` must advance all the same, so the
     # UPDATE cannot be conditioned on the counter increasing.
     device = _ZeroCounterDevice()
-    uid = await _register(db_session, device)
+    uid = await register(db_session, device, CFG)
 
-    cid, _, response = await _assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin)
     assert (
         await complete_authentication(db_session, CFG, challenge_id=cid, response=response) == uid
     )
@@ -838,7 +777,7 @@ async def test_zero_sign_count_login_succeeds_and_always_writes_last_used_at(db_
     assert first_count == 0
     assert first_used is not None
 
-    cid, _, response = await _assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin)
     assert (
         await complete_authentication(db_session, CFG, challenge_id=cid, response=response) == uid
     )
@@ -861,14 +800,14 @@ async def test_login_disabled_user_logs_warning_with_db_ids(app_client, db_sessi
     from orcaster_server.main import app
 
     device = SoftWebauthnDevice()
-    uid = await _register(db_session, device)
+    uid = await register(db_session, device, _app_config())
     cred_row = await db_session.execute(
         text("SELECT id::text FROM passkey_credentials WHERE user_id = :u"), {"u": uid}
     )
     cred_id = cred_row.scalar_one()
     await db_session.execute(text("UPDATE users SET disabled_at = now() WHERE id = :u"), {"u": uid})
     await db_session.commit()
-    cid, _, response = await _assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, _app_config().origin, _app_config())
 
     with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
         res = await _post_complete(app, cid, response.encode())
@@ -889,10 +828,10 @@ async def test_login_disabled_user_logs_warning_with_db_ids(app_client, db_sessi
 @pytest.mark.asyncio
 async def test_login_unknown_credential_logs_info_without_client_values(db_session, caplog):
     device = SoftWebauthnDevice()
-    await _register(db_session, device)
+    await register(db_session, device, CFG)
     await db_session.execute(text("DELETE FROM passkey_credentials"))
     await db_session.commit()
-    cid, _, response = await _assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin)
 
     with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
         result = await complete_authentication(db_session, CFG, challenge_id=cid, response=response)
@@ -911,8 +850,8 @@ async def test_login_expired_challenge_logs_info(app_client, db_session, caplog)
     from orcaster_server.main import app
 
     device = SoftWebauthnDevice()
-    await _register(db_session, device)
-    cid, _, response = await _assertion_for(db_session, device, CFG.origin)
+    await register(db_session, device, _app_config())
+    cid, _, response = await assertion_for(db_session, device, _app_config().origin, _app_config())
     await db_session.execute(
         text("UPDATE webauthn_challenges SET expires_at = now() - interval '1 second'")
     )
@@ -954,15 +893,11 @@ async def test_login_complete_without_cookie_logs_info(app_client, caplog):
 
 async def _http_login_assertion(app_client, device: SoftWebauthnDevice) -> tuple[str, str]:
     """`/auth/login/begin` over HTTP; returns the cookie and a signed assertion."""
-    from orcaster_server.config import settings
-
     begin = await app_client.post("/auth/login/begin")
     assert begin.status_code == 200
     cid = begin.cookies["webauthn_challenge"]
-    assertion = device.get(
-        {"publicKey": _to_soft_get_options(begin.json())}, settings.webauthn_origin
-    )
-    return cid, _assertion_to_json(assertion)
+    assertion = device.get({"publicKey": to_soft_get_options(begin.json())}, _app_config().origin)
+    return cid, assertion_to_json(assertion)
 
 
 async def _count_sessions(db_session) -> int:
@@ -977,7 +912,7 @@ async def test_login_full_http_flow_sets_session_cookie(app_client, db_session):
     from orcaster_server.main import app
 
     device = SoftWebauthnDevice()
-    await _register(db_session, device)
+    await register(db_session, device, _app_config())
     cid, body = await _http_login_assertion(app_client, device)
 
     res = await _post_complete(app, cid, body.encode())
@@ -1005,7 +940,7 @@ async def test_concurrent_http_login_complete_has_single_winner(
     from orcaster_server.main import app
 
     device = SoftWebauthnDevice()
-    await _register(db_session, device)
+    await register(db_session, device, _app_config())
     cid, body = await _http_login_assertion(app_client, device)
 
     real_take = passkey_service._take_challenge
@@ -1049,7 +984,7 @@ async def test_login_complete_value_error_is_500_and_retry_with_same_cookie_is_4
     from orcaster_server.main import app
 
     device = SoftWebauthnDevice()
-    await _register(db_session, device)
+    await register(db_session, device, _app_config())
     cid, body = await _http_login_assertion(app_client, device)
 
     real_verify = webauthn.verify_authentication_response

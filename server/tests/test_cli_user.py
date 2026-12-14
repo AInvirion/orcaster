@@ -20,7 +20,7 @@ from orcaster_server.cli import user as user_cli
 from orcaster_server.pats.service import PatState, mint_pat, resolve_pat
 from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
 from orcaster_server.workspaces.service import add_member, create_workspace
-from tests.auth.test_passkey_authentication import CFG, _assertion_for, _register
+from tests.auth.passkey_helpers import CFG, assertion_for, register
 from tests.soft_webauthn_device import SoftWebauthnDevice
 
 
@@ -91,11 +91,11 @@ async def test_enable_by_id_restores_session_and_pats(db_session) -> None:
 
 async def test_disable_blocks_passkey_login(db_session) -> None:
     device = SoftWebauthnDevice()
-    uid = await _register(db_session, device)
+    uid = await register(db_session, device, CFG)
 
     await user_cli.set_user_lock(db_session, uid, disabled=True)
     await db_session.commit()
-    cid, _, response = await _assertion_for(db_session, device, CFG.origin)
+    cid, _, response = await assertion_for(db_session, device, CFG.origin)
 
     assert (
         await complete_authentication(db_session, CFG, challenge_id=cid, response=response) is None
