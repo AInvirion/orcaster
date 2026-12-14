@@ -7,6 +7,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+## [2.0.9] - 2026-12-14
+
 ### Fixed
 
 - The Go module path is now `github.com/AInvirion/orcaster/orcaster/v2`, so
