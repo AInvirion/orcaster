@@ -1007,8 +1007,9 @@ _SQL_POLL_MARK_SECRETS_REFUSED = text(
 # expires, the next poll tries the normal pick again: that is how it detects that
 # the secret was set again or deleted, with a delay of at most
 # `REFUSAL_MEMORY_SECONDS`. A change of the keys file is checked on every poll
-# with names memory (one `stat`). After a successful reload, each worker
-# discards its memory on its next poll. At 0 the memory is off.
+# with names memory (one `stat`). After a successful reload, a load under a new
+# `TASK_SECRETS_KEYS_PATH` or a keyring cache reset (the keyring generation
+# advances), each worker discards its memory on its next poll. At 0 the memory is off.
 # Module constant so tests can adjust it; the dict is cleared entirely when it
 # passes its cap, which at most brings a trial round forward.
 REFUSAL_MEMORY_SECONDS = 30.0

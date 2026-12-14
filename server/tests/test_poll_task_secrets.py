@@ -1438,7 +1438,7 @@ async def test_names_memory_is_dropped_after_the_keyring_is_replaced(
         other = tmp_path / "other-task-secrets-keys"
         other.write_text(keys_file.read_text())
         monkeypatch.setattr(settings, "task_secrets_keys_path", str(other))
-    assert keyring.get_keyring() is not None
+    # Nothing loads the new path before the poll: the memory check must.
     calls = _count_attempts(monkeypatch)
 
     assert (await _poll(authed_admin_client, wid, key))["task"] is None

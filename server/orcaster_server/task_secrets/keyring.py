@@ -428,15 +428,26 @@ def reload_keyring_if_changed() -> bool:
     that does not decrypt, or while it remembers such a refusal: never in a poll
     without a refusal. Outside the poll `get_keyring_fresh` calls it (setting a
     secret and the share-link URLs). Returns `True` only if a new, valid file
-    replaced the cached keyring. If the file cannot be read or is not valid, it
+    (or a valid file under a changed `TASK_SECRETS_KEYS_PATH`) replaced the
+    cached keyring. If the file cannot be read or is not valid, it
     keeps the previous keyring, logs an ERROR (without key material) and returns
     `False`; it never raises. An invalid file already reported is not logged
     again while its signature does not change.
     """
     global _KEYRING_CACHE, _KEYRING_GENERATION, _REJECTED_SIG
     raw = settings.task_secrets_keys_path
-    if not raw or _KEYRING_CACHE is None or _KEYRING_CACHE.raw != raw:
+    if not raw or _KEYRING_CACHE is None:
         return False
+    if _KEYRING_CACHE.raw != raw:
+        # A new path: load it as `get_keyring` does, which advances the
+        # generation. Without this, a refusal memory would stay valid until
+        # something else loaded the new path. An unusable new path keeps the
+        # cache; `get_keyring` raises it where the keyring is used.
+        try:
+            get_keyring()
+        except KeyringError:
+            return False
+        return True
     sig = _stat_sig(raw)
     if sig == _KEYRING_CACHE.sig or sig == _REJECTED_SIG:
         return False
