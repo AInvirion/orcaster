@@ -28,7 +28,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AInvirion/orcaster/orcaster/internal/api"
+	"github.com/AInvirion/orcaster/orcaster/v2/internal/api"
 )
 
 // update regenerates the .golden files when `go test -update` is passed.

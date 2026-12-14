@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AInvirion/orcaster/orcaster/internal/api"
+	"github.com/AInvirion/orcaster/orcaster/v2/internal/api"
 )
 
 // TestTokenPrefix covers the pure helper: never the full token, and it degrades

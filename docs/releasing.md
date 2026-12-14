@@ -35,8 +35,16 @@ Server, worker and CLI share one version, `vX.Y.Z`.
   notes and `release-body.sh` fail without it.
 - A release has a second tag at the same commit, `orcaster/vX.Y.Z`. The Go
   proxy versions a module that lives in a subdirectory only by tags prefixed
-  with that directory, so `go install github.com/AInvirion/orcaster/orcaster@vX.Y.Z`
-  needs it. `ops/release/tag-release.sh` creates and pushes both tags, and the
+  with that directory, so `go install github.com/AInvirion/orcaster/orcaster/v2@vX.Y.Z`
+  needs it. The module path is `github.com/AInvirion/orcaster/orcaster/v2`: Go
+  requires the `/v2` suffix on a module at major version 2 or higher, so the
+  major version of the tag and the `/vN` of `orcaster/go.mod` must match (a
+  future v3 changes the module path, the imports and the `-X` path in the
+  `Makefile` and `orcaster/.goreleaser.yaml`). The tags up to `v2.0.8` cannot
+  be installed with `go install`, because their `go.mod` has the path without
+  `/v2`; the first release after that fix is the first one that can. A binary
+  from `go install` reports `dev` as its version, because no `-ldflags` set
+  it; the release archives report the release version. `ops/release/tag-release.sh` creates and pushes both tags, and the
   workflow fails when the module tag is missing or points elsewhere. GoReleaser
   ignores the module tag (`git.ignore_tags`), so it never becomes the version
   of an asset.

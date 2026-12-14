@@ -5,7 +5,7 @@ import (
 	"sort"
 	"text/tabwriter"
 
-	"github.com/AInvirion/orcaster/orcaster/internal/config"
+	"github.com/AInvirion/orcaster/orcaster/v2/internal/config"
 	"github.com/spf13/cobra"
 )
 
