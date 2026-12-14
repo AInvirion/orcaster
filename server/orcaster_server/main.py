@@ -39,6 +39,7 @@ from orcaster_server.api_errors import API_V1_ERROR_CODES
 from orcaster_server.auth import AuthConfig, make_auth
 from orcaster_server.auth.models import AuthBase
 from orcaster_server.auth.origin import AuthOriginCheckMiddleware
+from orcaster_server.auth.router import safe_admin_path
 from orcaster_server.body_limit import BodyLimitMiddleware, BodyLimitRule
 from orcaster_server.config import settings, webauthn_rp_id_mismatch
 from orcaster_server.deps import SESSION_COOKIE
@@ -590,6 +591,8 @@ async def _admin_cache_control(request: Request, call_next):
 # /auth/*, the /v1/* worker API) falls to FastAPI's default rendering untouched,
 # except `/api/v1/*` (the public JSON API), which has its own error model.
 _LOGIN_URL = "/auth/login"
+# RFC 3986 `pchar` minus `%`: the characters a path segment may carry unencoded.
+_PATH_SAFE = "/!$&'()*+,;=:@"
 
 
 def _wants_html(request: Request) -> bool:
@@ -636,7 +639,10 @@ async def _http_exception_handler(request: Request, exc: HTTPException) -> Respo
         return await _default_http_exception_handler(request, exc)
     if exc.status_code == 401 and path.startswith("/admin"):
         # The `Location` is seen by the browser: under a `root_path` it needs the prefix.
-        login_url = (request.scope.get("root_path") or "").rstrip("/") + _LOGIN_URL
+        # Encoded once so `Location` and `HX-Redirect` carry the same URL.
+        root_path = (request.scope.get("root_path") or "").rstrip("/")
+        encoded_root = urllib.parse.quote(root_path, safe=_PATH_SAFE)
+        login_url = encoded_root + _LOGIN_URL
         if _is_hx(request):
             # htmx: 401 + HX-Redirect makes the browser navigate to the login.
             # We try to preserve the deep link via HX-Current-URL if it is present
@@ -646,11 +652,12 @@ async def _http_exception_handler(request: Request, exc: HTTPException) -> Respo
             if hx_current:
                 parsed = urllib.parse.urlsplit(hx_current)
                 # The browser URL carries the `root_path` prefix; `next` is app-relative.
-                hx_path = strip_root_path(parsed.path, request.scope.get("root_path", ""))
-                if hx_path.startswith("/admin"):
-                    target = hx_path
-                    if parsed.query:
-                        target = target + "?" + parsed.query
+                # The browser sends it percent-encoded, so strip the encoded form too.
+                hx_path = strip_root_path(parsed.path, root_path)
+                if encoded_root != root_path:
+                    hx_path = strip_root_path(hx_path, encoded_root)
+                target = hx_path + ("?" + parsed.query if parsed.query else "")
+                if safe_admin_path(target):
                     redirect_target = login_url + "?next=" + urllib.parse.quote(target, safe="")
             return Response(
                 status_code=status.HTTP_401_UNAUTHORIZED,

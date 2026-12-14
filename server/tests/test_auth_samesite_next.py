@@ -146,3 +146,73 @@ async def test_valid_admin_next_rendered_correctly(app_client: AsyncClient) -> N
     assert 'data-next="/admin/tasks"' in resp.text
     # Verify that null does NOT appear for a valid value
     assert 'data-next=""' not in resp.text
+
+
+# --- 5. next= must stay under the /admin segment (#192) --------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "/admin/../x",
+        "/admin/%2e%2e/x",
+        "/admin/%2E%2E/x",
+        "/admin/.%2e/x",
+        "/admin/./tasks",
+        "/admin/%2e/tasks",
+        "/admin/..",
+        "/admin/x/%2e%2e%2f%2e%2e/y",
+        "/admin/%5c/x",
+        "/administrator",
+        "/adminx/tasks",
+        "/admin#x",
+        "/admin/..#",
+        "/admin/%2e%2e#x",
+        "/admin/..\x01",
+        "/admin/..\x1b",
+        "/admin/tasks\x7f",
+    ],
+)
+def test_safe_admin_path_refuses_paths_outside_the_admin_segment(raw: str) -> None:
+    from orcaster_server.auth.router import safe_admin_path
+
+    assert safe_admin_path(raw) is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["/admin", "/admin/", "/admin?tab=all", "/admin/tasks?status=failed", "/admin/tasks/..x"],
+)
+def test_safe_admin_path_accepts_paths_under_the_admin_segment(raw: str) -> None:
+    from orcaster_server.auth.router import safe_admin_path
+
+    assert safe_admin_path(raw) == raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["/admin/../x", "/admin/%2e%2e/x", "/administrator"])
+async def test_login_page_refuses_next_outside_admin(app_client: AsyncClient, raw: str) -> None:
+    from urllib.parse import quote
+
+    resp = await app_client.get(
+        "/auth/login?next=" + quote(raw, safe=""),
+        headers={"Accept": "text/html", "HX-Request": "false"},
+    )
+    assert resp.status_code == 200
+    assert 'data-next=""' in resp.text
+
+
+@pytest.mark.asyncio
+async def test_unauthenticated_hx_current_url_dot_segment_no_next(
+    app_client: AsyncClient,
+) -> None:
+    """HX-Current-URL with a dot segment under /admin → HX-Redirect without next=."""
+    resp = await app_client.get(
+        "/admin/tasks",
+        headers={
+            "HX-Request": "true",
+            "HX-Current-URL": "http://test/admin/%2e%2e/x",
+        },
+    )
+    assert resp.status_code == 401
+    assert resp.headers["hx-redirect"] == "/auth/login"

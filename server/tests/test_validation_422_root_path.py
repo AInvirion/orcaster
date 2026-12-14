@@ -422,3 +422,64 @@ def test_is_api_v1_path(path: str, expected: bool) -> None:
     from orcaster_server.paths import is_api_v1_path
 
     assert is_api_v1_path(path) is expected
+
+
+@pytest.mark.asyncio
+async def test_admin_401_location_and_hx_redirect_encode_the_root_path_alike(
+    app_client: AsyncClient,
+) -> None:
+    """A `root_path` with a space gives the same encoded login URL in both headers (#193)."""
+    from orcaster_server.main import app
+
+    transport = ASGITransport(app=app, root_path="/my prefix")
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        html = await client.get("/admin/tasks", headers={"accept": "text/html"})
+        hx = await client.get("/admin/tasks", headers={"HX-Request": "true"})
+
+    assert html.status_code == 303
+    assert hx.status_code == 401
+    assert html.headers["location"] == "/my%20prefix/auth/login?next=" + quote(
+        "/admin/tasks", safe=""
+    )
+    assert hx.headers["hx-redirect"] == "/my%20prefix/auth/login"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_path", ["/my prefix", "/\u00f1"])
+async def test_admin_401_hx_deep_link_kept_under_an_encoded_root_path(
+    app_client: AsyncClient, root_path: str
+) -> None:
+    """The browser sends `HX-Current-URL` percent-encoded; `next` survives (#193)."""
+    from orcaster_server.main import app
+
+    encoded = quote(root_path, safe="/")
+    transport = ASGITransport(app=app, root_path=root_path)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        hx = await client.get(
+            "/admin/tasks",
+            headers={
+                "HX-Request": "true",
+                "HX-Current-URL": "http://test" + encoded + "/admin/tasks?status=failed",
+            },
+        )
+
+    assert hx.status_code == 401
+    assert hx.headers["hx-redirect"] == encoded + "/auth/login?next=" + quote(
+        "/admin/tasks?status=failed", safe=""
+    )
+
+
+@pytest.mark.asyncio
+async def test_admin_401_login_url_keeps_path_sub_delims_literal(
+    app_client: AsyncClient,
+) -> None:
+    """Characters a path may carry unencoded (`+`, `@`, ...) stay literal, as before (#193)."""
+    from orcaster_server.main import app
+
+    transport = ASGITransport(app=app, root_path="/a+b@c")
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        html = await client.get("/admin/tasks", headers={"accept": "text/html"})
+        hx = await client.get("/admin/tasks", headers={"HX-Request": "true"})
+
+    assert html.headers["location"].startswith("/a+b@c/auth/login?next=")
+    assert hx.headers["hx-redirect"] == "/a+b@c/auth/login"
