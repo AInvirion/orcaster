@@ -70,7 +70,10 @@ worker_enrolled() {
     fi
     # Capture stderr separately so warnings cannot contaminate the mountpoint.
     if ! mp="$(
-        inspect_err="$(mktemp)" || exit 2
+        inspect_err="$(mktemp)" || {
+            warn "cannot create a temporary file to capture podman volume inspect output for $vol"
+            exit 2
+        }
         trap 'rm -f -- "$inspect_err"' EXIT
         # shellcheck disable=SC2086 # intentional word-split of RUN_AS_WORKER
         if ! mountpoint="$($RUN_AS_WORKER podman volume inspect "$vol" --format '{{.Mountpoint}}' 2>"$inspect_err")" ||

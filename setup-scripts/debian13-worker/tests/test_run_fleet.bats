@@ -773,6 +773,18 @@ W
     refute_out "$output" "volume inspect notice"
 }
 
+@test "run-fleet: an unwritable TMPDIR is a reported preflight probe error" {
+    empty_token_setup_env
+    unset ENROLL_CHECK
+    state_podman_mock
+    mkdir -p "$FLEET_VOLS/orcaster-data-1/_data"
+    export TMPDIR="$BATS_TEST_TMPDIR/no-such-dir"
+    run bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "cannot create a temporary file to capture podman volume inspect output"
+    assert_out "$output" "Enrollment probe failed for worker 1"
+}
+
 @test "run-fleet: a dangling state.json symlink is a preflight probe error" {
     empty_token_setup_env
     unset ENROLL_CHECK
