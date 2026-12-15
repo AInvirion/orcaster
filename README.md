@@ -255,7 +255,8 @@ host is set up with the scripts under `setup-scripts/`.
 
 Egress isolation is on by default and needs Netavark and aardvark-dns 1.11.0
 or newer and an `https://` server URL. `make up client` stops with an error if
-aardvark-dns is missing or older. Run only trusted tasks on the development
+Podman does not use the netavark backend, or if Netavark or aardvark-dns is
+missing or older. Run only trusted tasks on the development
 worker above, which has egress isolation off.
 
 On a fresh checkout, with no Orcaster user unit installed, `make up client`

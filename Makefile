@@ -487,7 +487,7 @@ COMPONENT := $(word 2,$(MAKECMDGOALS))
         egress-net up-proxy autostart-sync-client \
         test-orcaster lint-orcaster fmt-orcaster build-orcaster snapshot-orcaster release-dry-run licenses-orcaster \
         db-up db-down db-shell db-wait clean server client orcaster proxy debian13 setup-server bootstrap \
-        .podman-check .aardvark-check .uv-check .openssl-check .go-check .worker-ro-mounts-check
+        .podman-check .netavark-check .aardvark-check .uv-check .openssl-check .go-check .worker-ro-mounts-check
 
 help:
 	@echo "AInvirion Orcaster — available targets:"
@@ -803,8 +803,46 @@ licenses-orcaster: .go-check
 # because on a Mac the binary lives inside the podman machine, not on the host.
 # It only hangs off up-proxy: with EGRESS_ISOLATION=0 `up client` does not go
 # through here and nothing changes.
+# The same change shipped in Netavark 1.11.0, so the --internal DNS
+# behaviour needs Netavark >= 1.11.0 as well as aardvark-dns >= 1.11.0: a host
+# with a current aardvark-dns and an older Netavark passed the aardvark check
+# alone. Queried through `podman info` for the same reason. Egress isolation
+# also needs the netavark backend itself (Podman 4.x can still run on CNI). An
+# empty backend usually means `podman info` failed (on a Mac: the podman machine
+# is not running). .aardvark-check depends on it, so up-proxy runs both.
+NETAVARK_MIN := 1.11.0
+.netavark-check: .podman-check
+	@backend="$$($(PODMAN) info --format '{{.Host.NetworkBackend}}' 2>/dev/null)"; \
+	if [ "$$backend" != "netavark" ]; then \
+	    echo "ERROR: Podman network backend is '$${backend:-unknown}', not netavark."; \
+	    echo "       EGRESS_ISOLATION=1 requires the netavark backend, $(NETAVARK_MIN) or newer."; \
+	    if [ -z "$$backend" ]; then \
+	        echo "       'podman info' did not report a backend: check that Podman 4.6.0 or later"; \
+	        echo "       works (on a Mac, that the podman machine is running: podman machine start)."; \
+	    else \
+	        echo "       Install netavark (on Debian: apt-get install netavark aardvark-dns), set"; \
+	        echo "       network_backend = \"netavark\" under [network] in containers.conf and run"; \
+	        echo "       'podman system reset'. The reset deletes all containers, images, networks,"; \
+	        echo "       volumes and secrets, including the worker identity (state.json in its"; \
+	        echo "       data volume): back it up first."; \
+	    fi; \
+	    exit 1; \
+	fi; \
+	netavark_ver="$$($(PODMAN) info --format '{{.Host.NetworkBackendInfo.Version}}' 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1)"; \
+	if [ -z "$$netavark_ver" ]; then \
+	    echo "ERROR: netavark version not detected ('podman info' does not report host.networkBackendInfo.version)."; \
+	    echo "       Podman older than 4.6.0 does not report this field: check 'podman --version'."; \
+	    exit 1; \
+	fi; \
+	if [ "$$(printf '%s\n%s\n' "$(NETAVARK_MIN)" "$$netavark_ver" | sort -V | head -n1)" != "$(NETAVARK_MIN)" ]; then \
+	    echo "ERROR: netavark $$netavark_ver < $(NETAVARK_MIN)."; \
+	    echo "       With earlier versions the DNS of --internal networks is forwarded to resolvers"; \
+	    echo "       upstream and reopens an exfiltration channel via DNS."; \
+	    exit 1; \
+	fi
+
 AARDVARK_MIN := 1.11.0
-.aardvark-check: .podman-check
+.aardvark-check: .podman-check .netavark-check
 	@aardvark_ver="$$($(PODMAN) info --format '{{.Host.NetworkBackendInfo.DNS.Version}}' 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1)"; \
 	if [ -z "$$aardvark_ver" ]; then \
 	    echo "ERROR: aardvark-dns not detected ('podman info' does not report host.networkBackendInfo.dns)."; \
