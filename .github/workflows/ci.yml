@@ -414,6 +414,11 @@ jobs:
       - name: setup-scripts/debian13-worker
         run: bats setup-scripts/debian13-worker/tests
 
+      # Makefile recipes of the client (up-client flags, egress topology and
+      # the netavark/aardvark-dns version checks), run against stubs.
+      - name: client/tests/harness
+        run: bats client/tests/harness
+
       - name: CLA auto-sign script
         run: bats .github/scripts/cla-auto-sign.bats
 
