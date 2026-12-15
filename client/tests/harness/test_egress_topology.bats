@@ -145,7 +145,7 @@ EOF
     assert_contains "$output" "{{.Host.NetworkBackendInfo.DNS.Version}}"
     assert_contains "$output" "aardvark-dns not detected"
     assert_contains "$output" "1.11.0"
-    assert_contains "$output" "sort -V"
+    assert_contains "$output" "awk -v v=\"\$aardvark_ver\" -v m=\"1.11.0\""
     # Podman < 4.6.0 lacks the field too (#87): the error names that cause.
     assert_contains "$output" "Podman older than 4.6.0"
 }
@@ -227,6 +227,63 @@ EOF
     info_stub netavark "netavark 1.11.0" "aardvark-dns 1.11.0"
     run make -s PODMAN="$TMPENV/podman" .aardvark-check
     [ "$status" -eq 0 ]
+}
+
+# A pre-release of the minimum (1.11.0-dev, 1.11.0-rc1, 1.11.0~rc1) is older
+# than 1.11.0; the version used to be cut at the last digit and passed. The
+# error prints the full version that was detected.
+@test "real: netavark pre-releases of the minimum fail the egress preconditions" {
+    for ver in 1.11.0-dev 1.11.0-rc1 1.11.0~rc1; do
+        info_stub netavark "netavark $ver" "aardvark-dns 1.12.0"
+        run make -s PODMAN="$TMPENV/podman" .aardvark-check
+        [ "$status" -ne 0 ]
+        assert_contains "$output" "netavark $ver < 1.11.0."
+    done
+}
+
+@test "real: aardvark-dns pre-releases of the minimum fail the egress preconditions" {
+    for ver in 1.11.0-dev 1.11.0-rc1 1.11.0~rc1; do
+        info_stub netavark "netavark 1.12.0" "aardvark-dns $ver"
+        run make -s PODMAN="$TMPENV/podman" .aardvark-check
+        [ "$status" -ne 0 ]
+        assert_contains "$output" "aardvark-dns $ver < 1.11.0."
+    done
+}
+
+@test "real: netavark releases at or above the minimum and newer pre-releases pass" {
+    for ver in "netavark 1.11.0" "netavark 1.11.1" "netavark 1.12.0" "netavark 2.1.0" \
+        "netavark 1.12.0-rc1" "netavark 1.11.0+build1" "1.11.0"; do
+        info_stub netavark "$ver" "aardvark-dns 1.11.0"
+        run make -s PODMAN="$TMPENV/podman" .aardvark-check
+        [ "$status" -eq 0 ] || { echo "netavark '$ver': $output"; false; }
+    done
+}
+
+@test "real: aardvark-dns releases at or above the minimum and newer pre-releases pass" {
+    for ver in "aardvark-dns 1.11.0" "aardvark-dns 1.11.1" "aardvark-dns 1.12.0" \
+        "aardvark-dns 2.1.0" "aardvark-dns 1.12.0-rc1" "aardvark-dns 1.11.0+build1" "1.11.0"; do
+        info_stub netavark "netavark 1.11.0" "$ver"
+        run make -s PODMAN="$TMPENV/podman" .aardvark-check
+        [ "$status" -eq 0 ] || { echo "aardvark-dns '$ver': $output"; false; }
+    done
+}
+
+@test "real: older netavark releases fail the egress preconditions" {
+    for ver in 1.10.0 1.9.9 1.4.0 1.10.9-dev; do
+        info_stub netavark "netavark $ver" "aardvark-dns 1.12.0"
+        run make -s PODMAN="$TMPENV/podman" .aardvark-check
+        [ "$status" -ne 0 ]
+        assert_contains "$output" "netavark $ver < 1.11.0."
+    done
+}
+
+@test "real: older aardvark-dns releases fail the egress preconditions" {
+    for ver in 1.10.0 1.9.9 1.4.0 1.10.9-dev; do
+        info_stub netavark "netavark 1.12.0" "aardvark-dns $ver"
+        run make -s PODMAN="$TMPENV/podman" .aardvark-check
+        [ "$status" -ne 0 ]
+        assert_contains "$output" "aardvark-dns $ver < 1.11.0."
+    done
 }
 
 @test "up-client EGRESS_ISOLATION=1 N=2 suffixes the proxy and the egress volume per worker" {

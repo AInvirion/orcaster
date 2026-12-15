@@ -13,6 +13,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   newer before starting egress isolation; it previously checked only
   aardvark-dns.
 
+- The netavark and aardvark-dns preflight checks now treat pre-release builds
+  such as 1.11.0-dev or 1.11.0-rc1 as older than 1.11.0; the version used to
+  be read without its suffix, so they passed as 1.11.0.
+
 ## [2.0.11] - 2026-12-14
 
 ### Fixed
