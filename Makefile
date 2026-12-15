@@ -794,6 +794,21 @@ licenses-orcaster: .go-check
 	    exit 1; \
 	fi
 
+# Version helpers for the netavark and aardvark-dns checks. VERSION_TOKEN keeps
+# the first version in `podman info` output with its suffix (1.11.0,
+# 1.11.0-dev, 1.11.0~rc1, 1.11.0+build), so the errors print what was found.
+# $(call version_at_least,VER,MIN) succeeds only when VER is MIN or newer: the
+# numeric fields are compared one by one (missing ones count as 0), and a
+# pre-release (a suffix starting with - or ~) of a version equal to MIN is
+# older than MIN. A + suffix is build metadata and is ignored. Callers test
+# `if ! ...`, so an awk that fails or is missing also stops the check. Plain
+# awk, so it does not depend on GNU sort -V.
+VERSION_TOKEN = grep -oE '[0-9]+(\.[0-9]+)+([-~+][0-9A-Za-z.~+-]*)?' | head -n1
+version_at_least = awk -v v="$(1)" -v m="$(2)" 'BEGIN { c = v; sub(/[-~+].*/, "", c); \
+	n = split(c, a, "."); k = split(m, b, "."); if (k > n) n = k; \
+	for (i = 1; i <= n; i++) { if (a[i] + 0 < b[i] + 0) exit 1; if (a[i] + 0 > b[i] + 0) exit 0 } \
+	if (v ~ /^[0-9.]+[-~]/) exit 1; exit 0 }'
+
 # Guard for the EGRESS_ISOLATION=1 precondition: without aardvark-dns the worker
 # does not resolve the name of the $(PROXY_NAME) sidecar in the --internal
 # network and fails cryptically; with aardvark < 1.11.0 the DNS of --internal
@@ -828,13 +843,13 @@ NETAVARK_MIN := 1.11.0
 	    fi; \
 	    exit 1; \
 	fi; \
-	netavark_ver="$$($(PODMAN) info --format '{{.Host.NetworkBackendInfo.Version}}' 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1)"; \
+	netavark_ver="$$($(PODMAN) info --format '{{.Host.NetworkBackendInfo.Version}}' 2>/dev/null | $(VERSION_TOKEN))"; \
 	if [ -z "$$netavark_ver" ]; then \
 	    echo "ERROR: netavark version not detected ('podman info' does not report host.networkBackendInfo.version)."; \
 	    echo "       Podman older than 4.6.0 does not report this field: check 'podman --version'."; \
 	    exit 1; \
 	fi; \
-	if [ "$$(printf '%s\n%s\n' "$(NETAVARK_MIN)" "$$netavark_ver" | sort -V | head -n1)" != "$(NETAVARK_MIN)" ]; then \
+	if ! $(call version_at_least,$$netavark_ver,$(NETAVARK_MIN)); then \
 	    echo "ERROR: netavark $$netavark_ver < $(NETAVARK_MIN)."; \
 	    echo "       With earlier versions the DNS of --internal networks is forwarded to resolvers"; \
 	    echo "       upstream and reopens an exfiltration channel via DNS."; \
@@ -843,7 +858,7 @@ NETAVARK_MIN := 1.11.0
 
 AARDVARK_MIN := 1.11.0
 .aardvark-check: .podman-check .netavark-check
-	@aardvark_ver="$$($(PODMAN) info --format '{{.Host.NetworkBackendInfo.DNS.Version}}' 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1)"; \
+	@aardvark_ver="$$($(PODMAN) info --format '{{.Host.NetworkBackendInfo.DNS.Version}}' 2>/dev/null | $(VERSION_TOKEN))"; \
 	if [ -z "$$aardvark_ver" ]; then \
 	    echo "ERROR: aardvark-dns not detected ('podman info' does not report host.networkBackendInfo.dns)."; \
 	    echo "       EGRESS_ISOLATION=1 requires it: without aardvark the worker does not resolve the sidecar"; \
@@ -853,7 +868,7 @@ AARDVARK_MIN := 1.11.0
 	    echo "       Podman older than 4.6.0 does not report this field either: check 'podman --version'."; \
 	    exit 1; \
 	fi; \
-	if [ "$$(printf '%s\n%s\n' "$(AARDVARK_MIN)" "$$aardvark_ver" | sort -V | head -n1)" != "$(AARDVARK_MIN)" ]; then \
+	if ! $(call version_at_least,$$aardvark_ver,$(AARDVARK_MIN)); then \
 	    echo "ERROR: aardvark-dns $$aardvark_ver < $(AARDVARK_MIN)."; \
 	    echo "       With earlier versions the DNS of --internal networks is forwarded to resolvers"; \
 	    echo "       upstream and reopens an exfiltration channel via DNS."; \
