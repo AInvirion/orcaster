@@ -44,8 +44,8 @@ client is older than this minimum or its version cannot be determined.
 > - `nftables` (the `nft` binary) and `passt` — used by Podman to build the
 >   `--internal` network. The Makefile does **not** check them beforehand: a
 >   missing `nft` binary causes `netavark: nftables error: unable to execute nft`
->   when the egress network is created, and a missing `passt` makes Podman fail
->   with an error naming `pasta` when it starts the containers.
+>   when the egress network is created, and on Podman 5 or later a missing `passt`
+>   makes Podman fail with an error naming `pasta` when it starts the containers.
 >
 > Podman Machine (macOS) ships with them. On Debian, run
 > `apt install aardvark-dns netavark nftables passt`. To disable egress

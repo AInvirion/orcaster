@@ -817,12 +817,14 @@ NETAVARK_MIN := 1.11.0
 	    echo "ERROR: Podman network backend is '$${backend:-unknown}', not netavark."; \
 	    echo "       EGRESS_ISOLATION=1 requires the netavark backend, $(NETAVARK_MIN) or newer."; \
 	    if [ -z "$$backend" ]; then \
-	        echo "       'podman info' did not answer: check that Podman works (on a Mac, that"; \
-	        echo "       the podman machine is running: podman machine start)."; \
+	        echo "       'podman info' did not report a backend: check that Podman 4.6.0 or later"; \
+	        echo "       works (on a Mac, that the podman machine is running: podman machine start)."; \
 	    else \
 	        echo "       Install netavark (on Debian: apt-get install netavark aardvark-dns), set"; \
 	        echo "       network_backend = \"netavark\" under [network] in containers.conf and run"; \
-	        echo "       'podman system reset' (it deletes existing containers, images and networks)."; \
+	        echo "       'podman system reset'. The reset deletes all containers, images, networks,"; \
+	        echo "       volumes and secrets, including the worker identity (state.json in its"; \
+	        echo "       data volume): back it up first."; \
 	    fi; \
 	    exit 1; \
 	fi; \

@@ -89,6 +89,8 @@ EOF
     assert_not_contains "$output" "HTTP_PROXY"
     assert_not_contains "$output" "orcaster-egress-vol"
     assert_not_contains "$output" "aardvark"
+    assert_not_contains "$output" "NetworkBackend"
+    assert_not_contains "$output" "not netavark"
     # The hardening is independent and must remain present.
     assert_contains "$output" "--cap-drop=ALL"
     assert_contains "$output" "--read-only"
@@ -158,6 +160,13 @@ EOF
     assert_contains "$output" "netavark version not detected"
 }
 
+@test "up proxy (component dispatch) also runs the netavark check" {
+    run make -n up proxy WORKER_ENV=/dev/null WORKER_PUBKEY=/dev/null ORCH_HOST=orch.example
+    [ "$status" -eq 0 ]
+    assert_contains "$output" "{{.Host.NetworkBackend}}"
+    assert_contains "$output" "{{.Host.NetworkBackendInfo.Version}}"
+}
+
 # A podman stub that answers only the `podman info` queries of the egress
 # preconditions, to run the real recipe of .aardvark-check (and its
 # .netavark-check prerequisite) without a real podman.
@@ -187,6 +196,8 @@ EOF
     [ "$status" -ne 0 ]
     assert_contains "$output" "network backend is 'cni', not netavark"
     assert_contains "$output" "podman system reset"
+    # The reset also deletes volumes (the worker identity) and secrets.
+    assert_contains "$output" "volumes and secrets"
 }
 
 @test "real: a failing podman info names the cause instead of the backend" {
@@ -195,6 +206,7 @@ EOF
     [ "$status" -ne 0 ]
     assert_contains "$output" "network backend is 'unknown', not netavark"
     assert_contains "$output" "podman machine start"
+    assert_contains "$output" "Podman 4.6.0 or later"
 }
 
 @test "real: a current netavark still fails on an old aardvark-dns" {
