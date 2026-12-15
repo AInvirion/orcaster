@@ -7,6 +7,12 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Fixed
+
+- The Makefile now checks that Podman uses the netavark backend at 1.11.0 or
+  newer before starting egress isolation; it previously checked only
+  aardvark-dns.
+
 ## [2.0.11] - 2026-12-14
 
 ### Fixed

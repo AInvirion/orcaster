@@ -481,10 +481,18 @@ The full flow requires:
 |-------------|-----------------|-------|
 | Rootless Podman | 4.6.0+ | Runs the worker and proxy containers. |
 | `aardvark-dns` | **1.11.0** | The `Makefile` validates it before starting (see [Egress isolation precondition errors](#egress-precondition-errors)). |
-| `netavark` | **1.11.0** | With aardvark-dns, keeps DNS queries on the internal network from reaching upstream resolvers. |
+| `netavark` | **1.11.0** | Must be Podman's network backend. With aardvark-dns, keeps DNS queries on the internal network from reaching upstream resolvers. The `Makefile` validates the backend and the version before starting (see [Egress isolation precondition errors](#egress-precondition-errors)). |
 | `nftables`, `passt` | any recent | Needed for the internal network of [egress isolation](#isolating-a-workers-network-egress). |
 | GNU make | any | On FreeBSD use `gmake`. |
 | macOS | Podman Machine | Start the VM before continuing: `podman machine init && podman machine start`. |
+
+With egress isolation on, the `Makefile` checks only Podman, the netavark
+backend and version, and the `aardvark-dns` version before starting. It does
+not check `nftables` or `passt` beforehand: a missing `nftables` fails when the
+egress network is created (`netavark: nftables error: unable to execute nft`),
+and a missing `passt` fails when Podman starts the containers, with an error
+naming `pasta`. See [Egress isolation precondition
+errors](#egress-precondition-errors).
 
 Podman 4.6.0 supports the worker's owned tmpfs and the worker and proxy's
 named environment secrets and internal network. It introduced the
@@ -1127,8 +1135,9 @@ instances: the identities in `state.json` would collide.
   `HTTP_PROXY`/`NO_PROXY` pointing to the `orcaster-proxy` sidecar (see
   [Isolating a Worker's Network (Egress)](#isolating-a-workers-network-egress)).
   `make up client` depends on `make up-proxy`, which in turn validates Podman
-  (`.podman-check`, error `ERROR: 'podman' not found in PATH.`) and the
-  `aardvark-dns` version (`.aardvark-check`).
+  (`.podman-check`, error `ERROR: 'podman' not found in PATH.`), the netavark
+  backend and version (`.netavark-check`) and the `aardvark-dns` version
+  (`.aardvark-check`).
 - `WORKER_NAME`, `WORKER_DATA`, `WORKER_CACHE` and `WORKER_ENV` can also be
   set by hand in `make up client` instead of being derived from `N`
   (`WORKER_ENV` is derived from `N` and from whether the host has config in
@@ -3295,6 +3304,9 @@ enables it with `enable --now`, so disk and manager are consistent again.
 
 | Message | Cause | What to do |
 |---------|-------|------------|
+| `ERROR: Podman network backend is 'X', not netavark.` | Podman uses another network backend (for example CNI). If `X` is `unknown`, `podman info` did not answer (on a Mac, the podman machine is usually not running). | Install `netavark` and `aardvark-dns`, set `network_backend = "netavark"` under `[network]` in `containers.conf` and run `podman system reset` (it deletes existing containers, images and networks). For `unknown`, check that `podman info` works; on a Mac run `podman machine start`. |
+| `ERROR: netavark version not detected…` | Podman is older than 4.6.0 and does not report the backend version. | Check `podman --version` and upgrade Podman to 4.6.0 or later. |
+| `ERROR: netavark X < 1.11.0.` | The installed version is older than the minimum validated one. | Update `netavark` to 1.11.0 or later. |
 | `ERROR: aardvark-dns not detected…` | `aardvark-dns` is not installed, or Podman is older than 4.6.0 and does not report it. | Install the `aardvark-dns` package; check `podman --version` and upgrade Podman to 4.6.0 or later. |
 | `ERROR: aardvark-dns X < 1.11.0.` | The installed version is older than the minimum validated one. | Update `aardvark-dns` to 1.11.0 or later. |
 | `netavark: nftables error: unable to execute nft` | `nftables` is missing on the host. This precondition is **not** validated beforehand by the `Makefile`: the failure only appears when the egress network is created. | Install the `nftables` package. |

@@ -37,12 +37,15 @@ client is older than this minimum or its version cannot be determined.
 > proxy sidecar. This requires the following on the host, **in addition** to
 > Podman:
 >
-> - `aardvark-dns >= 1.11.0` — **validated** by the Makefile (target
->   `.aardvark-check`), which aborts with a clear message if it is missing or too
->   old.
-> - `nftables` (the `nft` binary), `netavark >= 1.11.0` and `passt` — used by
->   Podman to build the `--internal` network. A missing `nft` binary causes
->   `netavark: nftables error: unable to execute nft` at startup.
+> - `netavark >= 1.11.0` as Podman's network backend and `aardvark-dns >= 1.11.0`
+>   — **validated** by the Makefile (targets `.netavark-check` and
+>   `.aardvark-check`), which aborts with a clear message if the backend is not
+>   netavark or either one is missing or too old.
+> - `nftables` (the `nft` binary) and `passt` — used by Podman to build the
+>   `--internal` network. The Makefile does **not** check them beforehand: a
+>   missing `nft` binary causes `netavark: nftables error: unable to execute nft`
+>   when the egress network is created, and a missing `passt` makes Podman fail
+>   with an error naming `pasta` when it starts the containers.
 >
 > Podman Machine (macOS) ships with them. On Debian, run
 > `apt install aardvark-dns netavark nftables passt`. To disable egress

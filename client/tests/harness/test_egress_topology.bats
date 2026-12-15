@@ -148,6 +148,75 @@ EOF
     assert_contains "$output" "Podman older than 4.6.0"
 }
 
+# The --internal DNS behaviour also needs Netavark >= 1.11.0: aardvark-dns
+# alone is not enough, so up-proxy also checks the netavark backend and version.
+@test "up-proxy includes the netavark backend and version check with minimum 1.11.0" {
+    run make -n up-proxy WORKER_ENV=/dev/null WORKER_PUBKEY=/dev/null ORCH_HOST=orch.example
+    [ "$status" -eq 0 ]
+    assert_contains "$output" "{{.Host.NetworkBackend}}"
+    assert_contains "$output" "{{.Host.NetworkBackendInfo.Version}}"
+    assert_contains "$output" "netavark version not detected"
+}
+
+# A podman stub that answers only the `podman info` queries of the egress
+# preconditions, to run the real recipe of .aardvark-check (and its
+# .netavark-check prerequisite) without a real podman.
+info_stub() {
+    cat > "$TMPENV/podman" <<EOF
+#!/bin/sh
+case "\$*" in
+    *NetworkBackendInfo.DNS.Version*) echo "$3" ;;
+    *NetworkBackendInfo.Version*) echo "$2" ;;
+    *NetworkBackend*) echo "$1" ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod +x "$TMPENV/podman"
+}
+
+@test "real: an old netavark fails the egress preconditions even with a current aardvark-dns" {
+    info_stub netavark "netavark 1.10.2" "aardvark-dns 1.12.0"
+    run make -s PODMAN="$TMPENV/podman" .aardvark-check
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "netavark 1.10.2 < 1.11.0"
+}
+
+@test "real: a non-netavark backend fails the egress preconditions" {
+    info_stub cni "" ""
+    run make -s PODMAN="$TMPENV/podman" .aardvark-check
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "network backend is 'cni', not netavark"
+    assert_contains "$output" "podman system reset"
+}
+
+@test "real: a failing podman info names the cause instead of the backend" {
+    podman_stub
+    run make -s PODMAN="$TMPENV/podman" .aardvark-check
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "network backend is 'unknown', not netavark"
+    assert_contains "$output" "podman machine start"
+}
+
+@test "real: a current netavark still fails on an old aardvark-dns" {
+    info_stub netavark "netavark 1.12.0" "aardvark-dns 1.10.0"
+    run make -s PODMAN="$TMPENV/podman" .aardvark-check
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "aardvark-dns 1.10.0 < 1.11.0"
+}
+
+@test "real: a missing netavark version fails the egress preconditions" {
+    info_stub netavark "" "aardvark-dns 1.12.0"
+    run make -s PODMAN="$TMPENV/podman" .aardvark-check
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "netavark version not detected"
+}
+
+@test "real: netavark and aardvark-dns at the minimum pass the egress preconditions" {
+    info_stub netavark "netavark 1.11.0" "aardvark-dns 1.11.0"
+    run make -s PODMAN="$TMPENV/podman" .aardvark-check
+    [ "$status" -eq 0 ]
+}
+
 @test "up-client EGRESS_ISOLATION=1 N=2 suffixes the proxy and the egress volume per worker" {
     run make -n up-client EGRESS_ISOLATION=1 N=2 WORKER_ENV=/dev/null WORKER_PUBKEY=/dev/null ORCH_HOST=orch.example
     [ "$status" -eq 0 ]

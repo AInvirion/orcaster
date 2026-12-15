@@ -92,8 +92,15 @@ S
     cat > "$T/bin/podman" <<'P'
 #!/usr/bin/env bash
 echo "podman $*" >> "$CALLS"
-# up-proxy's `.aardvark-check` reads the DNS version from `podman info`.
-if [ "${1:-}" = "info" ]; then echo "aardvark-dns-99.0.0"; fi
+# up-proxy's `.netavark-check` and `.aardvark-check` read the network backend,
+# its version and the DNS version from `podman info`.
+if [ "${1:-}" = "info" ]; then
+    case "$*" in
+        *NetworkBackendInfo.DNS.Version*) echo "aardvark-dns-99.0.0" ;;
+        *NetworkBackendInfo.Version*) echo "netavark 99.0.0" ;;
+        *NetworkBackend*) echo "netavark" ;;
+    esac
+fi
 if [ "${1:-}" = "container" ] && [ "${2:-}" = "exists" ]; then
     case " ${EXISTING_CONTAINERS:-} " in *" ${3:-} "*) exit 0 ;; *) exit 1 ;; esac
 fi
