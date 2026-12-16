@@ -7,6 +7,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Dependencies
+
+- orcaster CLI: golang.org/x/sys 0.50.0 -> 0.51.0 and golang.org/x/term
+  0.48.0 -> 0.49.0, with their THIRD_PARTY entries updated.
+
 ## [2.0.12] - 2026-12-15
 
 ### Fixed

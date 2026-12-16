@@ -173,7 +173,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------
 golang.org/x/term
-  Version:    v0.48.0
+  Version:    v0.49.0
   Upstream:   https://go.googlesource.com/term
               (source mirror: https://github.com/golang/term)
   Licence:    BSD-3-Clause (SPDX: BSD-3-Clause)
@@ -234,7 +234,7 @@ shall terminate as of the date such litigation is filed.
 
 ------------------------------------------------------------------------
 golang.org/x/sys
-  Version:    v0.50.0
+  Version:    v0.51.0
   Upstream:   https://go.googlesource.com/sys
               (source mirror: https://github.com/golang/sys)
   Licence:    BSD-3-Clause (SPDX: BSD-3-Clause)
