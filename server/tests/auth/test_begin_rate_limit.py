@@ -11,6 +11,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from orcaster_server.auth import rate_limit as rate_limit_module
 from orcaster_server.auth.config import AuthConfig
 from orcaster_server.auth.rate_limit import (
     MAX_TRACKED_CLIENTS,
@@ -1282,3 +1283,62 @@ def test_auth_config_rejects_invalid_rate_settings():
     ):
         with pytest.raises(ValueError):
             AuthConfig(rp_id="localhost", rp_name="T", origin="https://localhost", **kwargs)
+
+
+def test_auth_config_and_limiter_share_the_rate_bound_check(monkeypatch):
+    seen = []
+    original = rate_limit_module.require_int_at_least
+
+    def spy(name, value, minimum):
+        seen.append((name, minimum))
+        original(name, value, minimum)
+
+    monkeypatch.setattr(rate_limit_module, "require_int_at_least", spy)
+    AuthConfig(rp_id="localhost", rp_name="T", origin="https://localhost")
+    BeginRateLimiter(30, 10, group_per_minute=300, group_burst=100)
+    assert ("AuthConfig.begin_rate_per_minute", 0) in seen
+    assert ("AuthConfig.begin_rate_burst", 1) in seen
+    assert ("AuthConfig.begin_group_rate_per_minute", 0) in seen
+    assert ("AuthConfig.begin_group_burst", 1) in seen
+    assert ("per_minute", 0) in seen
+    assert ("burst", 1) in seen
+    assert ("group_per_minute", 0) in seen
+    assert ("group_burst", 1) in seen
+
+
+def test_auth_config_and_limiter_report_the_same_bound_error():
+    with pytest.raises(ValueError) as from_config:
+        AuthConfig(rp_id="localhost", rp_name="T", origin="https://localhost", begin_rate_burst=0)
+    with pytest.raises(ValueError) as from_limiter:
+        BeginRateLimiter(30, 0)
+    assert str(from_config.value) == "AuthConfig.begin_rate_burst must be an integer >= 1, got 0"
+    assert str(from_limiter.value) == "burst must be an integer >= 1, got 0"
+
+
+@pytest.mark.parametrize("max_clients", [0, -1, 1.5, True])
+def test_begin_rate_limiter_rejects_max_clients_below_one(max_clients):
+    with pytest.raises(ValueError, match="max_clients"):
+        BeginRateLimiter(30, 10, max_clients=max_clients)
+
+
+def test_begin_rate_limiter_accepts_max_clients_of_one():
+    limiter = BeginRateLimiter(30, 1, clock=FakeClock(), max_clients=1)
+    assert limiter.check("198.51.100.1") is None
+
+
+@pytest.mark.parametrize("interval", [0, 0.0, -1, -0.5, float("nan"), float("inf"), True, "60"])
+def test_bounded_warning_rejects_non_positive_interval(interval):
+    with pytest.raises(ValueError, match="interval"):
+        BoundedWarning(logging.getLogger("t.interval"), "rejected %d", interval=interval)
+
+
+@pytest.mark.parametrize("interval", [0, -1.0, float("nan")])
+def test_keyed_bounded_warning_rejects_non_positive_interval(interval):
+    with pytest.raises(ValueError, match="interval"):
+        _keyed(FakeClock(), interval=interval)
+
+
+@pytest.mark.parametrize("interval", [0.01, 1, 60.0])
+def test_bounded_warnings_accept_positive_interval(interval):
+    BoundedWarning(logging.getLogger("t.interval"), "rejected %d", interval=interval)
+    _keyed(FakeClock(), interval=interval)

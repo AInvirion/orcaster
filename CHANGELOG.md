@@ -19,6 +19,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
   failed cleanup together with the original failure; the 0061 test creates its
   task through the app instead of a hand-written insert.
 
+- Server auth: `AuthConfig` and the passkey rate limiter now share one check
+  for the rate and burst bounds, so both report the same error. The limiter
+  also rejects `max_clients` below 1, and its bounded warnings reject an
+  `interval` that is not a finite number above 0.
+
 ### Dependencies
 
 - orcaster CLI: golang.org/x/sys 0.50.0 -> 0.51.0 and golang.org/x/term

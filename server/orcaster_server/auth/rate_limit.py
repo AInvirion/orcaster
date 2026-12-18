@@ -148,6 +148,39 @@ class _BucketSet:
         return bucket
 
 
+def require_int_at_least(name: str, value: object, minimum: int) -> None:
+    """Raise `ValueError` unless `value` is an `int` (not a `bool`) `>= minimum`."""
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}")
+
+
+def check_rate_settings(
+    per_minute: object,
+    burst: object,
+    group_per_minute: object,
+    group_burst: object,
+    *,
+    names: tuple[str, str, str, str] = ("per_minute", "burst", "group_per_minute", "group_burst"),
+) -> None:
+    """Bounds shared by `AuthConfig` and `BeginRateLimiter.configure`: rates
+    are integers `>= 0` (0 disables the level) and bursts integers `>= 1`.
+    `names` labels each value in the error message."""
+    for name, value, minimum in zip(
+        names, (per_minute, burst, group_per_minute, group_burst), (0, 1, 0, 1), strict=True
+    ):
+        require_int_at_least(name, value, minimum)
+
+
+def _require_positive_interval(interval: object) -> None:
+    if (
+        not isinstance(interval, int | float)
+        or isinstance(interval, bool)
+        or not math.isfinite(interval)
+        or interval <= 0
+    ):
+        raise ValueError(f"interval must be a finite number > 0, got {interval!r}")
+
+
 def _wait_seconds(bucket: _Bucket, rate: float) -> int:
     """Whole seconds (>= 1) until `bucket` has a token."""
     # Rounding absorbs floating-point error (e.g. 7.999999999 -> 8,
@@ -180,6 +213,7 @@ class BeginRateLimiter:
         clock: Callable[[], float] = time.monotonic,
         max_clients: int = MAX_TRACKED_CLIENTS,
     ) -> None:
+        require_int_at_least("max_clients", max_clients, 1)
         self.group_per_minute = 0
         self.group_burst = 1
         self.configure(per_minute, burst, group_per_minute, group_burst)
@@ -204,21 +238,14 @@ class BeginRateLimiter:
     ) -> None:
         """Omitted per-network level parameters keep their value.
 
-        Same rules as `AuthConfig`: rates are integers `>= 0` (0 disables the
-        level) and bursts integers `>= 1`. An invalid value raises `ValueError`
-        and leaves the limiter unchanged."""
+        Same rules as `AuthConfig` (`check_rate_settings`): rates are integers
+        `>= 0` (0 disables the level) and bursts integers `>= 1`. An invalid
+        value raises `ValueError` and leaves the limiter unchanged."""
         if group_per_minute is None:
             group_per_minute = self.group_per_minute
         if group_burst is None:
             group_burst = self.group_burst
-        for name, value, minimum in (
-            ("per_minute", per_minute, 0),
-            ("burst", burst, 1),
-            ("group_per_minute", group_per_minute, 0),
-            ("group_burst", group_burst, 1),
-        ):
-            if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
-                raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}")
+        check_rate_settings(per_minute, burst, group_per_minute, group_burst)
         self.per_minute = per_minute
         self.burst = burst
         self._rate = per_minute / 60.0
@@ -291,6 +318,7 @@ class BoundedWarning:
         clock: Callable[[], float] = time.monotonic,
         args: tuple[object, ...] = (),
     ) -> None:
+        _require_positive_interval(interval)
         self._logger = logger
         self._template = template
         self._interval = interval
@@ -385,8 +413,8 @@ class KeyedBoundedWarning:
         max_keys: int = 1024,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        if not isinstance(max_keys, int) or isinstance(max_keys, bool) or max_keys < 1:
-            raise ValueError(f"max_keys must be an integer >= 1, got {max_keys!r}")
+        require_int_at_least("max_keys", max_keys, 1)
+        _require_positive_interval(interval)
         self._logger = logger
         self._template = template
         self._interval = interval
