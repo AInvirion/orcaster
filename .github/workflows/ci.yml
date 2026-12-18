@@ -358,10 +358,30 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Pinned ShellCheck (#168): the version on ubuntu-latest changes with the
+      # runner image, and diagnostics differ between releases. The sha256 is the
+      # asset digest of the upstream release.
+      - name: Install ShellCheck v0.12.0
+        env:
+          SHELLCHECK_VERSION: v0.12.0
+          SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+        run: |
+          dir="$RUNNER_TEMP/shellcheck"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/shellcheck.tar.xz" \
+            "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "${SHELLCHECK_SHA256}  $dir/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$dir/shellcheck.tar.xz" -C "$dir" --strip-components=1 "shellcheck-${SHELLCHECK_VERSION}/shellcheck"
+          echo "$dir" >> "$GITHUB_PATH"
+
       - name: ShellCheck setup scripts
         # Keep style findings enabled for SC2006 in the Caddyfile heredoc.
         run: |
           shellcheck --version
+          if [ "$(command -v shellcheck)" != "$RUNNER_TEMP/shellcheck/shellcheck" ]; then
+            echo "shellcheck resolves to $(command -v shellcheck), not the pinned release" >&2
+            exit 1
+          fi
           shellcheck -x -P SCRIPTDIR --severity=style setup-scripts/debian13/*.sh setup-scripts/debian13-worker/*.sh
           # Self-check (#45): a backtick in the unquoted Caddyfile heredoc must
           # fail this step. If it does not, the check above is too weak.

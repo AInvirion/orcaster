@@ -7,6 +7,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Changed
+
+- CI: the bats job now installs a pinned ShellCheck release (v0.12.0) checked
+  by sha256, instead of the version shipped with the runner image.
+
 ### Dependencies
 
 - orcaster CLI: golang.org/x/sys 0.50.0 -> 0.51.0 and golang.org/x/term
