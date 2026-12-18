@@ -209,12 +209,17 @@ async def test_member_action_and_mint_wait_for_a_paused_acceptance(
     )
 
 
-async def _wait_until_blocked() -> None:
-    """Return once a backend waits for a lock; fail after `WAIT` seconds."""
+async def _wait_until_blocked_on_workspace(holder_pid: int) -> None:
+    """Return once a backend other than `holder_pid` waits on a `workspaces` row
+    lock (a tuple lock in `pg_locks`); fail after `WAIT` seconds."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + WAIT
-    while not await _scalar("SELECT count(*) FROM pg_locks WHERE NOT granted"):
-        assert loop.time() < deadline, "the acceptance must wait for the offboarding"
+    while not await _scalar(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'tuple' "
+        "AND relation = 'workspaces'::regclass AND pid <> :p",
+        p=holder_pid,
+    ):
+        assert loop.time() < deadline, "the acceptance must wait on the workspace row"
         await asyncio.sleep(0.05)
 
 
@@ -228,10 +233,11 @@ async def test_acceptance_waiting_on_an_offboarding_of_the_issuer_is_410(app_cli
     users = await _scalar("SELECT count(*) FROM users")
 
     async with _sm()() as offboard:
+        offboard_pid = await backend_pid(offboard)
         change = await _offboard(offboard, action, ws, issuer, actor)
         assert change.revoked_invitations == 1
         accept = asyncio.create_task(request)
-        await _wait_until_blocked()
+        await _wait_until_blocked_on_workspace(offboard_pid)
         assert not accept.done()
         await offboard.commit()
     res = await asyncio.wait_for(accept, timeout=WAIT)
