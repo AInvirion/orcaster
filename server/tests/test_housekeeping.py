@@ -288,7 +288,10 @@ async def test_expire_assigned_checks_each_affected_task_once(caplog) -> None:
         "limit": housekeeping._RECOVER_EXPIRED_MAX_TASKS,
     }
     assert conn.execute.await_args_list[3].args[1] == {"task_id": 1, "workspace_id": DEFAULT_WS}
-    assert caplog.messages == ["housekeeping: closed 1 all-available tasks after execution expiry"]
+    assert caplog.messages == [
+        "housekeeping: closed 1 all-available tasks after execution expiry "
+        "(1 expired in this pass, 0 recovered from earlier passes)"
+    ]
 
 
 async def _insert_all_available_task(
@@ -374,11 +377,11 @@ async def _expire_pass(db_url: str) -> int:
 
 @pytest.mark.asyncio
 async def test_expire_assigned_bounds_recovery_and_later_passes_drain_it(
-    app_client, migrated_db_url: str, monkeypatch
+    app_client, migrated_db_url: str, monkeypatch, caplog
 ) -> None:
     # Tasks left open by a previous version (expired row already committed) are
-    # recovered at most `_RECOVER_EXPIRED_MAX_TASKS` per pass; the tasks this
-    # pass expires are closed in the same pass whatever the bound.
+    # recovered at most `_RECOVER_EXPIRED_MAX_TASKS` per pass, newest first; the
+    # tasks this pass expires are closed in the same pass whatever the bound.
     monkeypatch.setattr(housekeeping, "_RECOVER_EXPIRED_MAX_TASKS", 2)
     done = await _insert_worker(migrated_db_url, hostname="rb-done")
     late = await _insert_worker(migrated_db_url, hostname="rb-late")
@@ -395,12 +398,26 @@ async def test_expire_assigned_bounds_recovery_and_later_passes_drain_it(
         for _ in range(3)
     ]
 
-    assert await _expire_pass(migrated_db_url) == 3
+    with caplog.at_level("INFO", logger=housekeeping.__name__):
+        assert await _expire_pass(migrated_db_url) == 3
     states = [(await _task_state(migrated_db_url, t))[0] for t in stuck + fresh]
-    assert states == ["failed", "failed", "dispatching"] + ["failed"] * 3
+    assert states == ["dispatching", "failed", "failed"] + ["failed"] * 3
+    assert caplog.messages == [
+        "housekeeping: closed 5 all-available tasks after execution expiry "
+        "(3 expired in this pass, 2 recovered from earlier passes)",
+        "housekeeping: the recovery batch of open all-available tasks after "
+        "execution expiry is full (2 tasks); a backlog may remain for later passes",
+    ]
 
-    assert await _expire_pass(migrated_db_url) == 0
-    assert await _task_state(migrated_db_url, stuck[2]) == ("failed", None)
+    caplog.clear()
+    with caplog.at_level("INFO", logger=housekeeping.__name__):
+        assert await _expire_pass(migrated_db_url) == 0
+    assert await _task_state(migrated_db_url, stuck[0]) == ("failed", None)
+    # The batch was not full: no backlog message.
+    assert caplog.messages == [
+        "housekeeping: closed 1 all-available tasks after execution expiry "
+        "(0 expired in this pass, 1 recovered from earlier passes)"
+    ]
 
 
 @pytest.mark.asyncio
@@ -438,6 +455,7 @@ async def test_expire_assigned_recovery_bound_does_not_count_locked_tasks(
     app_client, migrated_db_url: str, monkeypatch
 ) -> None:
     # A task skipped by `SKIP LOCKED` must not use a slot of the recovery bound.
+    # The newest task is locked, since recovery takes the newest first.
     monkeypatch.setattr(housekeeping, "_RECOVER_EXPIRED_MAX_TASKS", 2)
     done = await _insert_worker(migrated_db_url, hostname="lb-done")
     late = await _insert_worker(migrated_db_url, hostname="lb-late")
@@ -451,11 +469,11 @@ async def test_expire_assigned_recovery_bound_does_not_count_locked_tasks(
     try:
         async with holder.begin() as conn:
             await conn.execute(
-                text("SELECT 1 FROM tasks WHERE id = :t FOR UPDATE"), {"t": stuck[0]}
+                text("SELECT 1 FROM tasks WHERE id = :t FOR UPDATE"), {"t": stuck[2]}
             )
             await asyncio.wait_for(_expire_pass(migrated_db_url), timeout=10)
             states = [(await _task_state(migrated_db_url, t))[0] for t in stuck]
-            assert states == ["dispatching", "failed", "failed"]
+            assert states == ["failed", "failed", "dispatching"]
     finally:
         await holder.dispose()
 
@@ -508,6 +526,38 @@ async def test_expire_assigned_ignores_expired_rows_of_an_older_epoch(
 
     assert await _expire_pass(migrated_db_url) == (1 if current_epoch == "assigned" else 0)
     assert await _task_state(migrated_db_url, task_id) == ("dispatching", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_epoch", ["empty", "assigned"])
+async def test_expire_assigned_candidate_sets_exclude_older_epoch_expiries(
+    app_client, migrated_db_url: str, current_epoch: str
+) -> None:
+    # The close check would keep such a task open anyway, since it counts only
+    # the current epoch: assert the candidate sets themselves, so the task is
+    # never locked for an expired row of an older epoch.
+    done = await _insert_worker(migrated_db_url, hostname="cs-done")
+    late = await _insert_worker(migrated_db_url, hostname="cs-late")
+    if current_epoch == "empty":
+        executions = [(done, "completed", 0, None), (late, "expired", 0, None)]
+    else:
+        executions = [(late, "expired", 0, None), (done, "running", 1, None)]
+    task_id = await _insert_all_available_task(migrated_db_url, executions, snapshot_epoch=1)
+
+    engine = create_async_engine(migrated_db_url)
+    try:
+        async with engine.connect() as conn:
+            fresh = await conn.execute(
+                housekeeping._LOCK_EXPIRED_TASKS_SQL, {"expired_task_ids": [task_id]}
+            )
+            assert fresh.all() == []
+            recovered = await conn.execute(
+                housekeeping._LOCK_RECOVERABLE_TASKS_SQL,
+                {"expired_task_ids": [], "limit": 10},
+            )
+            assert recovered.all() == []
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

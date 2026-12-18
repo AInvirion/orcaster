@@ -44,10 +44,12 @@ import contextlib
 import logging
 import time
 from collections import Counter
+from collections.abc import Sequence
 from datetime import datetime, timedelta
+from typing import Any
 
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy import Row, text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from orcaster_server import storage
 from orcaster_server.config import Settings
@@ -302,8 +304,14 @@ _COUNT_HELD_ASSIGNED_SQL = text(
 #
 # Fresh: the tasks whose rows THIS pass expired, checked in the same transaction
 # as the expiry, so a concurrent completion cannot leave them open. This set is
-# NOT capped: it holds every task whose rows this pass expired (large after an
-# outage, when many assignments time out at once).
+# NOT capped on purpose. The task locks last only until the commit of the
+# expiry `UPDATE` above, which already holds the row locks of every execution it
+# expired, and most fresh tasks close in this pass, which writes their task row
+# anyway. They are taken with `SKIP LOCKED`, so the pass never waits for them. A
+# cap here alone would only leave the uncapped tasks open until the recovery
+# statement of a later pass. Bounding the locks of a large expiry after an
+# outage would mean capping the expiry `UPDATE` itself, which also delays the
+# expiry of the remaining overdue assignments.
 _EXPIRED_IN_CURRENT_EPOCH = """
     EXISTS (
         SELECT 1 FROM task_executions e
@@ -328,6 +336,10 @@ _LOCK_EXPIRED_TASKS_SQL = text(
 # or missed by a concurrent `/complete` in an earlier pass, whose
 # current snapshot has an expired row and no active one. Every candidate closes,
 # so the `LIMIT` bounds the locks held per pass and later passes drain the rest.
+# Newest first: a large old backlog (after an upgrade) must not delay the close
+# of a recent task left open by a concurrent operation. The exclusion of this
+# pass's fresh set is an anti-join on `unnest`, not `<> ALL`, which would scan
+# the whole array for each candidate.
 _RECOVER_EXPIRED_MAX_TASKS = 100
 _LOCK_RECOVERABLE_TASKS_SQL = text(
     f"""
@@ -335,14 +347,17 @@ _LOCK_RECOVERABLE_TASKS_SQL = text(
       FROM tasks t
      WHERE t.target_mode = 'all_available'
        AND t.status = 'dispatching'
-       AND t.id <> ALL(CAST(:expired_task_ids AS bigint[]))
+       AND NOT EXISTS (
+            SELECT 1 FROM unnest(CAST(:expired_task_ids AS bigint[])) AS fresh(id)
+             WHERE fresh.id = t.id
+       )
        AND {_EXPIRED_IN_CURRENT_EPOCH}
        AND NOT EXISTS (
             SELECT 1 FROM task_executions e
              WHERE e.task_id = t.id AND e.snapshot_epoch = t.snapshot_epoch
                AND e.status IN {sql_status_set(ACTIVE_EXECUTION_STATUSES)}
        )
-     ORDER BY t.id
+     ORDER BY t.id DESC
      LIMIT :limit
      FOR NO KEY UPDATE OF t SKIP LOCKED
     """
@@ -522,8 +537,18 @@ async def _count_held_assigned(engine: AsyncEngine) -> int:
         return int(result.scalar_one())
 
 
-async def _expire_assigned(engine: AsyncEngine, *, in_grace: bool) -> int:
+async def _close_locked_tasks(conn: AsyncConnection, tasks: Sequence[Row[Any]]) -> int:
     closed = 0
+    for task_id, workspace_id in tasks:
+        result = await conn.execute(
+            _SQL_MAYBE_CLOSE_TASK, {"task_id": task_id, "workspace_id": workspace_id}
+        )
+        if result.scalar_one_or_none() in ("completed", "failed"):
+            closed += 1
+    return closed
+
+
+async def _expire_assigned(engine: AsyncEngine, *, in_grace: bool) -> int:
     async with engine.begin() as conn:
         result = await conn.execute(_EXPIRE_ASSIGNED_SQL, {"in_grace": in_grace})
         expired_task_ids = result.scalars().all()
@@ -535,14 +560,22 @@ async def _expire_assigned(engine: AsyncEngine, *, in_grace: bool) -> int:
                 {"expired_task_ids": task_ids, "limit": _RECOVER_EXPIRED_MAX_TASKS},
             )
         ).all()
-        for task_id, workspace_id in [*fresh, *recovered]:
-            result = await conn.execute(
-                _SQL_MAYBE_CLOSE_TASK, {"task_id": task_id, "workspace_id": workspace_id}
-            )
-            if result.scalar_one_or_none() in ("completed", "failed"):
-                closed += 1
-    if closed:
-        logger.info("housekeeping: closed %d all-available tasks after execution expiry", closed)
+        closed_fresh = await _close_locked_tasks(conn, fresh)
+        closed_recovered = await _close_locked_tasks(conn, recovered)
+    if closed_fresh or closed_recovered:
+        logger.info(
+            "housekeeping: closed %d all-available tasks after execution expiry "
+            "(%d expired in this pass, %d recovered from earlier passes)",
+            closed_fresh + closed_recovered,
+            closed_fresh,
+            closed_recovered,
+        )
+    if len(recovered) >= _RECOVER_EXPIRED_MAX_TASKS:
+        logger.info(
+            "housekeeping: the recovery batch of open all-available tasks after "
+            "execution expiry is full (%d tasks); a backlog may remain for later passes",
+            len(recovered),
+        )
     return len(expired_task_ids)
 
 

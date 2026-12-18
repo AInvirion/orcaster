@@ -31,6 +31,15 @@ This project versions the system as a whole (server + client + CLI) under a sing
 - CI: the bats job now installs a pinned ShellCheck release (v0.12.0) checked
   by sha256, instead of the version shipped with the runner image.
 
+- Server housekeeping: the close check after execution expiry recovers open
+  `all-available` tasks newest first, so an old backlog does not delay a recent
+  task. The log line now shows the tasks closed in this pass and the recovered
+  ones separately, and a new line reports when the recovery batch is full and a
+  backlog may remain. The recovery query excludes this pass's tasks with an
+  anti-join, and a test asserts that an expired row of an older snapshot epoch
+  does not make a task a candidate. The set of tasks expired in a pass stays
+  uncapped; the code comment states why (#225).
+
 - Server tests: the task insert audit labels each site by its enclosing
   function or assignment instead of its line, and fails on any `INSERT INTO`
   whose table name is built at run time. The 0056 migration test detects the
