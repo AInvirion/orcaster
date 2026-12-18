@@ -13,6 +13,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from orcaster_server.auth.rate_limit import check_rate_settings, require_int_at_least
+
 if TYPE_CHECKING:
     from fastapi import Request
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -96,15 +98,16 @@ class AuthConfig:
     def __post_init__(self) -> None:
         # Without this, 0 or a negative value silently degraded to "one pending per
         # kind" and each begin invalidated the previous one. Explicit > implicit.
-        cap = self.challenge_max_pending
-        if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
-            raise ValueError(f"AuthConfig.challenge_max_pending must be an int >= 1, got {cap!r}")
-        for name, minimum in (
-            ("begin_rate_per_minute", 0),
-            ("begin_rate_burst", 1),
-            ("begin_group_rate_per_minute", 0),
-            ("begin_group_burst", 1),
-        ):
-            value = getattr(self, name)
-            if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
-                raise ValueError(f"AuthConfig.{name} must be an int >= {minimum}, got {value!r}")
+        require_int_at_least("AuthConfig.challenge_max_pending", self.challenge_max_pending, 1)
+        check_rate_settings(
+            self.begin_rate_per_minute,
+            self.begin_rate_burst,
+            self.begin_group_rate_per_minute,
+            self.begin_group_burst,
+            names=(
+                "AuthConfig.begin_rate_per_minute",
+                "AuthConfig.begin_rate_burst",
+                "AuthConfig.begin_group_rate_per_minute",
+                "AuthConfig.begin_group_burst",
+            ),
+        )
