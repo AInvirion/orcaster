@@ -10,7 +10,7 @@ from orcaster_server.auth.service.passkey import (
     complete_registration,
 )
 from tests.auth.passkey_helpers import CFG, attestation_to_json, to_soft_create_options
-from tests.soft_webauthn_device import SoftWebauthnDevice
+from tests.soft_webauthn_device import EDDSA, ES256, RS256, SoftWebauthnDevice
 
 # Credential public keys that "none" attestation accepts but py_webauthn can
 # never use to verify a login. The marker detects a leak of the key into the log.
@@ -25,6 +25,13 @@ _UNUSABLE_KEYS = {
     "ec2_with_eddsa_alg": cbor2.dumps(
         {1: 2, 3: -8, -1: 1, -2: _P256_GX, -3: _P256_GY, -4: _KEY_MARKER}
     ),
+}
+# Exception class `_check_public_key_usable` raises for each key above; the
+# registration WARNING names it.
+_UNUSABLE_KEY_ERRORS = {
+    "unknown_curve": "UnsupportedEC2Curve",
+    "off_curve_point": "ValueError",
+    "ec2_with_eddsa_alg": "UnsupportedAlgorithm",
 }
 
 
@@ -49,27 +56,34 @@ async def _make_user(db_session) -> str:
 
 
 @pytest.mark.asyncio
-async def test_full_registration_persists_credential(db_session):
+@pytest.mark.parametrize("alg", [ES256, EDDSA, RS256])
+async def test_full_registration_persists_credential(db_session, caplog, alg):
+    # Every algorithm offered in pubKeyCredParams must pass
+    # `_check_public_key_usable`, not only ES256.
     uid = await _make_user(db_session)
     options_json, challenge_id = await begin_registration(
         db_session, CFG, user_id=uid, user_name="Ada"
     )
     await db_session.commit()
 
-    device = SoftWebauthnDevice()
+    device = SoftWebauthnDevice(alg)
     options = json.loads(options_json)
     attestation = device.create({"publicKey": to_soft_create_options(options)}, CFG.origin)
 
-    cred = await complete_registration(
-        db_session,
-        CFG,
-        challenge_id=challenge_id,
-        user_id=uid,
-        response=attestation_to_json(attestation),
-        label="MacBook",
-    )
+    with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
+        cred = await complete_registration(
+            db_session,
+            CFG,
+            challenge_id=challenge_id,
+            user_id=uid,
+            response=attestation_to_json(attestation),
+            label="MacBook",
+        )
     await db_session.commit()
     assert cred is not None
+    assert [r for r in caplog.records if r.name == "orcaster_server.auth.service.passkey"] == []
+    stored_alg = cbor2.loads(cred.public_key_cose)[3]
+    assert stored_alg == alg
 
     count = (
         await db_session.execute(
@@ -112,6 +126,7 @@ async def test_registration_rejects_unusable_public_key(db_session, caplog, vari
     assert len(records) == 1
     assert records[0].levelno == logging.WARNING
     assert "cannot verify assertions" in records[0].getMessage()
+    assert records[0].getMessage().endswith(f": {_UNUSABLE_KEY_ERRORS[variant]}")
     assert _KEY_MARKER.decode() not in caplog.text
     count = await db_session.execute(text("SELECT count(*) FROM passkey_credentials"))
     assert count.scalar_one() == 0
