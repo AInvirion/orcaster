@@ -6,7 +6,6 @@ import cbor2
 import pytest
 import webauthn
 from sqlalchemy import text
-from webauthn.helpers.exceptions import InvalidBackupFlags
 
 from orcaster_server.auth.config import AuthConfig
 from orcaster_server.auth.service.passkey import (
@@ -21,7 +20,14 @@ from tests.auth.passkey_helpers import (
     register,
     to_soft_get_options,
 )
-from tests.soft_webauthn_device import SoftWebauthnDevice
+from tests.soft_webauthn_device import (
+    EDDSA,
+    ES256,
+    FLAG_BACKUP_STATE,
+    FLAG_USER_PRESENT,
+    RS256,
+    SoftWebauthnDevice,
+)
 
 
 def _app_config() -> AuthConfig:
@@ -32,8 +38,9 @@ def _app_config() -> AuthConfig:
 
 
 @pytest.mark.asyncio
-async def test_authentication_returns_user_id(db_session):
-    device = SoftWebauthnDevice()
+@pytest.mark.parametrize("alg", [ES256, EDDSA, RS256])
+async def test_authentication_returns_user_id(db_session, alg):
+    device = SoftWebauthnDevice(alg)
     uid = await register(db_session, device, CFG)
 
     opts_json, cid = await begin_authentication(db_session, CFG)
@@ -328,21 +335,49 @@ async def test_login_complete_unusable_stored_key_is_401(
 
 
 @pytest.mark.asyncio
-async def test_invalid_backup_flags_is_a_client_warning(db_session, caplog, monkeypatch):
+async def test_invalid_backup_flags_is_a_client_warning(db_session, caplog):
     # The backup flags come from the signed authenticator data the client
-    # sent: a client failure, WARNING as any other rejected assertion.
+    # sent: a client failure, WARNING as any other rejected assertion. The
+    # assertion is real and correctly signed; only its flags claim a backup
+    # state without backup eligibility, so py_webauthn itself raises
+    # `InvalidBackupFlags`, a `WebAuthnException` other than
+    # `InvalidAuthenticationResponse`.
     device = SoftWebauthnDevice()
     await register(db_session, device, CFG)
+    device.assertion_flags = FLAG_USER_PRESENT | FLAG_BACKUP_STATE
     cid, _, response = await assertion_for(db_session, device, CFG.origin, CFG)
 
-    def bad_flags(**_kwargs):
-        raise InvalidBackupFlags("backup state set without backup eligibility")
-
-    monkeypatch.setattr(webauthn, "verify_authentication_response", bad_flags)
     with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
         result = await complete_authentication(db_session, CFG, challenge_id=cid, response=response)
 
     assert result is None
+    records = _passkey_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert "assertion rejected" in records[0].getMessage()
+    assert "InvalidBackupFlags" in records[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_login_complete_invalid_backup_flags_is_401(app_client, db_session, caplog):
+    # Same real assertion over HTTP: the generic 401, no session, one WARNING.
+    device = SoftWebauthnDevice()
+    await register(db_session, device, _app_config())
+    device.assertion_flags = FLAG_USER_PRESENT | FLAG_BACKUP_STATE
+
+    begin = await app_client.post("/auth/login/begin")
+    assert begin.status_code == 200
+    cid = begin.cookies["webauthn_challenge"]
+    from orcaster_server.main import app
+
+    assertion = device.get({"publicKey": to_soft_get_options(begin.json())}, _app_config().origin)
+
+    with caplog.at_level(logging.INFO, logger="orcaster_server.auth.service.passkey"):
+        res = await _post_complete(app, cid, assertion_to_json(assertion).encode())
+
+    assert res.status_code == 401
+    assert res.json() == {"ok": False}
+    assert "session=" not in res.headers.get("set-cookie", "")
     records = _passkey_records(caplog)
     assert len(records) == 1
     assert records[0].levelno == logging.WARNING

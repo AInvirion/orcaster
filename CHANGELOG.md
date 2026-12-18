@@ -24,6 +24,13 @@ This project versions the system as a whole (server + client + CLI) under a sing
   also rejects `max_clients` below 1, and its bounded warnings reject an
   `interval` that is not a finite number above 0.
 
+- Server tests: the software passkey authenticator now also makes Ed25519
+  and RS256 credentials, and registration and login are tested with each.
+  The invalid backup flags test sends a real signed assertion instead of a
+  mocked library error, over the service and over HTTP (generic 401, one
+  WARNING). The unusable registration key test checks the exception class
+  named in the WARNING.
+
 ### Dependencies
 
 - orcaster CLI: golang.org/x/sys 0.50.0 -> 0.51.0 and golang.org/x/term
