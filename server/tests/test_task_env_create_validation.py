@@ -197,24 +197,217 @@ def test_no_orm_task_inserts_bypass_the_audit() -> None:
     assert found == []
 
 
+# A part of a SQL string only known at run time (an f-string field or a
+# non-literal operand of `+`).
+_DYNAMIC = "\x00"
+_TASK_INSERT = re.compile(r'\bINSERT\s+INTO\s+(?:"?\w+"?\s*\.\s*)?"?tasks\b', re.IGNORECASE)
+# `INSERT INTO` whose table name is built at run time, in whole or in part: an
+# f-string field, a concatenated variable, or a `.format()` / `%` placeholder.
+_DYNAMIC_INSERT = re.compile(
+    r'\bINSERT\s+INTO\s*(?:"?\w+"?\s*\.\s*)?"?(?:$|\w*[{%' + _DYNAMIC + "])",
+    re.IGNORECASE,
+)
+
+
+def _render_sql(node: ast.AST, dynamic: list[ast.AST] | None = None) -> str | None:
+    """The text of a string expression, with run-time parts as `_DYNAMIC`.
+
+    Covers literals, f-strings and `+` / `%` chains; None if `node` holds no
+    string literal. The run-time sub-expressions are appended to `dynamic`, so
+    the caller can still search them for SQL of their own.
+    """
+    if dynamic is None:
+        dynamic = []
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.JoinedStr):
+        dynamic.extend(part for part in node.values if not isinstance(part, ast.Constant))
+        return "".join(
+            part.value if isinstance(part, ast.Constant) else _DYNAMIC for part in node.values
+        )
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        nested: list[ast.AST] = []
+        left, right = _render_sql(node.left, nested), _render_sql(node.right, nested)
+        if left is None and right is None:
+            return None
+        dynamic.extend(nested)
+        dynamic.extend(
+            side for side, text in ((node.left, left), (node.right, right)) if text is None
+        )
+        return (_DYNAMIC if left is None else left) + (_DYNAMIC if right is None else right)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        nested = []
+        left = _render_sql(node.left, nested)
+        if left is None:
+            return None
+        dynamic.extend(nested)
+        dynamic.append(node.right)
+        return left
+    return None
+
+
+class _SqlStrings(ast.NodeVisitor):
+    """Collects `(label, text)` for every string expression of a module.
+
+    The label is the qualified name of the nearest enclosing class or function,
+    or the assigned name for a module-level assignment, so it does not depend
+    on line numbers.
+    """
+
+    def __init__(self) -> None:
+        self.scope: list[str] = []
+        self.found: list[tuple[str, str]] = []
+
+    def _label(self) -> str:
+        return ".".join(self.scope) or "<module>"
+
+    def _scoped(self, name: str, node: ast.AST) -> None:
+        self.scope.append(name)
+        self.generic_visit(node)
+        self.scope.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._scoped(node.name, node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._scoped(node.name, node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._scoped(node.name, node)
+
+    def _visit_assign(self, node: ast.Assign | ast.AnnAssign, targets: list[ast.expr]) -> None:
+        names = [t.id for t in targets if isinstance(t, ast.Name)]
+        if self.scope or len(names) != 1 or len(targets) != 1:
+            self.generic_visit(node)
+            return
+        self._scoped(names[0], node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self._visit_assign(node, node.targets)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self._visit_assign(node, [node.target])
+
+    def _visit_string(self, node: ast.expr) -> None:
+        dynamic: list[ast.AST] = []
+        rendered = _render_sql(node, dynamic)
+        if rendered is None:
+            self.generic_visit(node)
+            return
+        self.found.append((self._label(), rendered))
+        for part in dynamic:
+            self.visit(part)
+
+    visit_Constant = _visit_string
+    visit_JoinedStr = _visit_string
+    visit_BinOp = _visit_string
+
+
+def _sql_strings(source: str) -> list[tuple[str, str]]:
+    visitor = _SqlStrings()
+    visitor.visit(ast.parse(source))
+    return visitor.found
+
+
+def _task_insert_sites(source: str) -> list[str]:
+    return [
+        label
+        for label, sql in _sql_strings(source)
+        for _ in _TASK_INSERT.finditer(sql.replace(_DYNAMIC, " "))
+    ]
+
+
+def _dynamic_insert_sites(source: str) -> list[str]:
+    return [label for label, sql in _sql_strings(source) if _DYNAMIC_INSERT.search(sql)]
+
+
+def _package_sources() -> list[tuple[str, str]]:
+    package = REPO_ROOT / "server" / "orcaster_server"
+    return [
+        (path.relative_to(package).as_posix(), path.read_text(encoding="utf-8"))
+        for path in sorted(package.rglob("*.py"))
+    ]
+
+
+def test_insert_site_labels_do_not_depend_on_lines() -> None:
+    """Nested and async functions are labelled by name, not by line."""
+    source = (
+        "async def outer():\n"
+        "    def inner():\n"
+        "        return 'INSERT INTO tasks (a) VALUES (1)'\n"
+        "class Repo:\n"
+        "    async def add(self):\n"
+        "        await run('INSERT INTO public.tasks (a) VALUES (1)')\n"
+        "run('INSERT INTO tasks DEFAULT VALUES')\n"
+        "_SQL: str = 'INSERT INTO \"tasks\" (a) VALUES (1)'\n"
+    )
+    expected = ["outer.inner", "Repo.add", "<module>", "_SQL"]
+    assert _task_insert_sites(source) == expected
+    assert _task_insert_sites("\n\n\n# moved\n" + source) == expected
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "'INSERT INTO ' + table",
+        "'INSERT INTO ' + TABLE + ' (a) VALUES (1)'",
+        "f'INSERT INTO {TABLE} (a) VALUES (1)'",
+        "f'INSERT INTO public.{TABLE} (a) VALUES (1)'",
+        "'INSERT INTO {} (a) VALUES (1)'.format(TABLE)",
+        "'INSERT INTO %s (a) VALUES (1)' % TABLE",
+        "text('insert into ' + name)",
+        "f'INSERT INTO tasks_{suffix} (a) VALUES (1)'",
+        "'INSERT INTO t' + suffix + ' (a) VALUES (1)'",
+    ],
+)
+def test_dynamic_insert_target_is_flagged(expression: str) -> None:
+    assert _dynamic_insert_sites(f"def build():\n    return {expression}\n") == ["build"]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "'INSERT INTO ' + 'tasks (a) VALUES (1)'",
+        "f'INSERT INTO tasks (a) VALUES ({value})'",
+        "'INSERT INTO workers (a) VALUES (%s)' % value",
+    ],
+)
+def test_literal_insert_target_is_not_dynamic(expression: str) -> None:
+    source = f"def build():\n    return {expression}\n"
+    assert _dynamic_insert_sites(source) == []
+    if "tasks" in expression:
+        assert _task_insert_sites(source) == ["build"]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "'%s' % run('INSERT INTO tasks (a) VALUES (1)')",
+        "'x' + text('INSERT INTO tasks (a) VALUES (1)')",
+        "f\"{run('INSERT INTO tasks (a) VALUES (1)')}\"",
+        "'%s' % (prefix + 'INSERT INTO tasks (a) VALUES (1)')",
+    ],
+)
+def test_insert_nested_in_a_run_time_part_is_found(expression: str) -> None:
+    """SQL inside a non-literal operand or an f-string field is still audited."""
+    assert _task_insert_sites(f"def build():\n    return {expression}\n") == ["build"]
+
+
+def test_no_insert_has_a_dynamic_table_name() -> None:
+    """A run-time table name could target `tasks` without the audit below seeing it."""
+    found = [
+        (path, label)
+        for path, source in _package_sources()
+        for label in _dynamic_insert_sites(source)
+    ]
+    assert found == []
+
+
 def test_task_insert_sites_have_audited_task_env_validation() -> None:
     """Review the validation path whenever a task insert is added or moved."""
-    package = REPO_ROOT / "server" / "orcaster_server"
-    insert = re.compile(r'\bINSERT\s+INTO\s+(?:"?\w+"?\s*\.\s*)?"?tasks\b', re.IGNORECASE)
-    sites = []
-    for path in package.rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for statement in tree.body:
-            for node in ast.walk(statement):
-                if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
-                    continue
-                for _ in insert.finditer(node.value):
-                    match statement:
-                        case ast.Assign(targets=[ast.Name(id=name)]) | ast.FunctionDef(name=name):
-                            site = name
-                        case _:
-                            site = f"line {node.lineno}"
-                    sites.append((path.relative_to(package).as_posix(), site))
+    sites = [
+        (path, label) for path, source in _package_sources() for label in _task_insert_sites(source)
+    ]
 
     assert sorted(sites) == sorted(
         [

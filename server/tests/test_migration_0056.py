@@ -8,10 +8,13 @@ while a new audit action exists, and the ORM model mirror.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import os
 import re
 import subprocess
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -27,6 +30,12 @@ _LITERAL_RE = re.compile(r"'([a-z_]+)'")
 _NEW_ACTIONS = {"set_task_secret", "delete_task_secret", "deliver_task_secrets"}
 _REV = "0056_task_secrets"
 _ROW_PREFIX = "mig0056-"
+# A refused CHECK, as Postgres reports it: SQLSTATE 23514 or its server message.
+# The driver's exception class name is not used, so a driver change or another
+# error wrapper does not hide a correct refusal.
+_CHECK_VIOLATION_MARKERS = ("23514", "is violated by some row")
+# Never turned into a test failure by the cleanup below.
+_INTERRUPTS = (KeyboardInterrupt, SystemExit, asyncio.CancelledError)
 
 # The `admin_actions` CHECK sets in force at 0055, written out here instead of
 # imported from the migration: a value missing from the migration's copy must
@@ -233,6 +242,142 @@ _INSERT_ROW = (
 )
 
 
+def _refused_by_check(output: str) -> bool:
+    return any(marker in output for marker in _CHECK_VIOLATION_MARKERS)
+
+
+async def _restore_head(url: str) -> list[str]:
+    """Drop this test's audit rows and upgrade to head; return what failed."""
+    problems = []
+    try:
+        await _execute(
+            url, "DELETE FROM admin_actions WHERE target_id LIKE :p", {"p": _ROW_PREFIX + "%"}
+        )
+    except Exception as exc:
+        problems.append(f"deleting the {_ROW_PREFIX}* audit rows failed: {exc!r}")
+    try:
+        up = _alembic(["upgrade", "head"], url)
+    except Exception as exc:
+        problems.append(f"running alembic upgrade head failed: {exc!r}")
+    else:
+        if up.returncode != 0:
+            problems.append(f"alembic upgrade head failed:\n{up.stdout}\n{up.stderr}")
+    return problems
+
+
+@asynccontextmanager
+async def _leaves_db_at_head(url: str) -> AsyncIterator[None]:
+    """Leave no audit rows that would block another downgrade, and the DB at head.
+
+    A failed cleanup is reported together with the body's own failure, if any,
+    instead of replacing it. An interrupt or a cancellation still propagates as
+    is, so the run stops as asked.
+    """
+    failure: BaseException | None = None
+    try:
+        yield
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        problems = await _restore_head(url)
+        if problems and not isinstance(failure, _INTERRUPTS):
+            report = "cleanup failed, the DB may be left below head:\n" + "\n".join(problems)
+            if failure is not None:
+                report = f"test failed: {failure!r}\n{report}"
+            pytest.fail(report)
+
+
+def test_check_refusal_is_matched_without_the_driver_class_name() -> None:
+    server_message = (
+        'check constraint "admin_actions_action_check" of relation "admin_actions" '
+        "is violated by some row"
+    )
+    assert _refused_by_check(f"DBAPIError: {server_message}")
+    assert _refused_by_check("ERROR: SQLSTATE 23514")
+    assert not _refused_by_check("CheckViolationError: something else")
+
+
+@pytest.mark.asyncio
+async def test_cleanup_failure_reports_the_original_failure_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _no_op(*_args: object) -> None:
+        return None
+
+    monkeypatch.setitem(globals(), "_execute", _no_op)
+    monkeypatch.setitem(
+        globals(),
+        "_alembic",
+        lambda args, url: subprocess.CompletedProcess(args, 1, "", "UPGRADE-BROKE"),
+    )
+    with pytest.raises(pytest.fail.Exception) as both:
+        async with _leaves_db_at_head("unused"):
+            raise AssertionError("BODY-BROKE")
+    assert "BODY-BROKE" in str(both.value)
+    assert "UPGRADE-BROKE" in str(both.value)
+
+    with pytest.raises(pytest.fail.Exception) as cleanup_only:
+        async with _leaves_db_at_head("unused"):
+            pass
+    assert "UPGRADE-BROKE" in str(cleanup_only.value)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_that_raises_still_reports_the_original_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _no_op(*_args: object) -> None:
+        return None
+
+    def _alembic_raises(args: list[str], url: str) -> subprocess.CompletedProcess:
+        raise OSError("ALEMBIC-MISSING")
+
+    monkeypatch.setitem(globals(), "_execute", _no_op)
+    monkeypatch.setitem(globals(), "_alembic", _alembic_raises)
+    with pytest.raises(pytest.fail.Exception) as both:
+        async with _leaves_db_at_head("unused"):
+            raise AssertionError("BODY-BROKE")
+    assert "BODY-BROKE" in str(both.value)
+    assert "ALEMBIC-MISSING" in str(both.value)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_failure_does_not_hide_an_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _no_op(*_args: object) -> None:
+        return None
+
+    monkeypatch.setitem(globals(), "_execute", _no_op)
+    monkeypatch.setitem(
+        globals(),
+        "_alembic",
+        lambda args, url: subprocess.CompletedProcess(args, 1, "", "UPGRADE-BROKE"),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        async with _leaves_db_at_head("unused"):
+            raise asyncio.CancelledError
+
+
+@pytest.mark.asyncio
+async def test_successful_cleanup_keeps_the_original_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _no_op(*_args: object) -> None:
+        return None
+
+    monkeypatch.setitem(globals(), "_execute", _no_op)
+    monkeypatch.setitem(
+        globals(),
+        "_alembic",
+        lambda args, url: subprocess.CompletedProcess(args, 0, "", ""),
+    )
+    with pytest.raises(AssertionError, match="BODY-BROKE"):
+        async with _leaves_db_at_head("unused"):
+            raise AssertionError("BODY-BROKE")
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("clean_db_for_downgrade")
 async def test_migration_0056_keeps_old_audit_rows_and_refuses_lossy_downgrade(
@@ -241,7 +386,7 @@ async def test_migration_0056_keeps_old_audit_rows_and_refuses_lossy_downgrade(
     """Rows audited before 0056 survive the CHECK swap; the downgrade refuses
     to drop `deliver_task_secrets` audit rows and leaves the DB untouched."""
     url = migrated_db_url
-    try:
+    async with _leaves_db_at_head(url):
         down = _alembic(["downgrade", _PREV], url)
         assert down.returncode == 0, down.stderr
         # The fixed lists above are the real 0055 sets, so every old value is covered.
@@ -282,7 +427,7 @@ async def test_migration_0056_keeps_old_audit_rows_and_refuses_lossy_downgrade(
         blocked = _alembic(["downgrade", _PREV], url)
         combined = blocked.stdout + blocked.stderr
         assert blocked.returncode != 0, f"downgrade should have been refused:\n{combined}"
-        assert "CheckViolation" in combined, combined
+        assert _refused_by_check(combined), combined
         assert "admin_actions_action_check" in combined, combined
 
         # env.py runs the chain in one transaction: nothing was rolled back halfway.
@@ -291,13 +436,6 @@ async def test_migration_0056_keeps_old_audit_rows_and_refuses_lossy_downgrade(
         assert await _check_values(url, "admin_actions_action_check") >= _NEW_ACTIONS
         assert "task_secret" in await _check_values(url, "admin_actions_target_kind_check")
         assert await _test_rows(url) == [*seeded, ("deliver_task_secrets", "task")]
-    finally:
-        # Leave no audit rows that would block another downgrade, and the DB at head.
-        await _execute(
-            url, "DELETE FROM admin_actions WHERE target_id LIKE :p", {"p": _ROW_PREFIX + "%"}
-        )
-        up = _alembic(["upgrade", "head"], url)
-        assert up.returncode == 0, up.stderr
 
 
 def test_model_declares_task_secrets() -> None:

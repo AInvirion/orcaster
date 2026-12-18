@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from httpx import AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -80,7 +81,9 @@ async def test_migration_0061_up_and_down(migrated_db_url: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("clean_db_for_downgrade")
-async def test_worker_assigned_idx_serves_the_yield_max(migrated_db_url: str) -> None:
+async def test_worker_assigned_idx_serves_the_yield_max(
+    migrated_db_url: str, authed_admin_client: AsyncClient
+) -> None:
     """The index can answer the yield's per-worker `max(assigned_at)` by itself.
 
     Checked from the catalog, not from `EXPLAIN`: with close costs the planner
@@ -91,6 +94,14 @@ async def test_worker_assigned_idx_serves_the_yield_max(migrated_db_url: str) ->
     it must return.
     """
     url = migrated_db_url
+    # The task comes from the app's own creation route, so this test does not
+    # pin the columns `tasks` requires: a later NOT NULL column cannot break it
+    # for a reason unrelated to the index.
+    created = await authed_admin_client.post(
+        "/admin/tasks", json={"target": "1", "payload": {"commands": ["echo hi"]}}
+    )
+    assert created.status_code == 200, created.text
+    task_id = int(created.json()["task_id"])
     engine = create_async_engine(url)
     try:
         async with engine.begin() as conn:
@@ -134,15 +145,6 @@ async def test_worker_assigned_idx_serves_the_yield_max(migrated_db_url: str) ->
                 ).scalar_one()
                 for n in range(2)
             ]
-            task_id = (
-                await conn.execute(
-                    text(
-                        "INSERT INTO tasks (workspace_id, signature) "
-                        "VALUES (:ws, '\\x00'::bytea) RETURNING id"
-                    ),
-                    {"ws": DEFAULT_WORKSPACE_ID},
-                )
-            ).scalar_one()
             # Worker 0: three executions out of order; worker 1: a later one
             # that must not leak into worker 0's max.
             for worker, attempt, assigned in (
