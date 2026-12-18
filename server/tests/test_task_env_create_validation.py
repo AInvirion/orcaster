@@ -201,33 +201,48 @@ def test_no_orm_task_inserts_bypass_the_audit() -> None:
 # non-literal operand of `+`).
 _DYNAMIC = "\x00"
 _TASK_INSERT = re.compile(r'\bINSERT\s+INTO\s+(?:"?\w+"?\s*\.\s*)?"?tasks\b', re.IGNORECASE)
-# `INSERT INTO` whose table name is built at run time: an f-string field, a
-# concatenated variable, or a `.format()` / `%` placeholder.
+# `INSERT INTO` whose table name is built at run time, in whole or in part: an
+# f-string field, a concatenated variable, or a `.format()` / `%` placeholder.
 _DYNAMIC_INSERT = re.compile(
-    r'\bINSERT\s+INTO\s*(?:"?\w+"?\s*\.\s*)?"?(?:$|[{%' + _DYNAMIC + "])",
+    r'\bINSERT\s+INTO\s*(?:"?\w+"?\s*\.\s*)?"?(?:$|\w*[{%' + _DYNAMIC + "])",
     re.IGNORECASE,
 )
 
 
-def _render_sql(node: ast.AST) -> str | None:
+def _render_sql(node: ast.AST, dynamic: list[ast.AST] | None = None) -> str | None:
     """The text of a string expression, with run-time parts as `_DYNAMIC`.
 
     Covers literals, f-strings and `+` / `%` chains; None if `node` holds no
-    string literal.
+    string literal. The run-time sub-expressions are appended to `dynamic`, so
+    the caller can still search them for SQL of their own.
     """
+    if dynamic is None:
+        dynamic = []
     if isinstance(node, ast.Constant):
         return node.value if isinstance(node.value, str) else None
     if isinstance(node, ast.JoinedStr):
+        dynamic.extend(part for part in node.values if not isinstance(part, ast.Constant))
         return "".join(
             part.value if isinstance(part, ast.Constant) else _DYNAMIC for part in node.values
         )
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left, right = _render_sql(node.left), _render_sql(node.right)
+        nested: list[ast.AST] = []
+        left, right = _render_sql(node.left, nested), _render_sql(node.right, nested)
         if left is None and right is None:
             return None
+        dynamic.extend(nested)
+        dynamic.extend(
+            side for side, text in ((node.left, left), (node.right, right)) if text is None
+        )
         return (_DYNAMIC if left is None else left) + (_DYNAMIC if right is None else right)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
-        return _render_sql(node.left)
+        nested = []
+        left = _render_sql(node.left, nested)
+        if left is None:
+            return None
+        dynamic.extend(nested)
+        dynamic.append(node.right)
+        return left
     return None
 
 
@@ -274,11 +289,14 @@ class _SqlStrings(ast.NodeVisitor):
         self._visit_assign(node, [node.target])
 
     def _visit_string(self, node: ast.expr) -> None:
-        rendered = _render_sql(node)
+        dynamic: list[ast.AST] = []
+        rendered = _render_sql(node, dynamic)
         if rendered is None:
             self.generic_visit(node)
-        else:
-            self.found.append((self._label(), rendered))
+            return
+        self.found.append((self._label(), rendered))
+        for part in dynamic:
+            self.visit(part)
 
     visit_Constant = _visit_string
     visit_JoinedStr = _visit_string
@@ -338,6 +356,8 @@ def test_insert_site_labels_do_not_depend_on_lines() -> None:
         "'INSERT INTO {} (a) VALUES (1)'.format(TABLE)",
         "'INSERT INTO %s (a) VALUES (1)' % TABLE",
         "text('insert into ' + name)",
+        "f'INSERT INTO tasks_{suffix} (a) VALUES (1)'",
+        "'INSERT INTO t' + suffix + ' (a) VALUES (1)'",
     ],
 )
 def test_dynamic_insert_target_is_flagged(expression: str) -> None:
@@ -357,6 +377,20 @@ def test_literal_insert_target_is_not_dynamic(expression: str) -> None:
     assert _dynamic_insert_sites(source) == []
     if "tasks" in expression:
         assert _task_insert_sites(source) == ["build"]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "'%s' % run('INSERT INTO tasks (a) VALUES (1)')",
+        "'x' + text('INSERT INTO tasks (a) VALUES (1)')",
+        "f\"{run('INSERT INTO tasks (a) VALUES (1)')}\"",
+        "'%s' % (prefix + 'INSERT INTO tasks (a) VALUES (1)')",
+    ],
+)
+def test_insert_nested_in_a_run_time_part_is_found(expression: str) -> None:
+    """SQL inside a non-literal operand or an f-string field is still audited."""
+    assert _task_insert_sites(f"def build():\n    return {expression}\n") == ["build"]
 
 
 def test_no_insert_has_a_dynamic_table_name() -> None:

@@ -8,6 +8,7 @@ while a new audit action exists, and the ORM model mirror.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import os
 import re
@@ -33,6 +34,8 @@ _ROW_PREFIX = "mig0056-"
 # The driver's exception class name is not used, so a driver change or another
 # error wrapper does not hide a correct refusal.
 _CHECK_VIOLATION_MARKERS = ("23514", "is violated by some row")
+# Never turned into a test failure by the cleanup below.
+_INTERRUPTS = (KeyboardInterrupt, SystemExit, asyncio.CancelledError)
 
 # The `admin_actions` CHECK sets in force at 0055, written out here instead of
 # imported from the migration: a value missing from the migration's copy must
@@ -252,9 +255,13 @@ async def _restore_head(url: str) -> list[str]:
         )
     except Exception as exc:
         problems.append(f"deleting the {_ROW_PREFIX}* audit rows failed: {exc!r}")
-    up = _alembic(["upgrade", "head"], url)
-    if up.returncode != 0:
-        problems.append(f"alembic upgrade head failed:\n{up.stdout}\n{up.stderr}")
+    try:
+        up = _alembic(["upgrade", "head"], url)
+    except Exception as exc:
+        problems.append(f"running alembic upgrade head failed: {exc!r}")
+    else:
+        if up.returncode != 0:
+            problems.append(f"alembic upgrade head failed:\n{up.stdout}\n{up.stderr}")
     return problems
 
 
@@ -263,7 +270,8 @@ async def _leaves_db_at_head(url: str) -> AsyncIterator[None]:
     """Leave no audit rows that would block another downgrade, and the DB at head.
 
     A failed cleanup is reported together with the body's own failure, if any,
-    instead of replacing it.
+    instead of replacing it. An interrupt or a cancellation still propagates as
+    is, so the run stops as asked.
     """
     failure: BaseException | None = None
     try:
@@ -273,7 +281,7 @@ async def _leaves_db_at_head(url: str) -> AsyncIterator[None]:
         raise
     finally:
         problems = await _restore_head(url)
-        if problems:
+        if problems and not isinstance(failure, _INTERRUPTS):
             report = "cleanup failed, the DB may be left below head:\n" + "\n".join(problems)
             if failure is not None:
                 report = f"test failed: {failure!r}\n{report}"
@@ -313,6 +321,43 @@ async def test_cleanup_failure_reports_the_original_failure_too(
         async with _leaves_db_at_head("unused"):
             pass
     assert "UPGRADE-BROKE" in str(cleanup_only.value)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_that_raises_still_reports_the_original_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _no_op(*_args: object) -> None:
+        return None
+
+    def _alembic_raises(args: list[str], url: str) -> subprocess.CompletedProcess:
+        raise OSError("ALEMBIC-MISSING")
+
+    monkeypatch.setitem(globals(), "_execute", _no_op)
+    monkeypatch.setitem(globals(), "_alembic", _alembic_raises)
+    with pytest.raises(pytest.fail.Exception) as both:
+        async with _leaves_db_at_head("unused"):
+            raise AssertionError("BODY-BROKE")
+    assert "BODY-BROKE" in str(both.value)
+    assert "ALEMBIC-MISSING" in str(both.value)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_failure_does_not_hide_an_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _no_op(*_args: object) -> None:
+        return None
+
+    monkeypatch.setitem(globals(), "_execute", _no_op)
+    monkeypatch.setitem(
+        globals(),
+        "_alembic",
+        lambda args, url: subprocess.CompletedProcess(args, 1, "", "UPGRADE-BROKE"),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        async with _leaves_db_at_head("unused"):
+            raise asyncio.CancelledError
 
 
 @pytest.mark.asyncio
