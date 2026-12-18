@@ -28,6 +28,7 @@ from orcaster_server.config import (
     Settings,
     canonical_origin,
     canonical_rp_id,
+    webauthn_rp_id_is_ip_address,
     webauthn_rp_id_mismatch,
 )
 
@@ -247,6 +248,82 @@ def test_webauthn_rp_id_refused_at_load(monkeypatch, value: str) -> None:
     with pytest.raises(ValidationError) as excinfo:
         Settings()
     assert "WEBAUTHN_RP_ID" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # ASCII values that are no host name get the IDNA checks too (#226).
+        "a b.com",
+        "-a.com",
+        "a.-b.com",
+        "a-.com",
+        "xn--.com",
+        "a!b.com",
+        "a" * 64 + ".com",
+        "a_b.example.com",
+        "xn--a.com",
+        ".".join(["a" * 63] * 4) + ".com",
+    ],
+)
+def test_webauthn_rp_id_ascii_non_host_name_refused_at_load(monkeypatch, value: str) -> None:
+    """The startup error names the variable, the value and the reason."""
+    monkeypatch.setenv("WEBAUTHN_RP_ID", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()
+    message = str(excinfo.value)
+    assert "WEBAUTHN_RP_ID" in message
+    assert "not a valid host name" in message
+    assert repr(value) in message
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("localhost", "localhost"),
+        ("ORCASTER.example.com.", "orcaster.example.com"),
+        ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+        ("a" * 63 + ".com", "a" * 63 + ".com"),
+        ("a-b.example.com", "a-b.example.com"),
+        # Hyphens in the 3rd and 4th position of a non-`xn--` label: real hosts
+        # (`r3---sn-...`) that browsers accept, so they must keep starting.
+        ("r3---sn-abc.example.com", "r3---sn-abc.example.com"),
+        ("ab--c.com", "ab--c.com"),
+    ],
+)
+def test_webauthn_rp_id_ascii_host_names_still_accepted(
+    monkeypatch, value: str, expected: str
+) -> None:
+    monkeypatch.setenv("WEBAUTHN_RP_ID", value)
+    assert Settings().webauthn_rp_id == expected
+
+
+@pytest.mark.parametrize("value", ["1.2.3.4", "127.0.0.1"])
+def test_ip_address_rp_id_is_reported_but_starts(monkeypatch, value: str) -> None:
+    """An IP address is a startup WARNING that names the reason, never a startup error."""
+    monkeypatch.setenv("WEBAUTHN_RP_ID", value)
+    monkeypatch.setenv("WEBAUTHN_ORIGIN", f"http://{value}:8000")
+    s = Settings()
+    assert s.webauthn_rp_id == value
+    problem = webauthn_rp_id_is_ip_address(s.webauthn_rp_id)
+    assert problem is not None
+    assert "WEBAUTHN_RP_ID" in problem and "IP address" in problem
+
+
+@pytest.mark.parametrize("value", ["127.1", "0x7f.0.0.1", "1.2.3.04", "999.1.1.1", "a.123"])
+def test_rp_id_ending_in_a_number_is_reported(value: str) -> None:
+    """Browsers read a host whose last label is a number as an IPv4 address."""
+    assert canonical_rp_id(value) == value
+    problem = webauthn_rp_id_is_ip_address(value)
+    assert problem is not None
+    assert "IP address" in problem
+
+
+@pytest.mark.parametrize(
+    "value", ["localhost", "orcaster.example.com", "1.2.3.example", "a.0xz", "123.example"]
+)
+def test_domain_rp_id_is_not_reported_as_ip_address(value: str) -> None:
+    assert webauthn_rp_id_is_ip_address(value) is None
 
 
 @pytest.mark.parametrize(

@@ -1,3 +1,5 @@
+import ipaddress
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -47,7 +49,9 @@ def canonical_rp_id(value: str) -> str:
     hash of this value. Browsers work with the ASCII form of the domain, so a
     Unicode RP ID would never match: it is converted like the `WEBAUTHN_ORIGIN`
     host (see `_ascii_host`) and lowercased. A value with a scheme, port, path or
-    credentials never worked as an RP ID and is refused at startup.
+    credentials never worked as an RP ID and is refused at startup, and so is a
+    value that is not a valid host name, ASCII or not. An IP address passes here;
+    startup warns about it (see `webauthn_rp_id_is_ip_address`).
     """
     raw = value
     rp_id = value.strip().rstrip(".").lower()
@@ -66,7 +70,72 @@ def canonical_rp_id(value: str) -> str:
     # `.example.com` is no domain and can never match a browser's RP ID.
     if "" in rp_id.split("."):
         raise _bad_rp_id(raw, "empty label")
+    # Host name rules (#226): characters other than letters, digits and hyphens
+    # (`a b.com`), a label that starts or ends with a hyphen (`-a.com`), an invalid
+    # punycode label (`xn--.com`) or a label longer than 63 characters can never
+    # match a browser's RP ID.
+    problem = _host_name_problem(rp_id)
+    if problem:
+        raise _bad_rp_id(raw, f"not a valid host name: {problem}")
     return rp_id
+
+
+# A letters-digits-hyphens label, as browsers accept it in a host. Unlike the
+# IDNA label rules it allows hyphens in the 3rd and 4th position (`r3---sn`):
+# such hosts exist and browsers use them.
+_LDH_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+
+
+def _host_name_problem(host: str) -> str | None:
+    """Why the lowercase ASCII `host` is not a valid host name, or None if it is.
+
+    An `xn--` label must be valid punycode of a valid IDNA label, the same check as
+    for a Unicode value; any other label must be letters, digits and hyphens,
+    without a hyphen at the start or end.
+    """
+    if len(host) > 253:
+        return "longer than 253 characters"
+    for label in host.split("."):
+        if len(label) > 63:
+            return f"label {label[:20]!r}... is longer than 63 characters"
+        if label.startswith("xn--"):
+            try:
+                idna.encode(label)
+            except (idna.IDNAError, UnicodeError) as exc:
+                return f"label {label!r} is not valid punycode ({exc})"
+        elif not _LDH_LABEL.fullmatch(label):
+            return (
+                f"label {label!r} must have only letters, digits and hyphens, and "
+                "not start or end with a hyphen"
+            )
+    return None
+
+
+def webauthn_rp_id_is_ip_address(rp_id: str) -> str | None:
+    """Why an IP address RP ID breaks passkeys, or None if `rp_id` is a domain.
+
+    A value whose last label is a number counts as an IP address, like browsers.
+
+    Browsers accept only a domain as an RP ID, so passkey registration and login
+    fail with an IP address. This is a warning and not a startup error, like
+    `webauthn_rp_id_mismatch`: the server still serves workers and the API.
+    `rp_id` is expected in canonical form (an IPv6 address is already refused by
+    `canonical_rp_id` because of its `:`).
+    """
+    # A browser reads a host whose last label is a number (`127.1`, `0x7f.0.0.1`,
+    # `1.2.3.04`) as an IPv4 address too, or refuses it when it is out of range.
+    last = rp_id.rsplit(".", 1)[-1]
+    ends_in_number = last.isdigit() or bool(re.fullmatch(r"0x[0-9a-f]*", last))
+    try:
+        ipaddress.ip_address(rp_id)
+    except ValueError:
+        if not ends_in_number:
+            return None
+    return (
+        f"WEBAUTHN_RP_ID={rp_id!r} is an IP address or ends in a number, which "
+        "browsers read as one: browsers accept only a domain as relying party ID "
+        "and will refuse passkey registration and login"
+    )
 
 
 def webauthn_rp_id_mismatch(rp_id: str, origin: str) -> str | None:
