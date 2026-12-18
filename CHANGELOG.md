@@ -12,6 +12,13 @@ This project versions the system as a whole (server + client + CLI) under a sing
 - CI: the bats job now installs a pinned ShellCheck release (v0.12.0) checked
   by sha256, instead of the version shipped with the runner image.
 
+- Server tests: the task insert audit labels each site by its enclosing
+  function or assignment instead of its line, and fails on any `INSERT INTO`
+  whose table name is built at run time. The 0056 migration test detects the
+  refused downgrade by SQLSTATE 23514 or the Postgres message, and reports a
+  failed cleanup together with the original failure; the 0061 test creates its
+  task through the app instead of a hand-written insert.
+
 ### Dependencies
 
 - orcaster CLI: golang.org/x/sys 0.50.0 -> 0.51.0 and golang.org/x/term
