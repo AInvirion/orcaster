@@ -19,6 +19,15 @@ This project versions the system as a whole (server + client + CLI) under a sing
   disable a workspace with SQL and that `workspaces` must be updated before
   `invitations`, the lock order of invitation acceptance (#226, #138).
 
+- Server tests: the invitation acceptance helpers (register begin, attestation,
+  join, the pause inside the acceptance transaction and the row lock probe) live
+  in a shared test module, so no test module imports a private helper from
+  another. New tests pause a join and a `register/complete` inside their
+  transaction while the issuer is removed, disabled or demoted and a PAT or an
+  invitation is minted on the same workspace: all of them finish without a
+  deadlock and the offboarding finds the invitation accepted. When the
+  offboarding lands first, the acceptance answers 410 (#227, #137).
+
 - CI: the bats job now installs a pinned ShellCheck release (v0.12.0) checked
   by sha256, instead of the version shipped with the runner image.
 
