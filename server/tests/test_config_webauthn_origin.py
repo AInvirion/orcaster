@@ -261,6 +261,9 @@ def test_webauthn_rp_id_refused_at_load(monkeypatch, value: str) -> None:
         "xn--.com",
         "a!b.com",
         "a" * 64 + ".com",
+        "a_b.example.com",
+        "xn--a.com",
+        ".".join(["a" * 63] * 4) + ".com",
     ],
 )
 def test_webauthn_rp_id_ascii_non_host_name_refused_at_load(monkeypatch, value: str) -> None:
@@ -282,6 +285,10 @@ def test_webauthn_rp_id_ascii_non_host_name_refused_at_load(monkeypatch, value: 
         ("xn--bcher-kva.example", "xn--bcher-kva.example"),
         ("a" * 63 + ".com", "a" * 63 + ".com"),
         ("a-b.example.com", "a-b.example.com"),
+        # Hyphens in the 3rd and 4th position of a non-`xn--` label: real hosts
+        # (`r3---sn-...`) that browsers accept, so they must keep starting.
+        ("r3---sn-abc.example.com", "r3---sn-abc.example.com"),
+        ("ab--c.com", "ab--c.com"),
     ],
 )
 def test_webauthn_rp_id_ascii_host_names_still_accepted(
@@ -303,7 +310,18 @@ def test_ip_address_rp_id_is_reported_but_starts(monkeypatch, value: str) -> Non
     assert "WEBAUTHN_RP_ID" in problem and "IP address" in problem
 
 
-@pytest.mark.parametrize("value", ["localhost", "orcaster.example.com", "1.2.3.example"])
+@pytest.mark.parametrize("value", ["127.1", "0x7f.0.0.1", "1.2.3.04", "999.1.1.1", "a.123"])
+def test_rp_id_ending_in_a_number_is_reported(value: str) -> None:
+    """Browsers read a host whose last label is a number as an IPv4 address."""
+    assert canonical_rp_id(value) == value
+    problem = webauthn_rp_id_is_ip_address(value)
+    assert problem is not None
+    assert "IP address" in problem
+
+
+@pytest.mark.parametrize(
+    "value", ["localhost", "orcaster.example.com", "1.2.3.example", "a.0xz", "123.example"]
+)
 def test_domain_rp_id_is_not_reported_as_ip_address(value: str) -> None:
     assert webauthn_rp_id_is_ip_address(value) is None
 

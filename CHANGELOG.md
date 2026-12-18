@@ -13,8 +13,9 @@ This project versions the system as a whole (server + client + CLI) under a sing
   as a Unicode one, so a value with a space or other invalid character, a
   label that starts or ends with a hyphen, an invalid `xn--` label or a label
   longer than 63 characters stops startup with an error that names the
-  reason. An IP address as `WEBAUTHN_RP_ID` logs a startup warning, because
-  browsers refuse passkeys with it. The user manual now explains how to
+  reason. An IP address as `WEBAUTHN_RP_ID` (or a value whose last label is
+  a number) logs a startup warning, because browsers refuse passkeys with it.
+  The user manual now explains how to
   disable a workspace with SQL and that `workspaces` must be updated before
   `invitations`, the lock order of invitation acceptance (#226, #138).
 
