@@ -7,6 +7,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+## [2.0.13] - 2026-12-18
+
 ### Changed
 
 - Server config: an ASCII `WEBAUTHN_RP_ID` now gets the same host name checks
@@ -63,6 +65,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 - orcaster CLI: golang.org/x/sys 0.50.0 -> 0.51.0 and golang.org/x/term
   0.48.0 -> 0.49.0, with their THIRD_PARTY entries updated.
+- client image: `astral-sh/uv` 0.13.14 -> 0.13.16 (#237).
+- server: `fastapi` 0.165.2 -> 0.168.0 and `idna` 3.15 -> 3.22 (#239).
 
 ## [2.0.12] - 2026-12-15
 
