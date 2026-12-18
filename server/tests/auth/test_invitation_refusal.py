@@ -22,9 +22,16 @@ from orcaster_server.auth.service.invitation import create_invitation, peek_invi
 from orcaster_server.workspaces import service
 from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
 from orcaster_server.workspaces.seam import is_invitation_refused
-from tests.auth.passkey_helpers import attestation_to_json, to_soft_create_options
+from tests.auth.invitation_helpers import (
+    WAIT,
+    attest,
+    backend_pid,
+    pause_on_accepted,
+    post_join,
+    register_begin,
+    wait_for_tuple_lock,
+)
 from tests.conftest import _mint_session_for_workspace
-from tests.soft_webauthn_device import SoftWebauthnDevice
 
 CFG = AuthConfig(rp_id="test", rp_name="Test", origin="http://test")
 
@@ -87,23 +94,6 @@ def _cookie(challenge_id: str, name: str = "Ada") -> str:
     return base64.urlsafe_b64encode(raw).decode()
 
 
-async def _begin(client, token: str):
-    res = await client.post(f"/auth/accept/{token}/register/begin")
-    assert res.status_code == 200, res.text
-    return res
-
-
-async def _attest(client, begin_res) -> tuple[str, str]:
-    """Valid attestation for the `begin_res` challenge; returns (body, cookie)."""
-    from orcaster_server.main import _auth
-
-    device = SoftWebauthnDevice()
-    att = device.create(
-        {"publicKey": to_soft_create_options(begin_res.json())}, _auth.config.origin
-    )
-    return attestation_to_json(att), client.cookies["webauthn_challenge"]
-
-
 class _UserInsertSpy:
     """Count the INSERTs into `users` that reach the DB (even if later rolled back)."""
 
@@ -153,20 +143,6 @@ async def test_hook_refuses_only_invitations_of_a_disabled_workspace(app_client)
 # --- join with a session --------------------------------------------------------
 
 
-async def _post_join(client, token: str, sess: str):
-    from orcaster_server.config import settings
-
-    return await client.post(
-        f"/auth/accept/{token}/join",
-        headers={
-            "HX-Request": "false",
-            "Origin": settings.webauthn_origin,
-            "Cookie": f"session={sess}",
-        },
-        follow_redirects=False,
-    )
-
-
 @pytest.mark.asyncio
 async def test_join_of_a_disabled_workspace_is_410_and_consumes_nothing(app_client):
     sess = await _mint_session_for_workspace(DEFAULT_WORKSPACE_ID)
@@ -175,7 +151,7 @@ async def test_join_of_a_disabled_workspace_is_410_and_consumes_nothing(app_clie
     await _disable(ws)
     members = await _count("workspace_members")
 
-    res = await _post_join(app_client, token, sess)
+    res = await post_join(app_client, token, sess)
 
     assert res.status_code == 410
     assert "no longer valid" in res.text
@@ -189,7 +165,7 @@ async def test_join_of_an_enabled_workspace_still_works(app_client):
     ws = await _workspace()
     token = await _invite({"workspace_id": ws, "role": "member"})
 
-    res = await _post_join(app_client, token, sess)
+    res = await post_join(app_client, token, sess)
 
     assert res.status_code == 303
     assert await _accepted_at(token) is not None
@@ -201,7 +177,7 @@ async def test_join_with_a_non_canonical_id_of_a_disabled_workspace_is_410(app_c
     ws = await _workspace(disabled=True)
     token = await _invite({"workspace_id": "{" + ws + "}", "role": "member"})
 
-    res = await _post_join(app_client, token, sess)
+    res = await post_join(app_client, token, sess)
 
     assert res.status_code == 410
     assert await _accepted_at(token) is None
@@ -227,8 +203,8 @@ async def test_register_complete_of_a_workspace_disabled_after_begin_is_410(
 ):
     ws = await _workspace()
     token = await _invite({"workspace_id": ws, "role": "owner"})
-    begin = await _begin(app_client, token)
-    body, _ = await _attest(app_client, begin)
+    begin = await register_begin(app_client, token)
+    body, _ = await attest(app_client, begin)
     await _disable(ws)
 
     res = await app_client.post(f"/auth/accept/{token}/register/complete", content=body)
@@ -249,8 +225,8 @@ async def test_register_complete_of_an_enabled_workspace_still_creates_the_user(
 ):
     ws = await _workspace()
     token = await _invite({"workspace_id": ws, "role": "owner"})
-    begin = await _begin(app_client, token)
-    body, _ = await _attest(app_client, begin)
+    begin = await register_begin(app_client, token)
+    body, _ = await attest(app_client, begin)
 
     res = await app_client.post(f"/auth/accept/{token}/register/complete", content=body)
 
@@ -288,8 +264,8 @@ async def test_register_complete_of_an_unusable_invitation_is_410_without_insert
 ):
     ws = await _workspace()
     token = await _invite({"workspace_id": ws, "role": "member"})
-    begin = await _begin(app_client, token)
-    body, _ = await _attest(app_client, begin)
+    begin = await register_begin(app_client, token)
+    body, _ = await attest(app_client, begin)
     h = hash_token(token)
     sql = {
         "revoked": "UPDATE invitations SET revoked_at = now() WHERE token_hash = :h",
@@ -318,8 +294,8 @@ async def test_register_complete_with_postgres_infinity_and_negative_infinity(
     # -infinity → 410 expired without creating a user
     ws_dead = await _workspace()
     dead_token = await _invite({"workspace_id": ws_dead, "role": "member"})
-    begin_dead = await _begin(app_client, dead_token)
-    body_dead, _ = await _attest(app_client, begin_dead)
+    begin_dead = await register_begin(app_client, dead_token)
+    body_dead, _ = await attest(app_client, begin_dead)
     async with _sm()() as s:
         await s.execute(
             text(
@@ -340,8 +316,8 @@ async def test_register_complete_with_postgres_infinity_and_negative_infinity(
     # infinity → 200 creates user and consumes invitation
     ws_live = await _workspace()
     live_token = await _invite({"workspace_id": ws_live, "role": "owner"})
-    begin_live = await _begin(app_client, live_token)
-    body_live, _ = await _attest(app_client, begin_live)
+    begin_live = await register_begin(app_client, live_token)
+    body_live, _ = await attest(app_client, begin_live)
     async with _sm()() as s:
         await s.execute(
             text(
@@ -374,8 +350,8 @@ async def test_register_complete_rechecks_the_refusal_after_consuming(
 
     ws = await _workspace()
     token = await _invite({"workspace_id": ws, "role": "owner"})
-    begin = await _begin(app_client, token)
-    body, _ = await _attest(app_client, begin)
+    begin = await register_begin(app_client, token)
+    body, _ = await attest(app_client, begin)
     calls = []
 
     async def refused_on_second_call(db, inv):  # noqa: ARG001
@@ -402,53 +378,6 @@ async def test_register_complete_rechecks_the_refusal_after_consuming(
 
 # --- the workspace row is locked during the acceptance (issue #53) ------------------
 
-WAIT = 5.0
-
-
-async def _backend_pid(s) -> int:
-    return (await s.execute(text("SELECT pg_backend_pid()"))).scalar_one()
-
-
-async def _waiting_tuple_lock(pid: int) -> list[str]:
-    """Relations on which backend `pid` holds a row (tuple) lock while it waits."""
-    async with _sm()() as s:
-        res = await s.execute(
-            text(
-                "SELECT relation::regclass::text FROM pg_locks "
-                "WHERE pid = :p AND locktype = 'tuple'"
-            ),
-            {"p": pid},
-        )
-        return list(res.scalars())
-
-
-async def _wait_for_tuple_lock(pid: int) -> list[str]:
-    """`_waiting_tuple_lock(pid)` once it is not empty, or `[]` after `WAIT` seconds."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + WAIT
-    while True:
-        rels = await _waiting_tuple_lock(pid)
-        if rels or loop.time() > deadline:
-            return rels
-        await asyncio.sleep(0.05)
-
-
-def _pause_on_accepted(monkeypatch):
-    """Pause the acceptance in the host callback, inside its open transaction
-    (after the refusal check, before the membership insert and the commit)."""
-    from orcaster_server.main import _auth
-
-    paused, release = asyncio.Event(), asyncio.Event()
-    real = _auth.config.on_invitation_accepted
-
-    async def accepted_after_release(*args):
-        paused.set()
-        await release.wait()
-        await real(*args)
-
-    monkeypatch.setattr(_auth.config, "on_invitation_accepted", accepted_after_release)
-    return paused, release
-
 
 async def _disable_waits_for(request, paused, release, ws: str):
     """Start `request`; while it is paused, an operator disable must wait for it,
@@ -456,14 +385,14 @@ async def _disable_waits_for(request, paused, release, ws: str):
     accept = asyncio.create_task(request)
     await asyncio.wait_for(paused.wait(), timeout=5)
     async with _sm()() as operator:
-        pid = await _backend_pid(operator)
+        pid = await backend_pid(operator)
         disable = asyncio.create_task(
             operator.execute(
                 text("UPDATE workspaces SET disabled_at = now() WHERE id = :w"), {"w": ws}
             )
         )
         # Poll instead of a fixed sleep: slow CI may take a while to reach the lock.
-        assert await _wait_for_tuple_lock(pid) == ["workspaces"]
+        assert await wait_for_tuple_lock(pid) == ["workspaces"]
         assert not disable.done(), "the disable must wait for the acceptance"
 
         release.set()
@@ -478,9 +407,9 @@ async def _disable_waits_for(request, paused, release, ws: str):
 async def test_register_complete_holds_the_workspace_row_until_its_commit(app_client, monkeypatch):
     ws = await _workspace()
     token = await _invite({"workspace_id": ws, "role": "owner"})
-    begin = await _begin(app_client, token)
-    body, _ = await _attest(app_client, begin)
-    paused, release = _pause_on_accepted(monkeypatch)
+    begin = await register_begin(app_client, token)
+    body, _ = await attest(app_client, begin)
+    paused, release = pause_on_accepted(monkeypatch)
 
     res = await _disable_waits_for(
         app_client.post(f"/auth/accept/{token}/register/complete", content=body),
@@ -503,9 +432,9 @@ async def test_join_holds_the_workspace_row_until_its_commit(app_client, monkeyp
     sess = await _mint_session_for_workspace(DEFAULT_WORKSPACE_ID)
     ws = await _workspace()
     token = await _invite({"workspace_id": ws, "role": "member"})
-    paused, release = _pause_on_accepted(monkeypatch)
+    paused, release = pause_on_accepted(monkeypatch)
 
-    res = await _disable_waits_for(_post_join(app_client, token, sess), paused, release, ws)
+    res = await _disable_waits_for(post_join(app_client, token, sess), paused, release, ws)
 
     assert res.status_code == 303
     assert await _accepted_at(token) is not None
@@ -546,7 +475,7 @@ async def test_join_waits_for_an_open_disable_and_refuses(app_client):
         await operator.execute(
             text("UPDATE workspaces SET disabled_at = now() WHERE id = :w"), {"w": ws}
         )
-        accept = asyncio.create_task(_post_join(app_client, token, sess))
+        accept = asyncio.create_task(post_join(app_client, token, sess))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + WAIT
         while not await _scalar(

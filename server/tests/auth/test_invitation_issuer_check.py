@@ -20,7 +20,7 @@ from orcaster_server.auth.service.invitation import create_invitation
 from orcaster_server.cli import user as user_cli
 from orcaster_server.workspaces import service
 from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
-from tests.auth.test_invitation_refusal import _attest, _begin, _post_join
+from tests.auth.invitation_helpers import attest, post_join, register_begin
 from tests.conftest import _mint_session_for_workspace
 
 CFG = AuthConfig(rp_id="test", rp_name="Test", origin="http://test")
@@ -102,7 +102,7 @@ async def test_join_is_410_when_the_issuer_is_no_longer_an_enabled_owner(app_cli
     token = await _invite(ws, issuer)
     await _exec(_ISSUER_LOSES[loss], w=ws, u=issuer)
 
-    res = await _post_join(app_client, token, sess)
+    res = await post_join(app_client, token, sess)
 
     assert res.status_code == 410
     assert await _accepted_at(token) is None
@@ -125,8 +125,8 @@ async def test_register_is_410_when_the_issuer_is_no_longer_an_enabled_owner(app
 async def test_register_complete_is_410_when_the_issuer_lost_the_role_after_begin(app_client):
     ws, issuer = await _workspace_with_issuer()
     token = await _invite(ws, issuer)
-    begin = await _begin(app_client, token)
-    body, _ = await _attest(app_client, begin)
+    begin = await register_begin(app_client, token)
+    body, _ = await attest(app_client, begin)
     await _exec(_ISSUER_LOSES["demoted"], w=ws, u=issuer)
     users = await _scalar("SELECT count(*) FROM users")
 
@@ -144,7 +144,7 @@ async def test_join_of_an_invitation_from_an_enabled_owner_still_works(app_clien
     ws, issuer = await _workspace_with_issuer()
     token = await _invite(ws, issuer)
 
-    res = await _post_join(app_client, token, sess)
+    res = await post_join(app_client, token, sess)
 
     assert res.status_code == 303
     assert await _accepted_at(token) is not None
@@ -156,7 +156,7 @@ async def test_invitation_without_issuer_is_not_refused(app_client):
     ws, _ = await _workspace_with_issuer()
     token = await _invite(ws, None)
 
-    res = await _post_join(app_client, token, sess)
+    res = await post_join(app_client, token, sess)
 
     assert res.status_code == 303
 
@@ -168,8 +168,8 @@ async def test_global_disable_of_the_issuer_revokes_the_invitation_for_registrat
     """Decision 1 path: the CLI sweep revokes it, so registration reports `revoked`."""
     ws, issuer = await _workspace_with_issuer()
     token = await _invite(ws, issuer)
-    begin = await _begin(app_client, token)
-    body, _ = await _attest(app_client, begin)
+    begin = await register_begin(app_client, token)
+    body, _ = await attest(app_client, begin)
     async with _sm()() as s:
         await user_cli.set_user_lock(s, issuer, disabled=True)
         await s.commit()
