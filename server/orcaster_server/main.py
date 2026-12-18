@@ -41,7 +41,11 @@ from orcaster_server.auth.models import AuthBase
 from orcaster_server.auth.origin import AuthOriginCheckMiddleware
 from orcaster_server.auth.router import safe_admin_path
 from orcaster_server.body_limit import BodyLimitMiddleware, BodyLimitRule
-from orcaster_server.config import settings, webauthn_rp_id_mismatch
+from orcaster_server.config import (
+    settings,
+    webauthn_rp_id_is_ip_address,
+    webauthn_rp_id_mismatch,
+)
 from orcaster_server.deps import SESSION_COOKIE
 from orcaster_server.housekeeping import housekeeping_loop
 from orcaster_server.paths import is_api_v1_path, strip_root_path
@@ -191,9 +195,12 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             except Exception:
                 log.exception("lifespan: alembic upgrade head failed")
                 raise
-        rp_id_problem = webauthn_rp_id_mismatch(settings.webauthn_rp_id, settings.webauthn_origin)
-        if rp_id_problem:
-            log.warning("lifespan: %s", rp_id_problem)
+        for rp_id_problem in (
+            webauthn_rp_id_is_ip_address(settings.webauthn_rp_id),
+            webauthn_rp_id_mismatch(settings.webauthn_rp_id, settings.webauthn_origin),
+        ):
+            if rp_id_problem:
+                log.warning("lifespan: %s", rp_id_problem)
         # Fail-fast on the signing key (universal task signing): every task is
         # signed at INSERT, and there is no "unsigned task" branch in the server.
         # If `ED25519_PRIVATE_KEY_PATH` is not configured or the key does not load,

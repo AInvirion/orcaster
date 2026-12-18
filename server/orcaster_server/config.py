@@ -1,3 +1,4 @@
+import ipaddress
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -47,7 +48,9 @@ def canonical_rp_id(value: str) -> str:
     hash of this value. Browsers work with the ASCII form of the domain, so a
     Unicode RP ID would never match: it is converted like the `WEBAUTHN_ORIGIN`
     host (see `_ascii_host`) and lowercased. A value with a scheme, port, path or
-    credentials never worked as an RP ID and is refused at startup.
+    credentials never worked as an RP ID and is refused at startup, and so is a
+    value that is not a valid host name, ASCII or not. An IP address passes here;
+    startup warns about it (see `webauthn_rp_id_is_ip_address`).
     """
     raw = value
     rp_id = value.strip().rstrip(".").lower()
@@ -66,7 +69,34 @@ def canonical_rp_id(value: str) -> str:
     # `.example.com` is no domain and can never match a browser's RP ID.
     if "" in rp_id.split("."):
         raise _bad_rp_id(raw, "empty label")
+    # The same host name rules as a Unicode value (#226): characters other than
+    # letters, digits and hyphens (`a b.com`), a label that starts or ends with a
+    # hyphen (`-a.com`), an invalid punycode label (`xn--.com`) or a label longer
+    # than 63 characters can never match a browser's RP ID.
+    try:
+        idna.encode(rp_id)
+    except (idna.IDNAError, UnicodeError) as exc:
+        raise _bad_rp_id(raw, f"not a valid host name: {exc}") from exc
     return rp_id
+
+
+def webauthn_rp_id_is_ip_address(rp_id: str) -> str | None:
+    """Why an IP address RP ID breaks passkeys, or None if `rp_id` is no IP address.
+
+    Browsers accept only a domain as an RP ID, so passkey registration and login
+    fail with an IP address. This is a warning and not a startup error, like
+    `webauthn_rp_id_mismatch`: the server still serves workers and the API.
+    `rp_id` is expected in canonical form (an IPv6 address is already refused by
+    `canonical_rp_id` because of its `:`).
+    """
+    try:
+        ipaddress.ip_address(rp_id)
+    except ValueError:
+        return None
+    return (
+        f"WEBAUTHN_RP_ID={rp_id!r} is an IP address: browsers accept only a domain "
+        "as relying party ID and will refuse passkey registration and login"
+    )
 
 
 def webauthn_rp_id_mismatch(rp_id: str, origin: str) -> str | None:
