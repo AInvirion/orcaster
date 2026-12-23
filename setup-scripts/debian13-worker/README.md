@@ -153,6 +153,21 @@ supported.
   not exactly `1`, or cannot be read) with a message that names it.
   Remedy: `sysctl -w fs.protected_hardlinks=1`, persist it in
   `/etc/sysctl.d/60-protected-links.conf` (`fs.protected_hardlinks = 1`) and rerun.
+- Podman 4.6.0 or newer. `check-podman-version.sh` runs `podman version` as the
+  worker user and compares the client version with 4.6.0, the first release
+  whose `podman info` reports the DNS backend that the Makefile's egress checks
+  read. It prints a `WARNING` when the version is older, is a pre-release of
+  4.6.0 (for example `4.6.0-rc1`, `4.6.0~rc1` or `4.6.0-dev`), cannot be read or
+  cannot be parsed; a `+` suffix (build metadata) is accepted. It only warns:
+  it never stops provisioning or a deploy. `00-preflight.sh` runs it after
+  installing Podman. On an upgrade, `install-release.sh` runs the copy shipped
+  in the candidate release, before the swap and as the worker user, with a
+  time limit (60 seconds by default); a release that does not ship the script
+  is installed without the check. `install-release.sh --no-restart` skips it.
+- With `EGRESS_ISOLATION=1`, `run-fleet.sh` runs the Makefile's netavark and
+  aardvark-dns checks (`.netavark-check`, `.aardvark-check`) as the worker user
+  before it stops any unit, and aborts with their message if they fail. An
+  installed `Makefile` without those targets (older code) only prints a warning.
 
 > **`ORCH_BASE_URL` must be a stable DNS name, not an IP.**
 > The value is stamped into each host's `/etc/orcaster/env` at provisioning, so

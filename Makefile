@@ -808,6 +808,15 @@ version_at_least = awk -v v="$(1)" -v m="$(2)" 'BEGIN { c = v; sub(/[-~+].*/, ""
 	n = split(c, a, "."); k = split(m, b, "."); if (k > n) n = k; \
 	for (i = 1; i <= n; i++) { if (a[i] + 0 < b[i] + 0) exit 1; if (a[i] + 0 > b[i] + 0) exit 0 } \
 	if (v ~ /^[0-9.]+[-~]/) exit 1; exit 0 }'
+# $(call podman_info_error,FORMAT) runs `podman info --format FORMAT` again
+# and, when it fails, prints its error text: the queries below send stderr to
+# /dev/null so that warnings do not end up in the value they read, and without
+# this the real cause (no user session, storage error, machine not running)
+# was not shown. Only called after a query came back empty.
+podman_info_error = if ! podman_err="$$($(PODMAN) info --format '$(1)' 2>&1 >/dev/null)"; then \
+	    echo "       'podman info' failed with:"; \
+	    printf '%s\n' "$${podman_err:-(no error text)}" | sed 's/^/         /'; \
+	fi
 
 # Guard for the EGRESS_ISOLATION=1 precondition: without aardvark-dns the worker
 # does not resolve the name of the $(PROXY_NAME) sidecar in the --internal
@@ -834,8 +843,11 @@ NETAVARK_MIN := 1.11.0
 	    if [ -z "$$backend" ]; then \
 	        echo "       'podman info' did not report a backend: check that Podman 4.6.0 or later"; \
 	        echo "       works (on a Mac, that the podman machine is running: podman machine start)."; \
+	        $(call podman_info_error,{{.Host.NetworkBackend}}); \
 	    else \
-	        echo "       Install netavark (on Debian: apt-get install netavark aardvark-dns), set"; \
+	        echo "       Install netavark, aardvark-dns and nftables (on Debian: apt-get install"; \
+	        echo "       netavark aardvark-dns nftables). The distribution package must be netavark"; \
+	        echo "       $(NETAVARK_MIN) or later: Debian 13, or a backport (Debian 12 ships 1.4.0). Set"; \
 	        echo "       network_backend = \"netavark\" under [network] in containers.conf and run"; \
 	        echo "       'podman system reset'. The reset deletes all containers, images, networks,"; \
 	        echo "       volumes and secrets, including the worker identity (state.json in its"; \
@@ -846,7 +858,10 @@ NETAVARK_MIN := 1.11.0
 	netavark_ver="$$($(PODMAN) info --format '{{.Host.NetworkBackendInfo.Version}}' 2>/dev/null | $(VERSION_TOKEN))"; \
 	if [ -z "$$netavark_ver" ]; then \
 	    echo "ERROR: netavark version not detected ('podman info' does not report host.networkBackendInfo.version)."; \
-	    echo "       Podman older than 4.6.0 does not report this field: check 'podman --version'."; \
+	    echo "       Podman older than 4.6.0 does not report this field, and it is also empty when"; \
+	    echo "       Podman cannot run 'netavark --version': check 'podman --version' and that the"; \
+	    echo "       netavark binary Podman uses runs with --version."; \
+	    $(call podman_info_error,{{.Host.NetworkBackendInfo.Version}}); \
 	    exit 1; \
 	fi; \
 	if ! $(call version_at_least,$$netavark_ver,$(NETAVARK_MIN)); then \
@@ -866,6 +881,7 @@ AARDVARK_MIN := 1.11.0
 	    echo "       On Debian: apt-get install aardvark-dns (it is a Recommends of netavark;"; \
 	    echo "       --no-install-recommends leaves it out)."; \
 	    echo "       Podman older than 4.6.0 does not report this field either: check 'podman --version'."; \
+	    $(call podman_info_error,{{.Host.NetworkBackendInfo.DNS.Version}}); \
 	    exit 1; \
 	fi; \
 	if ! $(call version_at_least,$$aardvark_ver,$(AARDVARK_MIN)); then \

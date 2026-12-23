@@ -59,22 +59,46 @@ if [ "${1:-}" = "-u" ] && [ -z "${2:-}" ]; then echo 0; exit 0; fi
 if [ "${1:-}" = "-u" ]; then echo 1001; exit 0; fi
 exit 0
 M
+    # The Podman version check (`sudo -u orcaster env ... PATH=... bash -s`) is
+    # REALLY executed, without the `-u <user>` and with the PATH that as_worker
+    # passes: each directory of that PATH is looked up under WORKER_SYSROOT,
+    # where the fake Podman lives, so a check that ignored the wrapper's PATH
+    # would not find it.
     cat > "$T/bin/sudo" <<'M'
 #!/usr/bin/env bash
 echo "sudo $*" >> "$CALLS"
 if [[ "$*" == *" bash -s" ]]; then
     [ "${SUDO_BASH_FAIL:-0}" = 1 ] && exit 1
-    exec bash -s
+    shift 2
+    args=()
+    for a in "$@"; do
+        case "$a" in
+            PATH=*)
+                mapped=""
+                IFS=: read -r -a dirs <<< "${a#PATH=}"
+                for d in "${dirs[@]}"; do mapped="$mapped${mapped:+:}$WORKER_SYSROOT$d"; done
+                a="PATH=$mapped"
+                ;;
+        esac
+        args+=("$a")
+    done
+    exec "${args[@]}"
 fi
 exit 0
 M
-    cat > "$T/bin/podman" <<'M'
+    WORKER_SYSROOT="$T/worker-root"; export WORKER_SYSROOT
+    mkdir -p "$WORKER_SYSROOT/usr/local/bin" "$WORKER_SYSROOT/usr/bin" "$WORKER_SYSROOT/bin"
+    for tool in bash sort; do
+        ln -s "$(command -v "$tool")" "$WORKER_SYSROOT/usr/bin/$tool"
+    done
+    cat > "$WORKER_SYSROOT/usr/bin/podman" <<'M'
 #!/usr/bin/env bash
 [ "$#" -eq 3 ] && [ "$1" = version ] && [ "$2" = --format ] \
     && [ "$3" = '{{.Client.Version}}' ] || exit 2
 printf '%s\n' "${PODMAN_TEST_VERSION:-5.4.2}"
 exit "${PODMAN_TEST_STATUS:-0}"
 M
+    chmod +x "$WORKER_SYSROOT/usr/bin/podman"
     cat > "$T/bin/apt-get" <<'M'
 #!/usr/bin/env bash
 echo "apt-get $*" >> "$CALLS"
@@ -125,7 +149,7 @@ M
     # `install -d` of line 84 (mocked above: does mkdir -p of the last argument)
     # creates it, empty, only then. The chown -R over $INSTALL_DIR runs
     # afterwards, against that empty directory.
-    chmod +x "$T/bin/id" "$T/bin/sudo" "$T/bin/podman" "$T/bin/apt-get" "$T/bin/useradd" \
+    chmod +x "$T/bin/id" "$T/bin/sudo" "$T/bin/apt-get" "$T/bin/useradd" \
         "$T/bin/usermod" "$T/bin/loginctl" "$T/bin/sleep" "$T/bin/install" \
         "$T/bin/chown"
     write_ls_stub "$T/bin"
@@ -148,6 +172,31 @@ teardown() { rm -rf "$T"; }
         [ "$status" -eq 0 ]
         [[ "$output" != *"WARNING:"*"Podman"* ]]
         grep -qE '^sudo -u orcaster env .* bash -s$' "$CALLS"
+    done
+}
+
+# The comparison is numeric per field: 4.10.0 is newer than 4.6.0 and 4.5.10
+# is older.
+@test "00-preflight: a two-digit minor Podman above the minimum is accepted quietly" {
+    run env PODMAN_TEST_VERSION=4.10.0 bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"WARNING:"*"Podman"* ]]
+}
+
+@test "00-preflight: a two-digit minor Podman below the minimum warns and provisioning continues" {
+    run env PODMAN_TEST_VERSION=4.5.10 bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARNING: Podman 4.5.10 is below the required version 4.6.0"* ]]
+}
+
+# A pre-release of the minimum can lack the podman info DNS field; the suffix
+# used to be dropped before the comparison and these builds passed silently.
+@test "00-preflight: a pre-release of the minimum Podman warns and provisioning continues" {
+    for version in 4.6.0-rc1 4.6.0~rc1 4.6.0-dev; do
+        run env PODMAN_TEST_VERSION="$version" bash "$SCRIPT"
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"WARNING: Podman $version is a pre-release of the required version 4.6.0"* ]] \
+            || { echo "no pre-release warning for $version: $output"; false; }
     done
 }
 

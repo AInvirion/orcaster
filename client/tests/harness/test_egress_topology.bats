@@ -18,6 +18,10 @@ assert_contains() {
     [[ "$1" == *"$2"* ]] || { echo "missing: $2"; echo "in: $1"; return 1; }
 }
 
+refute_contains() {
+    [[ "$1" != *"$2"* ]] || { echo "unexpected: $2"; echo "in: $1"; return 1; }
+}
+
 assert_not_contains() {
     [[ "$1" != *"$2"* ]] || { echo "unexpected: $2"; echo "in: $1"; return 1; }
 }
@@ -158,6 +162,8 @@ EOF
     assert_contains "$output" "{{.Host.NetworkBackend}}"
     assert_contains "$output" "{{.Host.NetworkBackendInfo.Version}}"
     assert_contains "$output" "netavark version not detected"
+    # The field is also empty when Podman cannot run `netavark --version`.
+    assert_contains "$output" "Podman cannot run 'netavark --version'"
 }
 
 @test "up proxy (component dispatch) also runs the netavark check" {
@@ -196,6 +202,11 @@ EOF
     [ "$status" -ne 0 ]
     assert_contains "$output" "network backend is 'cni', not netavark"
     assert_contains "$output" "podman system reset"
+    # The distribution package must meet the minimum, with nftables.
+    assert_contains "$output" "apt-get install"
+    assert_contains "$output" "netavark aardvark-dns nftables"
+    assert_contains "$output" "must be netavark"
+    assert_contains "$output" "1.11.0 or later: Debian 13, or a backport (Debian 12 ships 1.4.0)"
     # The reset also deletes volumes (the worker identity) and secrets.
     assert_contains "$output" "volumes and secrets"
 }
@@ -221,6 +232,61 @@ EOF
     run make -s PODMAN="$TMPENV/podman" .aardvark-check
     [ "$status" -ne 0 ]
     assert_contains "$output" "netavark version not detected"
+    assert_contains "$output" "Podman cannot run 'netavark --version'"
+    # podman info answered (with an empty field): no Podman error to show.
+    refute_contains "$output" "'podman info' failed with:"
+}
+
+# A podman stub whose `podman info` queries fail with an error on stderr, except
+# the ones listed in $1 (a pattern of the format string) that answer $2.
+failing_info_stub() {
+    cat > "$TMPENV/podman" <<EOF
+#!/bin/sh
+case "\$*" in
+    $1) echo "$2"; exit 0 ;;
+esac
+echo "Error: cannot connect to the user session: no such file" >&2
+echo "second line of the error" >&2
+exit 125
+EOF
+    chmod +x "$TMPENV/podman"
+}
+
+@test "real: a failing podman info shows the Podman error for the backend query" {
+    failing_info_stub "__none__" ""
+    run make -s PODMAN="$TMPENV/podman" .netavark-check
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "network backend is 'unknown', not netavark"
+    assert_contains "$output" "'podman info' failed with:"
+    assert_contains "$output" "Error: cannot connect to the user session: no such file"
+    assert_contains "$output" "second line of the error"
+}
+
+@test "real: a failing podman info shows the Podman error for the netavark version query" {
+    failing_info_stub "*'{{.Host.NetworkBackend}}'*" netavark
+    run make -s PODMAN="$TMPENV/podman" .netavark-check
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "netavark version not detected"
+    assert_contains "$output" "'podman info' failed with:"
+    assert_contains "$output" "Error: cannot connect to the user session: no such file"
+}
+
+@test "real: a failing podman info shows the Podman error for the aardvark-dns query" {
+    cat > "$TMPENV/podman" <<'EOF'
+#!/bin/sh
+case "$*" in
+    *DNS.Version*) echo "Error: aardvark-dns query failed" >&2; exit 125 ;;
+    *NetworkBackendInfo.Version*) echo "netavark 1.12.0" ;;
+    *NetworkBackend*) echo netavark ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod +x "$TMPENV/podman"
+    run make -s PODMAN="$TMPENV/podman" .aardvark-check
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "aardvark-dns not detected"
+    assert_contains "$output" "'podman info' failed with:"
+    assert_contains "$output" "Error: aardvark-dns query failed"
 }
 
 @test "real: netavark and aardvark-dns at the minimum pass the egress preconditions" {

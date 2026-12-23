@@ -235,6 +235,35 @@ if [ -n "$no_creds" ]; then
     ORCH_API_KEY. Mint a multi-use token and put it in setup.env."
 fi
 
+# Egress isolation preconditions, BEFORE the loop. With EGRESS_ISOLATION=1 the
+# `make up client` of each worker runs .netavark-check and .aardvark-check,
+# but only after the loop has stopped that worker's unit and its proxy: on a
+# host below the Netavark or aardvark-dns minimum, worker 1 stayed down and
+# the others stayed on the previous code. The same targets run here once, as
+# the worker user, and abort before any unit is stopped. An installed Makefile
+# without the targets (older code in INSTALL_DIR, after a rollback) only warns:
+# make would fail with "No rule to make target", which is not a host problem.
+# shellcheck disable=SC2086 # intentional word-split of RUN_AS_WORKER and egress_checks
+if [ "$EGRESS_ISOLATION" != "0" ]; then
+    egress_checks=""
+    for target in .netavark-check .aardvark-check; do
+        if grep -q "^$target:" "$INSTALL_DIR/Makefile" 2>/dev/null; then
+            egress_checks="$egress_checks $target"
+        fi
+    done
+    if [ -z "$egress_checks" ]; then
+        warn "EGRESS_ISOLATION=1, but $INSTALL_DIR/Makefile has no .netavark-check
+    or .aardvark-check target: the netavark and aardvark-dns versions were
+    not checked before the loop."
+    elif ! $RUN_AS_WORKER make -s -C "$INSTALL_DIR" $egress_checks \
+        CONFIG_DIR="$CONFIG_DIR" ETC_SETUP_ENV_FILE="$CONFIG_DIR/setup.env"; then
+        die "The egress isolation checks (.netavark-check, .aardvark-check) failed
+    as $WORKER_USER (reason above). EGRESS_ISOLATION=1 needs the netavark
+    backend and aardvark-dns, both 1.11.0 or newer. Fix the host or set
+    EGRESS_ISOLATION=0 in setup.env. No worker was touched."
+    fi
+fi
+
 printf "\n=== run-fleet · %s worker(s) · prefix '%s' ===\n" "$WORKER_COUNT" "$PREFIX"
 
 for i in $(seq 1 "$WORKER_COUNT"); do

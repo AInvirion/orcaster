@@ -23,6 +23,8 @@ setup() {
     T="$(mktemp -d)"
     export INSTALL_DIR="$T/repo"
     mkdir -p "$INSTALL_DIR/client"
+    # The egress isolation checks that run before the loop (make is mocked).
+    printf '.netavark-check:\n.aardvark-check:\n' > "$INSTALL_DIR/Makefile"
     # Host config dir: the fleet env files no longer live in the checkout. It is
     # exported so lib.sh does not fall back to the real /etc/orcaster.
     export CONFIG_DIR="$T/etc"
@@ -42,9 +44,15 @@ EOF
     mkdir -p "$T/bin"
     # MAKE_DOWN_FAILS=1: only the prune `down` fails. The `up` keeps working,
     # so we can verify that a half prune does not bring down the deployment.
+    # MAKE_EGRESS_CHECK_FAILS=1: the pre-loop egress isolation checks
+    # (.netavark-check, .aardvark-check) fail, as on a host below the
+    # netavark minimum.
     cat > "$T/bin/make" <<'M'
 #!/usr/bin/env bash
 echo "make $*" >> "$CALLS"
+if [ "${MAKE_EGRESS_CHECK_FAILS:-0}" = 1 ]; then
+    case " $* " in *" .netavark-check "*) echo "ERROR: netavark 1.10.2 < 1.11.0."; exit 2 ;; esac
+fi
 if [ "${MAKE_DOWN_FAILS:-0}" = 1 ]; then
     case " $* " in *" down "*) echo "make: down failed" >&2; exit 2 ;; esac
 fi
@@ -1267,6 +1275,56 @@ E
 # run-fleet does NOT stop/disable/delete anything of the in-fleet sidecar, it
 # REPORTS it in its own category (stale-by-config, distinct from the orphans by
 # index) with the exact manual recipe; removal is up to the operator.
+# Egress isolation preconditions BEFORE the loop: the loop stops each worker's
+# unit and its proxy before `make up client`, which is where the checks used to
+# fail, with worker 1 already stopped.
+@test "run-fleet: failing egress checks abort before any unit is stopped" {
+    export ACTIVE_UNITS="container-orcaster-worker-1.service container-orcaster-proxy-1.service"
+    run env MAKE_EGRESS_CHECK_FAILS=1 bash "$SCRIPT"
+    [ "$status" -ne 0 ]
+    assert_out "$output" "netavark 1.10.2 < 1.11.0"
+    assert_out "$output" "The egress isolation checks (.netavark-check, .aardvark-check) failed"
+    assert_out "$output" "No worker was touched."
+    grep -qF "make -s -C $INSTALL_DIR .netavark-check .aardvark-check CONFIG_DIR=$CONFIG_DIR ETC_SETUP_ENV_FILE=$CONFIG_DIR/setup.env" "$CALLS"
+    run grep -c "systemctl --user stop" "$CALLS"
+    [ "$output" = 0 ]
+    run grep -c "up client" "$CALLS"
+    [ "$output" = 0 ]
+}
+
+@test "run-fleet: egress checks run before the first stop" {
+    export ACTIVE_UNITS="container-orcaster-worker-1.service container-orcaster-proxy-1.service"
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [ "$(grep -c "make -s -C $INSTALL_DIR .netavark-check .aardvark-check" "$CALLS")" -eq 1 ]
+    check_line="$(grep -n "\.netavark-check" "$CALLS" | head -n1 | cut -d: -f1)"
+    stop_line="$(grep -n "systemctl --user stop" "$CALLS" | head -n1 | cut -d: -f1)"
+    [ -n "$stop_line" ]
+    [ "$check_line" -lt "$stop_line" ]
+}
+
+# An installed Makefile without the targets (older code after a rollback) is not
+# a host problem: it warns and the loop runs, instead of dying on make's
+# "No rule to make target".
+@test "run-fleet: an installed Makefile without the egress check targets warns and continues" {
+    printf 'WORKER_ENV ?= client/.env\n' > "$INSTALL_DIR/Makefile"
+    export ACTIVE_UNITS="container-orcaster-worker-1.service container-orcaster-proxy-1.service"
+    run env MAKE_EGRESS_CHECK_FAILS=1 bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "has no .netavark-check"
+    run grep -c "netavark-check" "$CALLS"
+    [ "$output" = 0 ]
+    grep -qF "up client N=1" "$CALLS"
+}
+
+@test "run-fleet: EGRESS_ISOLATION=0 skips the egress checks" {
+    export EGRESS_ISOLATION=0
+    run env MAKE_EGRESS_CHECK_FAILS=1 bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    run grep -c "netavark-check" "$CALLS"
+    [ "$output" = 0 ]
+}
+
 @test "run-fleet: EGRESS_ISOLATION=0 does not touch the in-fleet proxy but reports it as obsolete" {
     export EGRESS_ISOLATION=0 ACTIVE_UNITS="container-orcaster-proxy-2.service"
     # The in-fleet proxy (N=2 <= WORKER_COUNT=3) survives from an isolated run.
