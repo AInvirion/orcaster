@@ -96,6 +96,11 @@ sign-in, which requires a credential stored on the device. In that case,
 register the passkey again. The interface does not yet let you delete the
 previous passkey.
 
+A passkey registered with the ES384 algorithm (offered first since the server
+requires webauthn 3.1.0) does not work after downgrading to a server release
+that ships an older webauthn. After such a downgrade, register the passkey
+again.
+
 If the system shows **Too many sign-in attempts. Try again in N seconds.**,
 sign-in made too many attempts in a row from your connection (more than 10 in
 a row or more than 30 per minute from one IP address, or more than 100 in a

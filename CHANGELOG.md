@@ -7,6 +7,11 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Changed
+
+- Passkey registration now also offers ES384 (listed first, ahead of EdDSA,
+  ES256 and RS256), and the server requires webauthn 3.1.0 or newer (#256).
+
 ## [2.0.14] - 2026-12-23
 
 ### Changed
