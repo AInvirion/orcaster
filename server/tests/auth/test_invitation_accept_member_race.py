@@ -179,28 +179,38 @@ async def test_member_action_and_mint_wait_for_a_paused_acceptance(
     request = await _acceptance(app_client, route, token)
     paused, release = pause_on_accepted(monkeypatch)
 
+    accept = asyncio.create_task(request)
+    tasks = [accept]
     try:
-        accept = asyncio.create_task(request)
         await asyncio.wait_for(paused.wait(), timeout=WAIT)
         async with _sm()() as offboard:
-            offboard_pid = await backend_pid(offboard)
-            offboarding = asyncio.create_task(
-                _committed(offboard, _offboard(offboard, action, ws, issuer, actor))
-            )
-            assert await wait_for_tuple_lock(offboard_pid) == ["workspaces"]
-            # The mint runs in the app's own DB session: its backend is the
-            # other waiter on the workspace row (the paused acceptance holds
-            # the row lock without waiting, so it has no tuple lock).
-            mint = asyncio.create_task(actor_client.post(url, data=form))
-            await wait_for_workspace_waiter(offboard_pid)
-            assert not offboarding.done(), "the member action must wait for the acceptance"
-            assert not mint.done(), "the mint must wait for the acceptance"
+            try:
+                offboard_pid = await backend_pid(offboard)
+                offboarding = asyncio.create_task(
+                    _committed(offboard, _offboard(offboard, action, ws, issuer, actor))
+                )
+                tasks.append(offboarding)
+                assert await wait_for_tuple_lock(offboard_pid) == ["workspaces"]
+                # The mint runs in the app's own DB session: its backend is the
+                # other waiter on the workspace row (the paused acceptance holds
+                # the row lock without waiting, so it has no tuple lock).
+                mint = asyncio.create_task(actor_client.post(url, data=form))
+                tasks.append(mint)
+                await wait_for_workspace_waiter(offboard_pid)
+                assert not offboarding.done(), "the member action must wait for the acceptance"
+                assert not mint.done(), "the mint must wait for the acceptance"
 
-            release.set()
-            # A DeadlockDetected in any of the three transactions is raised here.
-            res, change, minted = await asyncio.wait_for(
-                asyncio.gather(accept, offboarding, mint), timeout=WAIT
-            )
+                release.set()
+                # A DeadlockDetected in any of the three transactions is raised here.
+                res, change, minted = await asyncio.wait_for(
+                    asyncio.gather(accept, offboarding, mint), timeout=WAIT
+                )
+            finally:
+                # After a failed assertion, let the transactions finish before
+                # the offboarding session closes, so pytest reports the
+                # assertion and not an error of the session still in use.
+                release.set()
+                await asyncio.wait(tasks, timeout=WAIT)
     finally:
         await actor_client.aclose()
 
