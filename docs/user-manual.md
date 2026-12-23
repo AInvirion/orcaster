@@ -3695,6 +3695,10 @@ UPDATE invitations SET revoked_at = now()
 COMMIT;
 ```
 
+`payload->>'workspace_id'` is compared as text, so `<workspace-id>` must be the
+canonical workspace UUID (lowercase, with hyphens), the form the server
+writes. Another spelling of the same UUID matches no invitation.
+
 ### Worker enrollment tokens
 
 An enrollment token lets one or several workers register against this

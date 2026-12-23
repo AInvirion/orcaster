@@ -7,6 +7,16 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+### Changed
+
+- Server tests: a new test runs the server lifespan and checks that it logs
+  the startup warning for an IP address `WEBAUTHN_RP_ID` and for one that does
+  not match `WEBAUTHN_ORIGIN`, and neither warning for a matching value. A
+  housekeeping test now states which of its cases checks the epoch filter of
+  the recovery query. The user manual states that the SQL example to disable a
+  workspace needs the canonical workspace UUID (lowercase, with hyphens)
+  (#246, #250).
+
 ## [2.0.13] - 2026-12-18
 
 ### Changed
