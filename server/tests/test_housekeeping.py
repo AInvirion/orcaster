@@ -536,6 +536,10 @@ async def test_expire_assigned_candidate_sets_exclude_older_epoch_expiries(
     # The close check would keep such a task open anyway, since it counts only
     # the current epoch: assert the candidate sets themselves, so the task is
     # never locked for an expired row of an older epoch.
+    # In the `assigned` case the recovery query (`_LOCK_RECOVERABLE_TASKS_SQL`)
+    # already excludes the task through its active-row filter (the `running`
+    # row of the current epoch), so only the `empty` case checks the epoch
+    # filter of the recovery query.
     done = await _insert_worker(migrated_db_url, hostname="cs-done")
     late = await _insert_worker(migrated_db_url, hostname="cs-late")
     if current_epoch == "empty":

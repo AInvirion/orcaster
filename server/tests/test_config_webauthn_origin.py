@@ -19,10 +19,14 @@ Two kinds of assertion in this file:
 
 from __future__ import annotations
 
+import logging
+
 import pytest
+from fastapi import FastAPI
 from pydantic import ValidationError
 from starlette.requests import Request
 
+from orcaster_server import main as main_module
 from orcaster_server.auth.origin import same_origin
 from orcaster_server.config import (
     Settings,
@@ -31,6 +35,7 @@ from orcaster_server.config import (
     webauthn_rp_id_is_ip_address,
     webauthn_rp_id_mismatch,
 )
+from orcaster_server.task_secrets import keyring
 
 # (value written by the operator, canonical origin sent by the browser)
 NORMALIZED = [
@@ -361,3 +366,67 @@ def test_rp_id_not_serving_the_origin_is_reported_but_starts(
     problem = webauthn_rp_id_mismatch(s.webauthn_rp_id, s.webauthn_origin)
     assert problem is not None
     assert "WEBAUTHN_RP_ID" in problem and "WEBAUTHN_ORIGIN" in problem
+
+
+# --- Startup log of the RP ID checks (#246) ------------------------------------
+
+
+@pytest.fixture
+def rp_id_lifespan_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real lifespan without a database, migrations, signing key or background tasks."""
+    monkeypatch.setattr(main_module.settings, "database_url", None)
+    monkeypatch.setattr(main_module.settings, "task_secrets_keys_path", None)
+    monkeypatch.setattr(main_module.settings, "migrate_on_startup", False)
+    monkeypatch.setattr(main_module.settings, "housekeeping_enabled", False)
+    monkeypatch.setattr(main_module.settings, "sse_enabled", False)
+    monkeypatch.setattr(main_module.signing, "is_signing_configured", lambda: True)
+    monkeypatch.setattr(main_module.signing, "validate_signing_config", lambda: None)
+    monkeypatch.setattr(main_module.storage, "ensure_artifacts_root", lambda p: None)
+    keyring.reset_keyring_cache()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rp_id", "origin", "ip_warning", "mismatch_warning"),
+    [
+        ("127.0.0.1", "http://127.0.0.1:8000", True, False),
+        ("other.example", "https://orcaster.example.com", False, True),
+        ("localhost", "http://localhost:8000", False, False),
+    ],
+    ids=["ip-address", "mismatch", "matching"],
+)
+async def test_lifespan_logs_the_rp_id_warnings(
+    rp_id_lifespan_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    rp_id: str,
+    origin: str,
+    ip_warning: bool,
+    mismatch_warning: bool,
+) -> None:
+    """The lifespan logs each RP ID problem as a WARNING and still starts."""
+    monkeypatch.setenv("WEBAUTHN_RP_ID", rp_id)
+    monkeypatch.setenv("WEBAUTHN_ORIGIN", origin)
+    loaded = Settings()
+    monkeypatch.setattr(main_module.settings, "webauthn_rp_id", loaded.webauthn_rp_id)
+    monkeypatch.setattr(main_module.settings, "webauthn_origin", loaded.webauthn_origin)
+    ip_problem = webauthn_rp_id_is_ip_address(loaded.webauthn_rp_id)
+    mismatch_problem = webauthn_rp_id_mismatch(loaded.webauthn_rp_id, loaded.webauthn_origin)
+    assert (ip_problem is not None) is ip_warning
+    assert (mismatch_problem is not None) is mismatch_warning
+
+    started = False
+    with caplog.at_level(logging.INFO, logger="orcaster_server.main"):
+        async with main_module.lifespan(FastAPI()):
+            started = True
+    assert started
+
+    rp_id_warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "orcaster_server.main"
+        and r.levelno == logging.WARNING
+        and "WEBAUTHN_RP_ID" in r.getMessage()
+    ]
+    expected = [f"lifespan: {p}" for p in (ip_problem, mismatch_problem) if p is not None]
+    assert rp_id_warnings == expected
