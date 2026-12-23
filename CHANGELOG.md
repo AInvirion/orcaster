@@ -20,6 +20,19 @@ This project versions the system as a whole (server + client + CLI) under a sing
   invitation through `POST /admin/pats` and `POST /admin/workspaces/invite`,
   so it covers the lock order of the admin routes, and checks the 303 answer
   and that the minted credential stays unrevoked (#248).
+- Worker hosts: the Podman version check now warns for a pre-release of the
+  4.6.0 minimum (`4.6.0-rc1`, `4.6.0~rc1`, `4.6.0-dev`), which used to pass
+  silently. In `install-release.sh` the pre-swap Podman probe has a time limit
+  (60 seconds, `PODMAN_CHECK_TIMEOUT`): a probe that does not return only warns
+  and the deploy continues. With `EGRESS_ISOLATION=1`, `install-release.sh` and
+  `run-fleet.sh` run the netavark and aardvark-dns checks as the worker user
+  before they stop any unit, and abort with the cause if they fail; a release
+  whose `Makefile` predates the checks is installed with a warning. The
+  Makefile checks show the `podman info` error text when it fails, name a
+  failing `netavark --version` as a cause of a missing netavark version, and
+  the CNI hint asks for a netavark 1.11.0 or later package and `nftables`. The
+  Podman version check is documented, and the macOS Quick Start notes are
+  marked as not verified on macOS (#229, #232).
 
 ## [2.0.13] - 2026-12-18
 

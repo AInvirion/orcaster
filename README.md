@@ -101,7 +101,7 @@ step says otherwise.
 | `aardvark-dns` | 1.11.0 or newer | Worker host, needed when egress isolation is on (the default for production; this quick start turns it off). On Debian: `apt-get install aardvark-dns`. |
 | `netavark`, `nftables`, `passt` | Netavark 1.11.0 or newer | Needed for egress isolation. On Debian 13, `passt` also provides the default rootless network helper for this quick start. |
 | PostgreSQL | 17 | `make db-up` starts one in Podman for development. |
-| OpenSSL | 1.1.1 or newer | Generates the server Ed25519 signing key. On macOS, use the Homebrew OpenSSL shown below. |
+| OpenSSL | 1.1.1 or newer | Generates the server Ed25519 signing key. On macOS, use the Homebrew OpenSSL shown below (not verified on macOS). |
 | GNU make | any | Use `gmake` on FreeBSD. |
 | Go | the version in `orcaster/go.mod` | Only to build the `orcaster` CLI from source. |
 
@@ -118,7 +118,7 @@ sudo apt-get install ca-certificates curl dbus-user-session git make openssl pyt
 ```
 
 On macOS, start the Podman virtual machine and put Homebrew's OpenSSL on
-`PATH` for key generation.
+`PATH` for key generation. These macOS steps have not been verified on macOS.
 
 ```bash
 podman machine init && podman machine start

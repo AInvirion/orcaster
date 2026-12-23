@@ -345,6 +345,35 @@ user@<uid>.service` and `sudo systemctl start user@<uid>.service`. The
 gate has no override. Before a release, confirm linger on each worker host with
 `loginctl show-user orcaster -p Linger` (it must print `Linger=yes`).
 
+## Pre-swap gate: Podman version and egress isolation checks
+
+With `RESTART=1`, `install-release.sh` runs two host checks of the candidate
+release before replacing the code. `install-release.sh --no-restart` skips
+both.
+
+- Podman version. The script runs the candidate release's
+  `setup-scripts/debian13-worker/check-podman-version.sh` as the worker user
+  (the script travels on stdin, because that user cannot read the staging
+  directory). It compares the `podman version` client version with 4.6.0 and
+  prints a `WARNING` when the version is older, is a pre-release of 4.6.0
+  (`4.6.0-rc1`, `4.6.0~rc1`, `4.6.0-dev`), or cannot be read or parsed. It only
+  warns: the deploy continues. The probe has a time limit of 60 seconds
+  (`PODMAN_CHECK_TIMEOUT` changes it): it uses `timeout` from coreutils when
+  the worker user's `PATH` has it, and a shell watchdog otherwise. A probe that
+  does not return in time is stopped with a `WARNING` and the deploy
+  continues. A release that does not ship the script (an older release, on a
+  rollback) is installed without the check and without a warning.
+- Egress isolation. With `EGRESS_ISOLATION=1` in `setup.env` (or unset, the
+  Makefile default), the script runs the candidate release's
+  `.netavark-check` and `.aardvark-check` targets as the worker user, with its
+  `Makefile` on stdin. If they fail, the deploy aborts with their message, the
+  installed code intact and no unit stopped. Without this gate, the same check
+  failed in the `make up client` of the first worker, after its unit was
+  already stopped. A release whose `Makefile` has neither target (an older
+  release, on a rollback) is installed with a `WARNING`. With
+  `EGRESS_ISOLATION=0` the checks do not run. `run-fleet.sh` runs the same
+  targets before it stops any unit.
+
 ## Transport to the host: private staging directory
 
 `push-release.sh` never leaves the installer or the tarball under a fixed

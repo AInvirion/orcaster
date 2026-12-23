@@ -1351,10 +1351,83 @@ if [ "$RESTART" -eq 1 ]; then
     # The candidate release provides its own minimum. Earlier bundles can
     # still be installed for rollback. Pass the check on stdin because the
     # worker user cannot traverse the root-owned staging directory.
+    #
+    # The probe only warns, so it must not hold the deploy either: a `podman
+    # version` that does not return (a stuck storage lock, a hung user
+    # session) is cut after PODMAN_CHECK_TIMEOUT seconds. The limit is applied
+    # on the worker side with coreutils `timeout` when it is on the worker's
+    # PATH; without it, a shell watchdog stops the probe. Both stop the whole
+    # process group of the probe (`set -m` gives it its own), so a hung
+    # `podman` does not keep the output of this script open. Exit status 124
+    # means the limit was reached, as with `timeout`.
     podman_check="$extracted/setup-scripts/debian13-worker/check-podman-version.sh"
+    podman_check_timeout="${PODMAN_CHECK_TIMEOUT:-60}"
+    case "$podman_check_timeout" in
+        ''|*[!0-9]*|0) podman_check_timeout=60 ;;
+    esac
+    # shellcheck disable=SC2016 # expanded by the worker-side bash, not here
+    podman_check_runner='limit=$1
+if command -v timeout >/dev/null 2>&1; then
+    exec timeout -k 5 "$limit" bash -s
+fi
+set -m
+bash -s <&0 &
+probe=$!
+(
+    i=0
+    while [ "$i" -lt "$limit" ] && kill -0 "$probe" 2>/dev/null; do
+        sleep 1
+        i=$((i + 1))
+    done
+    kill -0 "$probe" 2>/dev/null || exit 0
+    kill -TERM -- "-$probe" 2>/dev/null
+    exit 124
+) &
+watchdog=$!
+rc=0
+wait "$probe" || rc=$?
+wait "$watchdog" || exit 124
+exit "$rc"'
     if [ -f "$podman_check" ]; then
-        run_as_worker bash -s < "$podman_check" \
-            || echo "WARNING: could not run the Podman version check as $WORKER_USER." >&2
+        podman_check_rc=0
+        run_as_worker bash -c "$podman_check_runner" podman-version-check "$podman_check_timeout" \
+            < "$podman_check" || podman_check_rc=$?
+        case "$podman_check_rc" in
+            0) ;;
+            124) echo "WARNING: the Podman version check did not finish within $podman_check_timeout seconds as $WORKER_USER and was stopped. The deploy continues; check 'podman version' as $WORKER_USER by hand." >&2 ;;
+            *) echo "WARNING: could not run the Podman version check as $WORKER_USER." >&2 ;;
+        esac
+    fi
+
+    # Egress isolation preconditions, BEFORE any unit is stopped. With
+    # EGRESS_ISOLATION=1 (or unset: the Makefile default is 1) the `make up
+    # client` of step 4 runs the netavark and aardvark-dns checks of the new
+    # Makefile, but only after the pre-stop: on a host below the Netavark or
+    # aardvark-dns minimum, worker 1 stayed down and the others stayed on the
+    # previous code. The same targets of the NEW release's Makefile run here
+    # as $WORKER_USER, with the Makefile on stdin for the same reason as the
+    # Podman check (the worker user cannot traverse the staging directory).
+    # A release whose Makefile predates the targets is the rollback path: it
+    # does not abort, but it does not stay silent either.
+    if [ "${egress_isolation:-1}" = 1 ]; then
+        egress_checks=""
+        for target in .netavark-check .aardvark-check; do
+            if grep -q "^$target:" "$extracted/Makefile" 2>/dev/null; then
+                egress_checks="$egress_checks $target"
+            fi
+        done
+        if [ -z "$egress_checks" ]; then
+            echo "WARNING: EGRESS_ISOLATION=1, but the Makefile of this release has no .netavark-check or .aardvark-check target: the netavark and aardvark-dns versions were not checked before the swap." >&2
+        else
+            # shellcheck disable=SC2086 # egress_checks is a list of make targets
+            if ! run_as_worker make -s -f - $egress_checks \
+                CONFIG_DIR="$CONFIG_DIR" ETC_SETUP_ENV_FILE="$CONFIG_DIR/setup.env" \
+                < "$extracted/Makefile"; then
+                rm -rf "$staging"
+                echo "ERROR: the egress isolation checks of this release (${egress_checks# }) failed as $WORKER_USER (reason above). With EGRESS_ISOLATION=1 the 'make up client' of step 4 would stop on the same check with worker 1 already stopped. Fix the host (Podman, netavark, aardvark-dns) or set EGRESS_ISOLATION=0 in $setup_env, and retry. No unit was stopped and the installed code was not touched." >&2
+                exit 1
+            fi
+        fi
     fi
 fi
 

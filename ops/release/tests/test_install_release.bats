@@ -92,6 +92,9 @@ setup() {
     # (WORKER_ENV_HOST): the installer detects it by this assignment and
     # then passes no WORKER_ENV/WORKER_PUBKEY. make itself is mocked.
     printf 'WORKER_ENV_HOST    := $(CONFIG_DIR_NORM)/env\n' > "$SRC/Makefile"
+    # The egress isolation checks that step 2.5 runs before the swap when
+    # EGRESS_ISOLATION=1 (the default). make itself is mocked (see sudo below).
+    printf '.netavark-check:\n.aardvark-check:\n' >> "$SRC/Makefile"
     printf 'version=9.9.9\ncommit=%s\nbuilt=2026-08-18T00:00:00Z\n' \
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" > "$SRC/RELEASE"
     TGZ="$T/rel.tgz"
@@ -169,13 +172,45 @@ EOS
     : > "$ACTIVATED_LOG"
     cat > "$FAKE_ROOT_BIN/sudo" <<'EOS'
 #!/usr/bin/env bash
-echo "sudo $*" >> "$CALLS"
+# One line per call: the Podman probe runner passed with `bash -c` spans
+# several lines.
+line="sudo $*"
+echo "${line//$'\n'/ }" >> "$CALLS"
 last=""
 for last in "$@"; do :; done
 case " $* " in
-    *" bash -s ")
-        # Run the version check from stdin, with the fake Podman on PATH.
-        exec bash -s
+    *" podman-version-check "*)
+        # The Podman version probe: it is REALLY executed (without the `-u
+        # <user>`), through the `env` of run_as_worker, and with the PATH that
+        # run_as_worker passes. Each directory of that PATH is looked up under
+        # WORKER_SYSROOT, so the fake Podman is found only if the wrapper's PATH
+        # names the directory where it lives (usr/bin), and a tool missing from
+        # the sysroot (timeout) is missing for the probe.
+        shift 2
+        args=()
+        for a in "$@"; do
+            case "$a" in
+                PATH=*)
+                    mapped=""
+                    IFS=: read -r -a dirs <<< "${a#PATH=}"
+                    for d in "${dirs[@]}"; do mapped="$mapped${mapped:+:}$WORKER_SYSROOT$d"; done
+                    a="PATH=$mapped"
+                    ;;
+            esac
+            args+=("$a")
+        done
+        exec "${args[@]}"
+        ;;
+    *" make -s -f - "*)
+        # Pre-swap egress isolation checks (.netavark-check, .aardvark-check)
+        # of the new release's Makefile, read from stdin. EGRESS_CHECK_FAILS=1
+        # simulates a host below the netavark minimum.
+        cat > /dev/null
+        if [ -n "${EGRESS_CHECK_FAILS:-}" ]; then
+            echo "ERROR: netavark 1.10.2 < 1.11.0."
+            exit 2
+        fi
+        exit 0
         ;;
     *" bash -s "*)
         # WORKER_RO_MOUNTS validator run as the worker with the script on
@@ -262,15 +297,27 @@ esac
 exit 0
 EOS
     chmod +x "$FAKE_ROOT_BIN/sudo"
-    cat > "$FAKE_ROOT_BIN/podman" <<'EOS'
+    # Worker-side root for the PATH that run_as_worker passes
+    # (/usr/local/bin:/usr/bin:/bin): the fake sudo looks each of those
+    # directories up under it. The fake Podman lives only here, so a probe
+    # that ignored the wrapper's PATH would not find it.
+    WORKER_SYSROOT="$T/worker-root"; export WORKER_SYSROOT
+    mkdir -p "$WORKER_SYSROOT/usr/local/bin" "$WORKER_SYSROOT/usr/bin" "$WORKER_SYSROOT/bin"
+    for tool in bash cat sort sleep timeout; do
+        tool_path="$(PATH="$REAL_PATH" command -v "$tool" || true)"
+        [ -z "$tool_path" ] || ln -s "$tool_path" "$WORKER_SYSROOT/usr/bin/$tool"
+    done
+    cat > "$WORKER_SYSROOT/usr/bin/podman" <<'EOS'
 #!/usr/bin/env bash
 [ "$#" -eq 3 ] && [ "$1" = version ] && [ "$2" = --format ] \
     && [ "$3" = '{{.Client.Version}}' ] || exit 2
 echo "Podman probed with $(cat "$PODMAN_TEST_INSTALL_DIR/marker.txt") installed" >> "$CALLS"
+# PODMAN_TEST_HANG=1: the probe does not return (a stuck storage lock).
+if [ -n "${PODMAN_TEST_HANG:-}" ]; then sleep 30; fi
 printf '%s\n' "${PODMAN_TEST_VERSION:-5.4.2}"
 exit "${PODMAN_TEST_STATUS:-0}"
 EOS
-    chmod +x "$FAKE_ROOT_BIN/podman"
+    chmod +x "$WORKER_SYSROOT/usr/bin/podman"
     # `chown` mocked for the same reason as in test_run_fleet.bats: bats does
     # not run as root, and on top of that `chown user:user` with the real user
     # running the tests fails on macOS (its primary group is 'staff', not a
@@ -334,7 +381,7 @@ deploy_with_podman_probe() {
     run env WORKER_USER="$worker_user" PODMAN_TEST_INSTALL_DIR="$INSTALL_DIR" "$@" \
         bash "$SCRIPT" --tarball "$TGZ" --install-dir "$INSTALL_DIR"
     [ "$status" -eq 0 ]
-    grep -qE "^sudo -u $worker_user env .*XDG_RUNTIME_DIR=/run/user/.* bash -s$" "$CALLS"
+    grep -qE "^sudo -u $worker_user env .*XDG_RUNTIME_DIR=/run/user/.* PATH=/usr/local/bin:/usr/bin:/bin bash -c .* podman-version-check [0-9]+$" "$CALLS"
     grep -qx 'Podman probed with old-code installed' "$CALLS"
     [ "$(cat "$INSTALL_DIR/marker.txt")" = new-code ]
     grep -qF "make -C $INSTALL_DIR up client N=1" "$CALLS"
@@ -348,6 +395,151 @@ deploy_with_podman_probe() {
 @test "install-release: the minimum Podman version is accepted quietly" {
     deploy_with_podman_probe PODMAN_TEST_VERSION=4.6.0
     refute_contains "$output" "WARNING:"
+}
+
+# The comparison is numeric per field, not textual: 4.10.0 is newer than 4.6.0
+# and 4.5.10 is older.
+@test "install-release: a two-digit minor Podman above the minimum is accepted quietly" {
+    deploy_with_podman_probe PODMAN_TEST_VERSION=4.10.0
+    refute_contains "$output" "WARNING:"
+}
+
+@test "install-release: a two-digit minor Podman below the minimum warns and the release deploys" {
+    deploy_with_podman_probe PODMAN_TEST_VERSION=4.5.10
+    assert_contains "$output" "WARNING: Podman 4.5.10 is below the required version 4.6.0"
+}
+
+# A pre-release of the minimum can lack the podman info DNS field; the suffix
+# used to be dropped before the comparison and these builds passed silently.
+@test "install-release: Podman 4.6.0-rc1 (a pre-release of the minimum) warns and the release deploys" {
+    deploy_with_podman_probe PODMAN_TEST_VERSION=4.6.0-rc1
+    assert_contains "$output" "WARNING: Podman 4.6.0-rc1 is a pre-release of the required version 4.6.0"
+}
+
+@test "install-release: Podman 4.6.0~rc1 (a pre-release of the minimum) warns and the release deploys" {
+    deploy_with_podman_probe PODMAN_TEST_VERSION=4.6.0~rc1
+    assert_contains "$output" "WARNING: Podman 4.6.0~rc1 is a pre-release of the required version 4.6.0"
+}
+
+@test "install-release: Podman 4.6.0-dev (a pre-release of the minimum) warns and the release deploys" {
+    deploy_with_podman_probe PODMAN_TEST_VERSION=4.6.0-dev
+    assert_contains "$output" "WARNING: Podman 4.6.0-dev is a pre-release of the required version 4.6.0"
+}
+
+# An older release (a rollback) does not ship the check: it is installed
+# without the probe and without a Podman warning.
+@test "install-release: a release without check-podman-version.sh deploys without a Podman warning" {
+    echo "ORCH_ENROLLMENT_TOKEN=tok" > "$CONFIG_DIR/env.1"
+    echo "server-pubkey" > "$CONFIG_DIR/server-ed25519.pub"
+    [ ! -e "$SRC/setup-scripts/debian13-worker/check-podman-version.sh" ]
+    run env WORKER_USER="$(id -un)" PODMAN_TEST_INSTALL_DIR="$INSTALL_DIR" PODMAN_TEST_VERSION=4.5.1 \
+        bash "$SCRIPT" --tarball "$TGZ" --install-dir "$INSTALL_DIR"
+    [ "$status" -eq 0 ]
+    refute_contains "$output" "Podman"
+    run grep -c "podman-version-check" "$CALLS"
+    [ "$output" = 0 ]
+    [ "$(cat "$INSTALL_DIR/marker.txt")" = new-code ]
+    grep -qF "make -C $INSTALL_DIR up client N=1" "$CALLS"
+}
+
+# A probe that does not return is stopped at the time limit: it only warns and
+# the deploy continues. Once with coreutils `timeout` on the worker's PATH and
+# once without it (the shell watchdog).
+@test "install-release: a Podman probe that does not return is stopped at the time limit" {
+    SECONDS=0
+    deploy_with_podman_probe PODMAN_TEST_HANG=1 PODMAN_CHECK_TIMEOUT=1
+    [ "$SECONDS" -lt 20 ]
+    assert_contains "$output" "WARNING: the Podman version check did not finish within 1 seconds"
+}
+
+@test "install-release: without timeout on the worker PATH the watchdog stops the Podman probe" {
+    rm -f "$WORKER_SYSROOT/usr/bin/timeout"
+    SECONDS=0
+    deploy_with_podman_probe PODMAN_TEST_HANG=1 PODMAN_CHECK_TIMEOUT=1
+    [ "$SECONDS" -lt 20 ]
+    assert_contains "$output" "WARNING: the Podman version check did not finish within 1 seconds"
+}
+
+# Egress isolation preconditions: with EGRESS_ISOLATION=1 (or unset, the
+# Makefile default) the new release's .netavark-check and .aardvark-check run
+# as the worker user BEFORE any unit is stopped. A failure used to show up in
+# the `make up client` of worker 1, with its unit already stopped.
+egress_fixture() {
+    echo "ORCH_ENROLLMENT_TOKEN=tok" > "$CONFIG_DIR/env.1"
+    echo "server-pubkey" > "$CONFIG_DIR/server-ed25519.pub"
+    export WORKER_USER="$(id -un)"
+    export ACTIVE_UNITS="container-orcaster-worker-1.service container-orcaster-proxy-1.service"
+    # The units come back after `make up client`, as on a healthy host.
+    export MAKE_REACTIVATES=1
+}
+
+@test "install-release: failing egress checks abort before any unit is stopped" {
+    egress_fixture
+    echo "EGRESS_ISOLATION=1" > "$CONFIG_DIR/setup.env"
+    run env EGRESS_CHECK_FAILS=1 bash "$SCRIPT" --tarball "$TGZ" --install-dir "$INSTALL_DIR"
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "netavark 1.10.2 < 1.11.0"
+    assert_contains "$output" "ERROR: the egress isolation checks of this release (.netavark-check .aardvark-check) failed as $WORKER_USER"
+    assert_contains "$output" "No unit was stopped"
+    grep -qE "^sudo -u $WORKER_USER env .*PATH=/usr/local/bin:/usr/bin:/bin make -s -f - .netavark-check .aardvark-check " "$CALLS"
+    [ ! -s "$STOPPED_LOG" ]
+    run grep -c " stop " "$CALLS"
+    [ "$output" = 0 ]
+    run grep -c "up client" "$CALLS"
+    [ "$output" = 0 ]
+    [ "$(cat "$INSTALL_DIR/marker.txt")" = old-code ]
+}
+
+@test "install-release: egress checks run by default (EGRESS_ISOLATION unset) and pass" {
+    egress_fixture
+    run bash "$SCRIPT" --tarball "$TGZ" --install-dir "$INSTALL_DIR"
+    [ "$status" -eq 0 ]
+    grep -qE "make -s -f - .netavark-check .aardvark-check " "$CALLS"
+    # The checks run before the first stop.
+    check_line="$(grep -n "make -s -f - " "$CALLS" | head -n1 | cut -d: -f1)"
+    stop_line="$(grep -n " stop " "$CALLS" | head -n1 | cut -d: -f1)"
+    [ -n "$stop_line" ]
+    [ "$check_line" -lt "$stop_line" ]
+    [ "$(cat "$INSTALL_DIR/marker.txt")" = new-code ]
+}
+
+@test "install-release: EGRESS_ISOLATION=0 skips the egress checks" {
+    egress_fixture
+    echo "EGRESS_ISOLATION=0" > "$CONFIG_DIR/setup.env"
+    run env EGRESS_CHECK_FAILS=1 bash "$SCRIPT" --tarball "$TGZ" --install-dir "$INSTALL_DIR"
+    [ "$status" -eq 0 ]
+    run grep -c "netavark-check" "$CALLS"
+    [ "$output" = 0 ]
+    [ "$(cat "$INSTALL_DIR/marker.txt")" = new-code ]
+}
+
+# A release whose Makefile predates the targets (a rollback) must not be
+# blocked: it warns and deploys.
+@test "install-release: a release Makefile without the egress check targets warns and deploys" {
+    egress_fixture
+    printf 'WORKER_ENV_HOST    := $(CONFIG_DIR_NORM)/env\n' > "$SRC/Makefile"
+    tar czf "$TGZ" -C "$T/src" orcaster
+    ( cd "$T" && shasum -a 256 "$(basename "$TGZ")" > "$TGZ.sha256" )
+    run env EGRESS_CHECK_FAILS=1 bash "$SCRIPT" --tarball "$TGZ" --install-dir "$INSTALL_DIR"
+    [ "$status" -eq 0 ]
+    assert_contains "$output" "WARNING: EGRESS_ISOLATION=1, but the Makefile of this release has no .netavark-check or .aardvark-check target"
+    run grep -c "make -s -f -" "$CALLS"
+    [ "$output" = 0 ]
+    [ "$(cat "$INSTALL_DIR/marker.txt")" = new-code ]
+}
+
+# `--no-restart` (Bootstrap) runs neither host check.
+@test "install-release: --no-restart skips the Podman and egress checks" {
+    mkdir -p "$SRC/setup-scripts/debian13-worker"
+    cp "${BATS_TEST_DIRNAME}/../../../setup-scripts/debian13-worker/check-podman-version.sh" \
+        "$SRC/setup-scripts/debian13-worker/"
+    tar czf "$TGZ" -C "$T/src" orcaster
+    ( cd "$T" && shasum -a 256 "$(basename "$TGZ")" > "$TGZ.sha256" )
+    run env EGRESS_CHECK_FAILS=1 PODMAN_TEST_VERSION=4.5.1 \
+        bash "$SCRIPT" --tarball "$TGZ" --install-dir "$INSTALL_DIR" --no-restart
+    [ "$status" -eq 0 ]
+    refute_contains "$output" "Podman"
+    [ ! -e "$CALLS" ] || ! grep -qE "podman-version-check|netavark-check" "$CALLS"
 }
 
 @test "install-release: malformed Podman version warns and the release deploys" {

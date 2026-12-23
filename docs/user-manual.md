@@ -248,7 +248,8 @@ a source checkout.
 | PostgreSQL | 16+ | The only infrastructure dependency. In production it can be external. |
 | GNU make | any | The `Makefile` uses GNU extensions (`$(word ...)`, `$(shell ...)`). On FreeBSD, use `gmake`. |
 
-On macOS, start the Podman virtual machine before continuing:
+On macOS, start the Podman virtual machine before continuing (this step has
+not been verified on macOS):
 
 ```bash
 podman machine init && podman machine start
@@ -3305,8 +3306,8 @@ enables it with `enable --now`, so disk and manager are consistent again.
 
 | Message | Cause | What to do |
 |---------|-------|------------|
-| `ERROR: Podman network backend is 'X', not netavark.` | Podman uses another network backend (for example CNI). If `X` is `unknown`, `podman info` did not answer (on a Mac, the podman machine is usually not running). | Install `netavark` and `aardvark-dns`, set `network_backend = "netavark"` under `[network]` in `containers.conf` and run `podman system reset`. The reset deletes all containers, images, networks, volumes and secrets, including the worker identity (`state.json` in its data volume): back it up first. For `unknown`, check that Podman is 4.6.0 or later and that `podman info` works; on a Mac run `podman machine start`. |
-| `ERROR: netavark version not detected…` | Podman is older than 4.6.0 and does not report the backend version. | Check `podman --version` and upgrade Podman to 4.6.0 or later. |
+| `ERROR: Podman network backend is 'X', not netavark.` | Podman uses another network backend (for example CNI). If `X` is `unknown`, `podman info` did not answer (on a Mac, the podman machine is usually not running); the message then shows the error text of `podman info`. | Install `netavark`, `aardvark-dns` and `nftables`. The distribution package must be netavark 1.11.0 or later (Debian 13, or a backport; Debian 12 ships 1.4.0). Set `network_backend = "netavark"` under `[network]` in `containers.conf` and run `podman system reset`. The reset deletes all containers, images, networks, volumes and secrets, including the worker identity (`state.json` in its data volume): back it up first. For `unknown`, check that Podman is 4.6.0 or later and that `podman info` works; on a Mac run `podman machine start`. |
+| `ERROR: netavark version not detected…` | Podman is older than 4.6.0 and does not report the backend version, or Podman cannot run `netavark --version` (the field is then empty). If `podman info` itself failed, the message shows its error text. | Check `podman --version` and upgrade Podman to 4.6.0 or later. Check that the `netavark` binary that Podman uses runs with `--version`. |
 | `ERROR: netavark X < 1.11.0.` | The installed version is older than the minimum validated one. | Update `netavark` to 1.11.0 or later. |
 | `ERROR: aardvark-dns not detected…` | `aardvark-dns` is not installed, or Podman is older than 4.6.0 and does not report it. | Install the `aardvark-dns` package; check `podman --version` and upgrade Podman to 4.6.0 or later. |
 | `ERROR: aardvark-dns X < 1.11.0.` | The installed version is older than the minimum validated one. | Update `aardvark-dns` to 1.11.0 or later. |
