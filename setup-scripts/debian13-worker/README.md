@@ -166,7 +166,8 @@ supported.
   is installed without the check. `install-release.sh --no-restart` skips it.
 - With `EGRESS_ISOLATION=1`, `run-fleet.sh` runs the Makefile's netavark and
   aardvark-dns checks (`.netavark-check`, `.aardvark-check`) as the worker user
-  before it stops any unit, and aborts with their message if they fail.
+  before it stops any unit, and aborts with their message if they fail. An
+  installed `Makefile` without those targets (older code) only prints a warning.
 
 > **`ORCH_BASE_URL` must be a stable DNS name, not an IP.**
 > The value is stamped into each host's `/etc/orcaster/env` at provisioning, so

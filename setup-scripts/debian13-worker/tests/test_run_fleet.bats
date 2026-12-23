@@ -23,6 +23,8 @@ setup() {
     T="$(mktemp -d)"
     export INSTALL_DIR="$T/repo"
     mkdir -p "$INSTALL_DIR/client"
+    # The egress isolation checks that run before the loop (make is mocked).
+    printf '.netavark-check:\n.aardvark-check:\n' > "$INSTALL_DIR/Makefile"
     # Host config dir: the fleet env files no longer live in the checkout. It is
     # exported so lib.sh does not fall back to the real /etc/orcaster.
     export CONFIG_DIR="$T/etc"
@@ -1299,6 +1301,20 @@ E
     stop_line="$(grep -n "systemctl --user stop" "$CALLS" | head -n1 | cut -d: -f1)"
     [ -n "$stop_line" ]
     [ "$check_line" -lt "$stop_line" ]
+}
+
+# An installed Makefile without the targets (older code after a rollback) is not
+# a host problem: it warns and the loop runs, instead of dying on make's
+# "No rule to make target".
+@test "run-fleet: an installed Makefile without the egress check targets warns and continues" {
+    printf 'WORKER_ENV ?= client/.env\n' > "$INSTALL_DIR/Makefile"
+    export ACTIVE_UNITS="container-orcaster-worker-1.service container-orcaster-proxy-1.service"
+    run env MAKE_EGRESS_CHECK_FAILS=1 bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    assert_out "$output" "has no .netavark-check"
+    run grep -c "netavark-check" "$CALLS"
+    [ "$output" = 0 ]
+    grep -qF "up client N=1" "$CALLS"
 }
 
 @test "run-fleet: EGRESS_ISOLATION=0 skips the egress checks" {
