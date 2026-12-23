@@ -7,6 +7,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+## [2.0.14] - 2026-12-23
+
 ### Changed
 
 - Server tests: a new test runs the server lifespan and checks that it logs
