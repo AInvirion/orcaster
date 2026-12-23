@@ -23,6 +23,7 @@ from tests.auth.passkey_helpers import (
 from tests.soft_webauthn_device import (
     EDDSA,
     ES256,
+    ES384,
     FLAG_BACKUP_STATE,
     FLAG_USER_PRESENT,
     RS256,
@@ -38,7 +39,7 @@ def _app_config() -> AuthConfig:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alg", [ES256, EDDSA, RS256])
+@pytest.mark.parametrize("alg", [ES256, ES384, EDDSA, RS256])
 async def test_authentication_returns_user_id(db_session, alg):
     device = SoftWebauthnDevice(alg)
     uid = await register(db_session, device, CFG)

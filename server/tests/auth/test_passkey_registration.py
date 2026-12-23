@@ -10,7 +10,7 @@ from orcaster_server.auth.service.passkey import (
     complete_registration,
 )
 from tests.auth.passkey_helpers import CFG, attestation_to_json, to_soft_create_options
-from tests.soft_webauthn_device import EDDSA, ES256, RS256, SoftWebauthnDevice
+from tests.soft_webauthn_device import EDDSA, ES256, ES384, RS256, SoftWebauthnDevice
 
 # Credential public keys that "none" attestation accepts but py_webauthn can
 # never use to verify a login. The marker detects a leak of the key into the log.
@@ -46,6 +46,13 @@ class _UnusableKeyDevice(SoftWebauthnDevice):
         return self._cose_key
 
 
+# Every algorithm the server offers in pubKeyCredParams, in the offered order.
+# `test_registration_offers_only_covered_algs` fails when the offered list
+# changes (a new py_webauthn default), so no offered algorithm goes without a
+# registration and a login test.
+COVERED_ALGS = [ES384, EDDSA, ES256, RS256]
+
+
 async def _make_user(db_session) -> str:
     row = await db_session.execute(
         text("INSERT INTO users (display_name) VALUES ('Ada') RETURNING id")
@@ -56,9 +63,19 @@ async def _make_user(db_session) -> str:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alg", [ES256, EDDSA, RS256])
+async def test_registration_offers_only_covered_algs(db_session):
+    uid = await _make_user(db_session)
+    options_json, _ = await begin_registration(db_session, CFG, user_id=uid, user_name="Ada")
+    await db_session.commit()
+
+    offered = [p["alg"] for p in json.loads(options_json)["pubKeyCredParams"]]
+    assert offered == COVERED_ALGS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alg", COVERED_ALGS)
 async def test_full_registration_persists_credential(db_session, caplog, alg):
-    # Every algorithm offered in pubKeyCredParams must pass
+    # Every algorithm offered in pubKeyCredParams (see COVERED_ALGS) must pass
     # `_check_public_key_usable`, not only ES256.
     uid = await _make_user(db_session)
     options_json, challenge_id = await begin_registration(
