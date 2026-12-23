@@ -16,6 +16,10 @@ This project versions the system as a whole (server + client + CLI) under a sing
   the recovery query. The user manual states that the SQL example to disable a
   workspace needs the canonical workspace UUID (lowercase, with hyphens)
   (#246, #250).
+- Server tests: the invitation acceptance race test now mints the PAT and the
+  invitation through `POST /admin/pats` and `POST /admin/workspaces/invite`,
+  so it covers the lock order of the admin routes, and checks the 303 answer
+  and that the minted credential stays unrevoked (#248).
 
 ## [2.0.13] - 2026-12-18
 

@@ -100,3 +100,28 @@ async def wait_for_tuple_lock(pid: int) -> list[str]:
         if rels or loop.time() > deadline:
             return rels
         await asyncio.sleep(0.05)
+
+
+async def wait_for_workspace_waiter(*excluded_pids: int) -> None:
+    """Return once a backend not in `excluded_pids` waits on a `workspaces` row
+    lock (a tuple lock in `pg_locks`); fail after `WAIT` seconds.
+
+    For a transaction that runs in the app's own DB session (an HTTP request),
+    whose backend PID the test does not know. A backend that holds a row lock
+    without waiting has no tuple lock.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + WAIT
+    while True:
+        async with _sm()() as s:
+            res = await s.execute(
+                text(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'tuple' "
+                    "AND relation = 'workspaces'::regclass AND NOT (pid = ANY(:p))"
+                ),
+                {"p": list(excluded_pids)},
+            )
+            if res.scalar_one():
+                return
+        assert loop.time() < deadline, "no other backend waits on the workspace row"
+        await asyncio.sleep(0.05)

@@ -4,7 +4,8 @@ The acceptance (join, register/complete) reads the workspace row `FOR SHARE`
 (issue #53) before it consumes the invitation, and holds it until its commit.
 Remove, disable and demote take the per-workspace mutex (`FOR NO KEY UPDATE`)
 and then revoke the issuer's pending invitations; a PAT or invitation mint
-takes the same mutex through `lock_issuer`. Both sides take the workspace row
+(`POST /admin/pats`, `POST /admin/workspaces/invite`) takes the same mutex
+through `_lock_issuer_or_403` (issue #248). Both sides take the workspace row
 before the invitation row, so they serialize without a deadlock:
 
 - acceptance first: the member action and the mint wait for its commit; the
@@ -18,18 +19,17 @@ import asyncio
 import uuid
 
 import pytest
+from httpx import AsyncClient
 from sqlalchemy import text
 
 from orcaster_server.auth.config import AuthConfig, hash_token
 from orcaster_server.auth.service.invitation import create_invitation
-from orcaster_server.pats.service import mint_pat
 from orcaster_server.workspaces import service
 from orcaster_server.workspaces.constants import DEFAULT_WORKSPACE_ID
 from orcaster_server.workspaces.members import (
     MemberChange,
     change_member_role,
     disable_member,
-    lock_issuer,
     remove_member,
 )
 from tests.auth.invitation_helpers import (
@@ -40,13 +40,24 @@ from tests.auth.invitation_helpers import (
     post_join,
     register_begin,
     wait_for_tuple_lock,
+    wait_for_workspace_waiter,
 )
 from tests.conftest import _mint_session_for_workspace
+from tests.test_workspace_members_page import _client_for
 
 CFG = AuthConfig(rp_id="test", rp_name="Test", origin="http://test")
 ROUTES = ["join", "register"]
 OFFBOARDINGS = ["demote", "disable", "remove"]
-MINTS = {"invitation": "invitations", "pat": "personal_access_tokens"}
+# kind -> (admin route, form, table, issuer column)
+MINTS = {
+    "invitation": (
+        "/admin/workspaces/invite",
+        {"role": "member"},
+        "invitations",
+        "created_by_user_id",
+    ),
+    "pat": ("/admin/pats", {"label": "y"}, "personal_access_tokens", "user_id"),
+}
 
 
 def _sm():
@@ -60,22 +71,21 @@ async def _scalar(sql: str, **params):
         return (await s.execute(text(sql), params)).scalar_one_or_none()
 
 
-async def _workspace() -> tuple[str, str, str]:
-    """A workspace with two enabled owners; returns (workspace, issuer, actor)."""
+async def _workspace() -> tuple[str, str, str, AsyncClient]:
+    """A workspace with two enabled owners; returns (workspace, issuer, actor,
+    client), where `client` holds a session of the actor (its only workspace)."""
     async with _sm()() as s:
         ws = await service.create_workspace(
             s, name="Acme", slug=f"ws-{uuid.uuid4().hex[:8]}", created_by_user_id=None
         )
-        ids = []
-        for name in ("Issuer", "Actor"):
-            row = await s.execute(
-                text("INSERT INTO users (display_name) VALUES (:n) RETURNING id"), {"n": name}
-            )
-            uid = str(row.scalar_one())
-            await service.add_member(s, workspace_id=ws, user_id=uid, role="owner")
-            ids.append(uid)
+        row = await s.execute(
+            text("INSERT INTO users (display_name) VALUES ('Issuer') RETURNING id")
+        )
+        issuer = str(row.scalar_one())
+        await service.add_member(s, workspace_id=ws, user_id=issuer, role="owner")
         await s.commit()
-        return ws, ids[0], ids[1]
+    client, actor = await _client_for(ws, role="owner", name="Actor")
+    return ws, issuer, actor, client
 
 
 async def _invite(ws: str, issuer: str) -> str:
@@ -111,20 +121,15 @@ async def _offboard(s, action: str, ws: str, issuer: str, actor: str) -> MemberC
     )
 
 
-async def _mint(s, kind: str, ws: str, actor: str) -> str:
-    """The actor mints a PAT or an invitation, as the routes do; returns its hash."""
-    await lock_issuer(s, workspace_id=ws, user_id=actor, owner_required=kind == "invitation")
-    if kind == "pat":
-        token = await mint_pat(s, user_id=actor, workspace_id=ws)
-    else:
-        token = await create_invitation(
-            s,
-            CFG,
-            payload={"workspace_id": ws, "role": "member"},
-            label="y",
-            created_by_user_id=actor,
+async def _minted_revocations(kind: str, actor: str) -> list:
+    """`revoked_at` of every PAT or invitation that the actor issued."""
+    _, _, table, column = MINTS[kind]
+    async with _sm()() as s:
+        res = await s.execute(
+            text(f"SELECT revoked_at FROM {table} WHERE {column} = :u"),  # noqa: S608
+            {"u": actor},
         )
-    return hash_token(token)
+        return list(res.scalars())
 
 
 async def _committed(s, work):
@@ -168,30 +173,46 @@ async def _invitation(token: str, column: str):
 async def test_member_action_and_mint_wait_for_a_paused_acceptance(
     app_client, monkeypatch, route, action, kind
 ):
-    ws, issuer, actor = await _workspace()
+    ws, issuer, actor, actor_client = await _workspace()
+    url, form, _, _ = MINTS[kind]
     token = await _invite(ws, issuer)
     request = await _acceptance(app_client, route, token)
     paused, release = pause_on_accepted(monkeypatch)
 
     accept = asyncio.create_task(request)
-    await asyncio.wait_for(paused.wait(), timeout=WAIT)
-    async with _sm()() as offboard, _sm()() as minter:
-        offboard_pid, minter_pid = await backend_pid(offboard), await backend_pid(minter)
-        offboarding = asyncio.create_task(
-            _committed(offboard, _offboard(offboard, action, ws, issuer, actor))
-        )
-        mint = asyncio.create_task(_committed(minter, _mint(minter, kind, ws, actor)))
-        # Both wait on the workspace row that the paused acceptance holds.
-        assert await wait_for_tuple_lock(offboard_pid) == ["workspaces"]
-        assert await wait_for_tuple_lock(minter_pid) == ["workspaces"]
-        assert not offboarding.done(), "the member action must wait for the acceptance"
-        assert not mint.done(), "the mint must wait for the acceptance"
+    tasks = [accept]
+    try:
+        await asyncio.wait_for(paused.wait(), timeout=WAIT)
+        async with _sm()() as offboard:
+            try:
+                offboard_pid = await backend_pid(offboard)
+                offboarding = asyncio.create_task(
+                    _committed(offboard, _offboard(offboard, action, ws, issuer, actor))
+                )
+                tasks.append(offboarding)
+                assert await wait_for_tuple_lock(offboard_pid) == ["workspaces"]
+                # The mint runs in the app's own DB session: its backend is the
+                # other waiter on the workspace row (the paused acceptance holds
+                # the row lock without waiting, so it has no tuple lock).
+                mint = asyncio.create_task(actor_client.post(url, data=form))
+                tasks.append(mint)
+                await wait_for_workspace_waiter(offboard_pid)
+                assert not offboarding.done(), "the member action must wait for the acceptance"
+                assert not mint.done(), "the mint must wait for the acceptance"
 
-        release.set()
-        # A DeadlockDetected in any of the three transactions is raised here.
-        res, change, minted = await asyncio.wait_for(
-            asyncio.gather(accept, offboarding, mint), timeout=WAIT
-        )
+                release.set()
+                # A DeadlockDetected in any of the three transactions is raised here.
+                res, change, minted = await asyncio.wait_for(
+                    asyncio.gather(accept, offboarding, mint), timeout=WAIT
+                )
+            finally:
+                # After a failed assertion, let the transactions finish before
+                # the offboarding session closes, so pytest reports the
+                # assertion and not an error of the session still in use.
+                release.set()
+                await asyncio.wait(tasks, timeout=WAIT)
+    finally:
+        await actor_client.aclose()
 
     assert res.status_code == (303 if route == "join" else 200), res.text
     assert await _invitation(token, "accepted_at") is not None
@@ -200,34 +221,17 @@ async def test_member_action_and_mint_wait_for_a_paused_acceptance(
     # The offboarding found the invitation accepted: nothing left to revoke.
     assert change.revoked_invitations == 0
     await _assert_offboarded(action, ws, issuer)
-    assert (
-        await _scalar(
-            f"SELECT revoked_at FROM {MINTS[kind]} WHERE token_hash = :h",  # noqa: S608
-            h=minted,
-        )
-        is None
-    )
-
-
-async def _wait_until_blocked_on_workspace(holder_pid: int) -> None:
-    """Return once a backend other than `holder_pid` waits on a `workspaces` row
-    lock (a tuple lock in `pg_locks`); fail after `WAIT` seconds."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + WAIT
-    while not await _scalar(
-        "SELECT count(*) FROM pg_locks WHERE locktype = 'tuple' "
-        "AND relation = 'workspaces'::regclass AND pid <> :p",
-        p=holder_pid,
-    ):
-        assert loop.time() < deadline, "the acceptance must wait on the workspace row"
-        await asyncio.sleep(0.05)
+    # The route issued one credential and the offboarding did not revoke it.
+    assert minted.status_code == 303, minted.text
+    assert await _minted_revocations(kind, actor) == [None]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", OFFBOARDINGS)
 @pytest.mark.parametrize("route", ROUTES)
 async def test_acceptance_waiting_on_an_offboarding_of_the_issuer_is_410(app_client, route, action):
-    ws, issuer, actor = await _workspace()
+    ws, issuer, actor, actor_client = await _workspace()
+    await actor_client.aclose()
     token = await _invite(ws, issuer)
     request = await _acceptance(app_client, route, token)
     users = await _scalar("SELECT count(*) FROM users")
@@ -237,7 +241,7 @@ async def test_acceptance_waiting_on_an_offboarding_of_the_issuer_is_410(app_cli
         change = await _offboard(offboard, action, ws, issuer, actor)
         assert change.revoked_invitations == 1
         accept = asyncio.create_task(request)
-        await _wait_until_blocked_on_workspace(offboard_pid)
+        await wait_for_workspace_waiter(offboard_pid)
         assert not accept.done()
         await offboard.commit()
     res = await asyncio.wait_for(accept, timeout=WAIT)
