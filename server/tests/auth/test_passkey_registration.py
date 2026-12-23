@@ -132,8 +132,9 @@ async def test_registration_rejects_unusable_public_key(db_session, caplog, vari
     assert count.scalar_one() == 0
 
 
-# Keys that py_webauthn's own registration step fails to decode with a bare
-# `KeyError`, before `_check_public_key_usable` runs.
+# Keys that py_webauthn's own registration step fails to decode, before
+# `_check_public_key_usable` runs. py_webauthn wraps the decode error
+# (`InvalidPublicKeyStructure`) in `InvalidRegistrationResponse`.
 _UNDECODABLE_KEYS = {
     "missing_kty": cbor2.dumps({3: -7, -1: 1, -2: _KEY_MARKER.ljust(32), -3: _P256_GY}),
     "ec2_missing_crv": cbor2.dumps({1: 2, 3: -7, -2: _KEY_MARKER.ljust(32), -3: _P256_GY}),
@@ -143,7 +144,9 @@ _UNDECODABLE_KEYS = {
 @pytest.mark.asyncio
 @pytest.mark.parametrize("variant", sorted(_UNDECODABLE_KEYS))
 async def test_registration_rejects_undecodable_public_key(db_session, caplog, variant):
-    # Before the fix these escaped `verify_registration` as `KeyError` (500).
+    # Rejected with the generic 400 path (None), never a 500. Older
+    # py_webauthn raised a bare `KeyError` here, which used to escape
+    # `verify_registration`; the WARNING now names the wrapper and its cause.
     uid = await _make_user(db_session)
     options_json, challenge_id = await begin_registration(
         db_session, CFG, user_id=uid, user_name="Ada"
@@ -169,7 +172,10 @@ async def test_registration_rejects_undecodable_public_key(db_session, caplog, v
     records = [r for r in caplog.records if r.name == "orcaster_server.auth.service.passkey"]
     assert len(records) == 1
     assert records[0].levelno == logging.WARNING
-    assert "attestation rejected: KeyError" in records[0].getMessage()
+    assert (
+        "attestation rejected: InvalidRegistrationResponse (InvalidPublicKeyStructure)"
+        in records[0].getMessage()
+    )
     assert _KEY_MARKER.decode() not in caplog.text
     count = await db_session.execute(text("SELECT count(*) FROM passkey_credentials"))
     assert count.scalar_one() == 0
@@ -190,14 +196,16 @@ async def test_registration_options_require_discoverable_credential(db_session):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("attestation", ["invalid", "unusable_key", "valid"])
+@pytest.mark.parametrize("attestation", ["invalid", "undecodable_key", "unusable_key", "valid"])
 async def test_failed_register_complete_leaves_challenge_row(
     app_client, db_session, attestation, caplog
 ):
     # Unlike login, registration consumes its challenge inside the handler's
     # single transaction, without its own commit: a failed `register/complete`
     # rolls the consumption back and the challenge row stays until its TTL.
-    # "invalid": the attestation is rejected (400). "unusable_key": the
+    # "invalid": the attestation is rejected (400). "undecodable_key": the
+    # library cannot decode the credential key and rejects the attestation
+    # (400, not a 500). "unusable_key": the
     # attestation passes but its public key cannot verify a login (400).
     # "valid": the attestation passes but the invitation does not exist (410),
     # after the take.
@@ -212,12 +220,12 @@ async def test_failed_register_complete_leaves_challenge_row(
         db_session, _auth.config, user_id="00000000-0000-0000-0000-000000000001", user_name="Ada"
     )
     await db_session.commit()
-    if attestation in ("valid", "unusable_key"):
-        device = (
-            SoftWebauthnDevice()
-            if attestation == "valid"
-            else _UnusableKeyDevice(_UNUSABLE_KEYS["unknown_curve"])
-        )
+    if attestation in ("valid", "undecodable_key", "unusable_key"):
+        device = {
+            "valid": lambda: SoftWebauthnDevice(),
+            "undecodable_key": lambda: _UnusableKeyDevice(_UNDECODABLE_KEYS["missing_kty"]),
+            "unusable_key": lambda: _UnusableKeyDevice(_UNUSABLE_KEYS["unknown_curve"]),
+        }[attestation]()
         att = device.create(
             {"publicKey": to_soft_create_options(json.loads(options_json))},
             _auth.config.origin,
@@ -240,7 +248,8 @@ async def test_failed_register_complete_leaves_challenge_row(
     # The 400 must come from the attestation check, after the take; the cookie
     # parse or a malformed cid would also give 400 without consuming anything.
     rejected = [r for r in caplog.records if "attestation rejected" in r.getMessage()]
-    assert len(rejected) == (1 if attestation == "invalid" else 0)
+    assert len(rejected) == (1 if attestation in ("invalid", "undecodable_key") else 0)
+    assert all(r.levelno == logging.WARNING for r in rejected)
     unusable = [r for r in caplog.records if "cannot verify assertions" in r.getMessage()]
     assert len(unusable) == (1 if attestation == "unusable_key" else 0)
     assert "session=" not in res.headers.get("set-cookie", "")

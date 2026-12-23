@@ -219,7 +219,8 @@ _UNUSABLE_STORED_KEYS = {
     "unsupported_curve": cbor2.dumps(
         {1: 2, 3: -7, -1: 99, -2: _STORED_KEY_MARKER.ljust(32, b"x"), -3: b"\x02" * 32}
     ),
-    # CBOR map without the kty entry at all: KeyError inside the library.
+    # CBOR map without the kty entry at all: InvalidPublicKeyStructure, like a
+    # null kty (older py_webauthn raised a bare KeyError here).
     "missing_key_type": cbor2.dumps({3: -7, -2: _STORED_KEY_MARKER}),
     # Empty column: IndexError inside the library.
     "empty": b"",
@@ -269,7 +270,7 @@ def _assert_single_stored_key_error(records, exc_name: str) -> None:
         ("no_key_type", "InvalidPublicKeyStructure"),
         ("unsupported_key_type", "UnsupportedPublicKeyType"),
         ("unsupported_curve", "UnsupportedEC2Curve"),
-        ("missing_key_type", "KeyError"),
+        ("missing_key_type", "InvalidPublicKeyStructure"),
         ("empty", "IndexError"),
         ("not_cbor", "InvalidCBORData"),
         ("off_curve_point", "ValueError"),
@@ -304,8 +305,8 @@ async def test_unusable_stored_key_logs_error_with_db_ids(db_session, caplog, va
     ("variant", "exc_name"),
     [
         ("no_key_type", "InvalidPublicKeyStructure"),
-        # These raised outside WebAuthnException and ended in a 500.
-        ("missing_key_type", "KeyError"),
+        ("missing_key_type", "InvalidPublicKeyStructure"),
+        # These raise outside WebAuthnException; uncaught, they ended in a 500.
         ("empty", "IndexError"),
         ("off_curve_point", "ValueError"),
     ],
@@ -339,9 +340,9 @@ async def test_invalid_backup_flags_is_a_client_warning(db_session, caplog):
     # The backup flags come from the signed authenticator data the client
     # sent: a client failure, WARNING as any other rejected assertion. The
     # assertion is real and correctly signed; only its flags claim a backup
-    # state without backup eligibility, so py_webauthn itself raises
-    # `InvalidBackupFlags`, a `WebAuthnException` other than
-    # `InvalidAuthenticationResponse`.
+    # state without backup eligibility, so py_webauthn raises
+    # `InvalidBackupFlags` and wraps it in `InvalidAuthenticationResponse`
+    # (the original stays as `__cause__`, which the log line names).
     device = SoftWebauthnDevice()
     await register(db_session, device, CFG)
     device.assertion_flags = FLAG_USER_PRESENT | FLAG_BACKUP_STATE
@@ -354,8 +355,10 @@ async def test_invalid_backup_flags_is_a_client_warning(db_session, caplog):
     records = _passkey_records(caplog)
     assert len(records) == 1
     assert records[0].levelno == logging.WARNING
-    assert "assertion rejected" in records[0].getMessage()
-    assert "InvalidBackupFlags" in records[0].getMessage()
+    msg = records[0].getMessage()
+    assert "assertion rejected" in msg
+    assert "InvalidAuthenticationResponse (InvalidBackupFlags)" in msg
+    assert "invalid backup flags" in msg
 
 
 @pytest.mark.asyncio
@@ -381,8 +384,10 @@ async def test_login_complete_invalid_backup_flags_is_401(app_client, db_session
     records = _passkey_records(caplog)
     assert len(records) == 1
     assert records[0].levelno == logging.WARNING
-    assert "assertion rejected" in records[0].getMessage()
-    assert "InvalidBackupFlags" in records[0].getMessage()
+    msg = records[0].getMessage()
+    assert "assertion rejected" in msg
+    assert "InvalidAuthenticationResponse (InvalidBackupFlags)" in msg
+    assert "invalid backup flags" in msg
 
 
 async def _count_challenges(db_session) -> int:
