@@ -7,6 +7,8 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ## [Unreleased]
 
+## [2.0.15] - 2026-12-23
+
 ### Changed
 
 - Passkey registration now also offers ES384 (listed first, ahead of EdDSA,
@@ -14,6 +16,7 @@ This project versions the system as a whole (server + client + CLI) under a sing
 
 ### Dependencies
 
+- client image: `astral-sh/uv` 0.13.16 -> 0.14.0 (#255).
 - server: `fastapi` 0.168.0 -> 0.168.3, `python-multipart` 0.0.34 -> 0.0.37
   and `webauthn` 3.0.1 -> 3.1.0 (#256).
 
