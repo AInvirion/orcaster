@@ -1,4 +1,4 @@
-"""WebAuthn ceremonies (registration and authentication) on top of py_webauthn v2.
+"""WebAuthn ceremonies (registration and authentication) on top of py_webauthn v3.
 
 The challenge is persisted in `webauthn_challenges` and referenced by id (which
 the router puts in an ephemeral cookie). begin_* returns (options_json, challenge_id);
@@ -60,6 +60,20 @@ def _bounded_reason(exc: Exception) -> str:
     return reason
 
 
+def _exc_name(exc: BaseException) -> str:
+    """Class name of `exc`, plus the class of its `__cause__` when it has one.
+
+    py_webauthn 3.1 wraps malformed-data errors (bad backup flags, undecodable
+    keys) in its generic response exceptions, keeping the original as
+    `__cause__`; naming it keeps the log line specific. Only class names: the
+    cause's message may quote client data or key material.
+    """
+    name = type(exc).__name__
+    if exc.__cause__ is not None:
+        name = f"{name} ({type(exc.__cause__).__name__})"
+    return name
+
+
 def _check_public_key_usable(public_key_cose: bytes) -> None:
     """Raises if py_webauthn cannot verify a signature with this COSE key.
 
@@ -67,7 +81,7 @@ def _check_public_key_usable(public_key_cose: bytes) -> None:
     key: decode, build the `cryptography` key and pick the signature scheme for
     the key's `alg`. The empty signature always fails, so `InvalidSignature` is
     the only outcome of a usable key; anything else (any exception type: the
-    library raises `KeyError`, `IndexError` and `ValueError` too) means the key
+    library raises `IndexError` and `ValueError` too) means the key
     can never verify a login.
     """
     decoded = decode_credential_public_key(public_key_cose)
@@ -222,13 +236,15 @@ async def verify_registration(
     except (WebAuthnException, ValueError, LookupError, RecursionError) as exc:
         # Invalid attestation or a body that is not a credential (broken JSON,
         # `{}`, missing fields, invalid base64) = registration rejected with the
-        # generic `400`, not a `500`. `LookupError`: py_webauthn decodes the
-        # credential key without wrapping errors, so a key without `kty` or
-        # `crv` raises a bare `KeyError`. Same as in login: type and truncated
-        # message, with %r; never the challenge or the body.
+        # generic `400`, not a `500`. Since py_webauthn 3.1 an undecodable
+        # credential key (no `kty` or `crv`) arrives as
+        # `InvalidRegistrationResponse` with the decode error as `__cause__`;
+        # `LookupError` stays caught as a guard against a bare `KeyError` from
+        # a library path that does not wrap. Same as in login: type (and cause
+        # type) and truncated message, with %r; never the challenge or the body.
         logger.warning(
             "passkey registration: attestation rejected: %s: %r",
-            type(exc).__name__,
+            _exc_name(exc),
             _bounded_reason(exc),
         )
         return None
@@ -354,7 +370,7 @@ async def complete_authentication(
         # The stored key cannot verify any assertion (corrupt row, or a key
         # stored before registration checked it): a server data problem, not a
         # client failure, so ERROR. It is told apart by where it fails, not by
-        # exception class, so a `KeyError` or `ValueError` from a corrupt key
+        # exception class, so an `IndexError` or `ValueError` from a corrupt key
         # is the same generic 401 as a library error. Only the class name is
         # logged: the message may quote the decoded key, whose bytes the
         # registering client chose, so it is not safe log text.
@@ -380,7 +396,9 @@ async def complete_authentication(
         # included). Invalid assertion = failed login. The client only gets
         # the generic 401; the reason stays in the server log. The exception type and
         # message and the DB ids are logged; never the challenge, the
-        # credential id sent by the client or the raw clientDataJSON. The
+        # credential id sent by the client or the raw clientDataJSON. When
+        # py_webauthn wraps a lower error (e.g. `InvalidBackupFlags`), the
+        # cause class is named too. The
         # py_webauthn message may quote client values (e.g. the origin), so
         # it goes through %r: it escapes line breaks and does not allow forging lines.
         # It is also truncated to _LOG_REASON_MAX_CHARS so that the client cannot
@@ -390,7 +408,7 @@ async def complete_authentication(
             "passkey login: assertion rejected for credential %s (user %s): %s: %r",
             cred.id,
             cred.user_id,
-            type(exc).__name__,
+            _exc_name(exc),
             reason,
         )
         return None

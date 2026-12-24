@@ -6,8 +6,8 @@ security advisories. It keeps the same interface (``create`` / ``get``) and
 depends only on ``cryptography`` and ``cbor2``.
 
 It holds a single credential with ``none`` attestation. The key type is
-chosen at construction: ES256 (P-256, the default), EdDSA (Ed25519) or RS256
-(RSA 2048 with PKCS#1 v1.5). ``assertion_flags`` sets the flags byte of the
+chosen at construction: ES256 (P-256, the default), ES384 (P-384), EdDSA
+(Ed25519) or RS256 (RSA 2048 with PKCS#1 v1.5). ``assertion_flags`` sets the flags byte of the
 authenticator data that ``get`` signs, so a test can send a correctly signed
 assertion with flags the relying party must refuse.
 """
@@ -24,8 +24,14 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 
 ES256 = -7
 EDDSA = -8
+ES384 = -35
 RS256 = -257
-_SUPPORTED_ALGS = (ES256, EDDSA, RS256)
+_SUPPORTED_ALGS = (ES256, ES384, EDDSA, RS256)
+# COSE EC2 curve id, curve and hash for each ECDSA algorithm (RFC 9053).
+_EC2_PARAMS = {
+    ES256: (1, ec.SECP256R1, hashes.SHA256),
+    ES384: (2, ec.SECP384R1, hashes.SHA384),
+}
 FLAG_USER_PRESENT = 0x01
 FLAG_BACKUP_STATE = 0x10
 _FLAG_ATTESTED_DATA = 0x40
@@ -66,7 +72,7 @@ class SoftWebauthnDevice:
             return ed25519.Ed25519PrivateKey.generate()
         if self.alg == RS256:
             return rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        return ec.generate_private_key(ec.SECP256R1())
+        return ec.generate_private_key(_EC2_PARAMS[self.alg][1]())
 
     def _cose_public_key(self) -> bytes:
         public_key = self.private_key.public_key()
@@ -83,14 +89,17 @@ class SoftWebauthnDevice:
                 -2: numbers.e.to_bytes((numbers.e.bit_length() + 7) // 8, "big"),
             }
         else:
-            # COSE EC2 key (RFC 9053): kty=EC2, alg=ES256, crv=P-256, x, y.
+            # COSE EC2 key (RFC 9053): kty=EC2, alg=ES256 or ES384,
+            # crv=P-256 or P-384, x, y.
+            crv, curve, _ = _EC2_PARAMS[self.alg]
+            size = (curve.key_size + 7) // 8
             numbers = public_key.public_numbers()
             cose = {
                 1: 2,
-                3: ES256,
-                -1: 1,
-                -2: numbers.x.to_bytes(32, "big"),
-                -3: numbers.y.to_bytes(32, "big"),
+                3: self.alg,
+                -1: crv,
+                -2: numbers.x.to_bytes(size, "big"),
+                -3: numbers.y.to_bytes(size, "big"),
             }
         return cbor2.dumps(cose, canonical=True)
 
@@ -99,7 +108,7 @@ class SoftWebauthnDevice:
             return self.private_key.sign(data)
         if self.alg == RS256:
             return self.private_key.sign(data, padding.PKCS1v15(), hashes.SHA256())
-        return self.private_key.sign(data, ec.ECDSA(hashes.SHA256()))
+        return self.private_key.sign(data, ec.ECDSA(_EC2_PARAMS[self.alg][2]()))
 
     def create(self, options: dict, origin: str) -> dict:
         """Create a credential and return the PublicKeyCredential (attestation)."""
